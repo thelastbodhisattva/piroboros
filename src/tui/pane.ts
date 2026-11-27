@@ -137,9 +137,40 @@ export function usePane(rt: Runtime): PaneModel | undefined {
 	return model;
 }
 
-const COLORS: Record<ProgressRow["state"], string | undefined> = { waiting: undefined, running: THEME.warn, done: THEME.ok, partial: THEME.warn, blocked: THEME.error, failed: THEME.error, "awaiting approve": THEME.accentText, "not run": undefined };
+function unframedStateColor(state: ProgressRow["state"]): string | undefined {
+	switch (state) {
+		case "running":
+		case "partial":
+			return THEME.warn;
+		case "done":
+			return THEME.ok;
+		case "blocked":
+		case "failed":
+			return THEME.error;
+		case "awaiting approve":
+			return THEME.accentText;
+		default:
+			return undefined;
+	}
+}
+
 /** The framed pane colors every state, waiting and not run included. */
-const STATE_COLORS: Record<ProgressRow["state"], string> = { waiting: THEME.muted, running: THEME.accentText, done: THEME.ok, partial: THEME.warn, blocked: THEME.error, failed: THEME.error, "awaiting approve": THEME.accentText, "not run": THEME.muted };
+function framedStateColor(state: ProgressRow["state"]): string {
+	switch (state) {
+		case "running":
+		case "awaiting approve":
+			return THEME.accentText;
+		case "done":
+			return THEME.ok;
+		case "partial":
+			return THEME.warn;
+		case "blocked":
+		case "failed":
+			return THEME.error;
+		default:
+			return THEME.muted;
+	}
+}
 
 /** A pipeline is shown in full while it is live, waiting for approval, or stopped with a failed member. Otherwise it collapses to its outcome. */
 export const paneVisible = (model: PaneModel): boolean => model.live || model.rows.some((row) => row.state === "awaiting approve" || row.state === "failed" || row.state === "partial" || row.state === "blocked");
@@ -190,13 +221,14 @@ export function paneLines(model: PaneModel, width: number, maxRows: number, thin
 	for (const row of model.rows) {
 		const part: Part = row.state === "running" ? "running" : row.state === "done" ? "done" : row.state === "waiting" || row.state === "not run" ? "idle" : "other";
 		if (framed) {
-			const color = STATE_COLORS[row.state];
+			const color = framedStateColor(row.state);
 			const left = `● ${row.name}${row.detail === undefined ? "" : ` (${row.detail})`}`;
 			const gap = Math.max(1, w - stringWidth(left) - stringWidth(row.state));
 			items.push({ part, line: spanLine([{ text: "● ", color }, { text: row.name }, ...(row.detail === undefined ? [] : [{ text: ` (${row.detail})`, color: THEME.muted }]), { text: " ".repeat(gap) }, { text: row.state, color }], w) });
 			continue;
 		}
-		items.push({ part, line: { text: clip(`${row.name}: ${row.state}${row.detail === undefined ? "" : ` (${row.detail})`}`, w), ...(COLORS[row.state] === undefined ? {} : { color: COLORS[row.state]! }), ...(part === "idle" ? { dim: true } : {}) } });
+		const lineColor = unframedStateColor(row.state);
+		items.push({ part, line: { text: clip(`${row.name}: ${row.state}${row.detail === undefined ? "" : ` (${row.detail})`}`, w), ...(lineColor === undefined ? {} : { color: lineColor }), ...(part === "idle" ? { dim: true } : {}) } });
 	}
 	const stream = model.child.slice(-limit);
 	if (model.active !== undefined && (stream.length > 0 || thinking !== undefined)) {
@@ -218,17 +250,28 @@ export function paneLines(model: PaneModel, width: number, maxRows: number, thin
 export type PillState = ProgressRow["state"] | "idle";
 const LIGHT = "#FFFFFF";
 const DARK = "#1A1A1A";
-/** Background and text color of a pill, by state. */
-const PILL_COLORS: Record<PillState, { bg: string; color: string }> = {
-	running: { bg: THEME.accent, color: LIGHT }, "awaiting approve": { bg: THEME.accent, color: LIGHT },
-	done: { bg: THEME.ok, color: DARK }, failed: { bg: THEME.error, color: DARK }, blocked: { bg: THEME.error, color: DARK }, partial: { bg: THEME.warn, color: DARK },
-	waiting: { bg: THEME.border, color: LIGHT }, "not run": { bg: THEME.border, color: LIGHT }, idle: { bg: THEME.border, color: LIGHT },
-};
+/** Background and text color of a pill, by state (read dynamically from active THEME). */
+function pillColors(state: PillState): { bg: string; color: string } {
+	switch (state) {
+		case "running":
+		case "awaiting approve":
+			return { bg: THEME.accent, color: LIGHT };
+		case "done":
+			return { bg: THEME.ok, color: DARK };
+		case "failed":
+		case "blocked":
+			return { bg: THEME.error, color: DARK };
+		case "partial":
+			return { bg: THEME.warn, color: DARK };
+		default:
+			return { bg: THEME.border, color: LIGHT };
+	}
+}
 
 /** A state as a badge: its word with a space on each side. `short` swaps the two long words (`awaiting approve` is `approve`, `not run` is `idle`). */
 export function pill(state: PillState, short = false): Span {
 	const word = short ? (state === "awaiting approve" ? "approve" : state === "not run" ? "idle" : state) : state;
-	return { text: ` ${word} `, ...PILL_COLORS[state] };
+	return { text: ` ${word} `, ...pillColors(state) };
 }
 
 /** `45s`, `2m 14s`, `1h 03m`. */
@@ -337,7 +380,7 @@ export function rightPanelLines(input: RightPanelInput, width: number, maxRows: 
 		const room = Math.max(1, w - 2 - 1 - stringWidth(badge.text));
 		const name = stringWidth(row.name) > room ? clip(row.name, room) : row.name;
 		const gap = Math.max(1, w - 2 - stringWidth(name) - stringWidth(badge.text));
-		add("member", spanLine([{ text: "● ", color: STATE_COLORS[row.state] }, { text: name }, { text: " ".repeat(gap) }, badge], w), { running, kind });
+		add("member", spanLine([{ text: "● ", color: framedStateColor(row.state) }, { text: name }, { text: " ".repeat(gap) }, badge], w), { running, kind });
 		const turn = running && model?.active?.name === row.name && model.active.turns !== undefined && model.active.maxTurns !== undefined ? `turn ${Math.min(model.active.turns + 1, model.active.maxTurns)} of ${model.active.maxTurns}` : undefined;
 		const parts = [
 			...(turn === undefined ? [] : [turn]),
@@ -372,7 +415,7 @@ export function rightPanelLines(input: RightPanelInput, width: number, maxRows: 
 		if (events.length === 0) add("actEvent", spanLine([{ text: "no conclave run yet", color: THEME.muted }], w));
 		for (const { ms, end, row } of events) {
 			const state = end ? row.state : "running";
-			add("actEvent", spanLine([{ text: input.formatTime(ms), color: THEME.muted }, { text: "  " }, { text: row.name }, { text: " → ", color: THEME.muted }, { text: state, color: STATE_COLORS[state] }], w));
+			add("actEvent", spanLine([{ text: input.formatTime(ms), color: THEME.muted }, { text: "  " }, { text: row.name }, { text: " → ", color: THEME.muted }, { text: state, color: framedStateColor(state) }], w));
 			const detail = !end ? "started" : state === "done" ? row.verdict : row.detail ?? row.verdict;
 			if (detail !== undefined && detail !== "") add("actDetail", spanLine([{ text: `       ${detail}`, color: THEME.muted }], w));
 		}

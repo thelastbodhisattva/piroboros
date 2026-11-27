@@ -4,16 +4,14 @@ import { Box, render, useInput, useStdout } from "ink";
 import { SetupCancelled, runSetup, type Option, type SetupEnv, type SetupIO, type SetupResult } from "../setup.ts";
 import { rowsOf } from "./sanitize.ts";
 import { THEME } from "./theme.ts";
-import { clip, filterByLabel, indicator, windowFor, wrap, type FrameLine } from "./viewport.ts";
+import { clip, dropLast, filterByLabel, indicator, tail as tailColumns, windowFor, wrap, type FrameLine } from "./viewport.ts";
+import { OverlayMachine, type OverlayRequest } from "../state/overlay.ts";
 
 // Thin Ink layer over setup.ts. It renders one request at a time (choose, masked secret, text or confirm)
 // in a viewport that never exceeds the terminal height. Long lists scroll and filter as you type. Long
 // notices scroll. Secret input is masked at render time, so a frame never holds the secret.
 
-type Request =
-	| { kind: "choose"; title: string; options: readonly Option[]; filter: string; index: number; offset: number; resolve(id: string): void; reject(error: Error): void }
-	| { kind: "secret" | "text"; message: string; value: string; resolve(value: string): void; reject(error: Error): void }
-	| { kind: "confirm"; message: string; value: boolean; resolve(value: boolean): void; reject(error: Error): void };
+type Request = OverlayRequest;
 
 interface State {
 	request: Request | undefined;
@@ -58,62 +56,75 @@ export const visibleOptions = (r: Extract<Request, { kind: "choose" }>): Option[
 
 /** `onCancel` runs when Ctrl+C or Esc finds no open question, so a wait with nothing to answer can still be cancelled. */
 export function createSetupDriver(launch: (href: string) => void = launchBrowser, onCancel?: () => void): SetupDriver {
-	let state: State = { request: undefined, log: [], scrollUp: 0 };
+	let log: State["log"] = [];
+	let scrollUp = 0;
 	const listeners = new Set<() => void>();
-	const set = (next: Partial<State>): void => {
-		state = { ...state, ...next };
+	const emit = (): void => {
 		for (const listener of listeners) listener();
 	};
-	const ask = <T>(make: (resolve: (value: T) => void, reject: (error: Error) => void) => Request): Promise<T> =>
-		new Promise<T>((resolve, reject) => {
-			set({ scrollUp: 0, request: make((value) => { set({ request: undefined }); resolve(value); }, (error) => { set({ request: undefined }); reject(error); }) });
-		});
+	const machine = new OverlayMachine(emit, onCancel);
 	const io: SetupIO = {
 		choose: (title, options, defaultId) => {
-			const index = Math.max(0, options.findIndex((option) => option.id === defaultId));
-			return ask<string>((resolve, reject) => ({ kind: "choose", title, options, filter: "", index, offset: 0, resolve, reject }));
+			scrollUp = 0;
+			return machine.open<string>({ kind: "choose", title, options, defaultId });
 		},
-		// An abort rejects only the request it was made for, never a later one.
 		secret: (message, signal) => {
-			const pending = ask<string>((resolve, reject) => ({ kind: "secret", message, value: "", resolve, reject }));
-			const mine = state.request;
-			signal.addEventListener("abort", () => { if (state.request === mine) mine?.reject(new SetupCancelled()); }, { once: true });
-			return pending;
+			scrollUp = 0;
+			return machine.open<string>({ kind: "secret", message, signal });
 		},
 		text: (message, signal, _placeholder, initial) => {
-			const pending = ask<string>((resolve, reject) => ({ kind: "text", message, value: initial ?? "", resolve, reject }));
-			const mine = state.request;
-			signal.addEventListener("abort", () => { if (state.request === mine) mine?.reject(new SetupCancelled()); }, { once: true });
-			return pending;
+			scrollUp = 0;
+			return machine.open<string>({ kind: "text", message, initial, signal });
 		},
-		confirm: (message, defaultValue) => ask<boolean>((resolve, reject) => ({ kind: "confirm", message, value: defaultValue, resolve, reject })),
-		notify: (kind, text) => set({ scrollUp: 0, log: [...state.log, { kind, text }].slice(-40) }),
+		confirm: (message, defaultValue) => {
+			scrollUp = 0;
+			return machine.open<boolean>({ kind: "confirm", message, defaultValue });
+		},
+		notify: (kind, text) => {
+			scrollUp = 0;
+			log = [...log, { kind, text }].slice(-40);
+			emit();
+		},
 		openUrl: (href, instructions) => {
-			set({ scrollUp: 0, log: [...state.log, { kind: "info" as const, text: `Open this address to sign in: ${href}${instructions ? `\n${instructions}` : ""}` }].slice(-40) });
+			scrollUp = 0;
+			log = [...log, { kind: "info" as const, text: `Open this address to sign in: ${href}${instructions ? `\n${instructions}` : ""}` }].slice(-40);
+			emit();
 			launch(href);
+		},
+	};
+	const viewState: State = {
+		get request() {
+			return machine.request();
+		},
+		set request(_v) {
+			// Request lifecycle is owned exclusively by OverlayMachine.
+		},
+		get log() {
+			return log;
+		},
+		set log(v) {
+			log = v;
+		},
+		get scrollUp() {
+			return scrollUp;
+		},
+		set scrollUp(v) {
+			scrollUp = v;
 		},
 	};
 	return {
 		io,
-		state: () => state,
+		state: () => viewState,
 		subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); },
-		cancelAll: () => { onCancel?.(); state.request?.reject(new SetupCancelled()); },
-		submit: () => {
-			const r = state.request;
-			if (r === undefined) return;
-			if (r.kind === "choose") {
-				const option = visibleOptions(r)[r.index];
-				if (option !== undefined && option.disabled === undefined) r.resolve(option.id);
-			} else r.resolve(r.value as never);
+		cancelAll: () => machine.cancelAll(),
+		submit: () => machine.submit(),
+		escape: () => machine.escape(),
+		touch: () => emit(),
+		reset: () => {
+			log = [];
+			scrollUp = 0;
+			emit();
 		},
-		escape: () => {
-			const r = state.request;
-			if (r?.kind === "choose" && r.filter !== "") { r.filter = ""; r.index = 0; r.offset = 0; set({}); return; }
-			if (r === undefined) onCancel?.();
-			else r.reject(new SetupCancelled());
-		},
-		touch: () => set({}),
-		reset: () => set({ log: [], scrollUp: 0 }),
 	};
 }
 
@@ -135,8 +146,8 @@ interface KeyInfo {
 
 /** What a key means for the open request. Pure. Ctrl+C is not handled here: each caller keeps its own meaning for it. */
 export function overlayKey(kind: Request["kind"] | undefined, input: string, key: KeyInfo): OverlayAction {
-	if (kind === undefined) return { t: "none" };
 	if (key.escape) return { t: "escape" };
+	if (kind === undefined) return { t: "none" };
 	const to = key.upArrow ? "up" : key.downArrow ? "down" : key.pageUp ? "pageUp" : key.pageDown ? "pageDown" : key.home ? "home" : key.end ? "end" : undefined;
 	if (to !== undefined) return { t: "move", to };
 	if (kind === "confirm" && !key.return) {
@@ -152,10 +163,11 @@ export function overlayKey(kind: Request["kind"] | undefined, input: string, key
 
 /** Apply an overlayKey action to the driver. `page` is the number of rows a PgUp or PgDn moves. */
 export function applyOverlay(driver: SetupDriver, action: OverlayAction, page: number): void {
+	if (action.t === "none") return;
+	if (action.t === "escape") { driver.escape(); return; }
 	const state = driver.state();
 	const r = state.request;
-	if (r === undefined || action.t === "none") return;
-	if (action.t === "escape") { driver.escape(); return; }
+	if (r === undefined) return;
 	if (action.t === "submit") { driver.submit(); return; }
 	if (action.t === "answer") {
 		if (r.kind === "confirm") { r.value = action.yes; driver.submit(); }
@@ -166,7 +178,7 @@ export function applyOverlay(driver: SetupDriver, action: OverlayAction, page: n
 		if (action.t === "move") {
 			r.index = action.to === "up" ? Math.max(0, r.index - 1) : action.to === "down" ? Math.min(last, r.index + 1) : action.to === "pageUp" ? Math.max(0, r.index - page) : action.to === "pageDown" ? Math.min(last, r.index + page) : action.to === "home" ? 0 : last;
 		} else {
-			r.filter = action.t === "backspace" ? r.filter.slice(0, -1) : r.filter + action.text;
+			r.filter = action.t === "backspace" ? dropLast(r.filter) : r.filter + action.text;
 			r.index = 0;
 			r.offset = 0;
 		}
@@ -174,7 +186,7 @@ export function applyOverlay(driver: SetupDriver, action: OverlayAction, page: n
 		// Scrolling the notices works for every other kind of request.
 		const delta = action.to === "up" ? 1 : action.to === "down" ? -1 : action.to === "pageUp" ? page : action.to === "pageDown" ? -page : 0;
 		state.scrollUp = action.to === "home" ? Number.MAX_SAFE_INTEGER : action.to === "end" ? 0 : Math.max(0, state.scrollUp + delta);
-	} else if (r.kind !== "confirm") r.value = action.t === "backspace" ? r.value.slice(0, -1) : r.value + action.text;
+	} else if (r.kind !== "confirm") r.value = action.t === "backspace" ? dropLast(r.value) : r.value + action.text;
 	driver.touch();
 }
 
@@ -191,8 +203,8 @@ const HINT_OTHER = "Up/Down/PgUp/PgDn/Home/End scroll  Enter confirm  Esc cancel
  * left after the title, the filter line and the two footer lines.
  */
 export function buildFrame(state: State, cols: number, rows: number): FrameLine[] {
-	const width = Math.max(10, cols - 1);
-	const avail = Math.max(6, rows - 1);
+	const width = Math.max(1, cols - 1);
+	const avail = Math.max(1, rows - 1);
 	const request = state.request;
 	const logLines: FrameLine[] = state.log.flatMap((entry) => wrap(entry.text, width).map((text) => ({ text, color: entry.kind === "error" ? THEME.error : entry.kind === "warn" ? THEME.warn : undefined })));
 	const out: FrameLine[] = [];
@@ -221,8 +233,8 @@ export function buildFrame(state: State, cols: number, rows: number): FrameLine[
 	const pinned: FrameLine[] = [];
 	if (request?.kind === "secret" || request?.kind === "text") {
 		const shown = request.kind === "secret" ? (request.value === "" ? "" : SECRET_MASK) : request.value;
-		const tail = [...shown].slice(-(width - 3)).join("");
-		pinned.push(...wrap(request.message, width).slice(0, 2).map((text) => ({ text, bold: true })), { text: `> ${tail}` });
+		const tailText = width > 2 ? tailColumns(shown, width - 2) : "";
+		pinned.push(...wrap(request.message, width).slice(0, 2).map((text) => ({ text, bold: true })), { text: clip(`> ${tailText}`, width) });
 	}
 	else if (request?.kind === "confirm") pinned.push(...wrap(`${request.message} [${request.value ? "Y/n" : "y/N"}]`, width).slice(0, 3).map((text) => ({ text, bold: true })));
 	const height = Math.max(1, avail - pinned.length - 2);
@@ -230,7 +242,7 @@ export function buildFrame(state: State, cols: number, rows: number): FrameLine[
 	const end = Math.max(Math.min(height, total), total - state.scrollUp);
 	const start = Math.max(0, end - height);
 	out.push(...logLines.slice(start, end), ...pinned);
-	out.push(...footer(total > height ? indicator(start, end, total) : "", request === undefined ? "" : HINT_OTHER));
+	out.push(...footer(total > height ? indicator(start, end, total) : "", request === undefined ? (logLines.length > 0 ? "Esc cancel" : "") : HINT_OTHER));
 	return out.slice(0, avail);
 }
 

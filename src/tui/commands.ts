@@ -2,6 +2,7 @@
 // picker above the input. All pure; the Ink layer and runCommand call them.
 
 import { CONCLAVE_MEMBERS, SETTING_FIELDS } from "../config.ts";
+import { THEME_IDS } from "./appearance.ts";
 
 export interface CommandInfo {
 	name: string;
@@ -22,6 +23,9 @@ export const COMMANDS: readonly CommandInfo[] = [
 	{ name: "skills", description: "list the skills the chat can use" },
 	{ name: "learn", description: "the learning loop: status, proposals, undo", args: "[now | accept <name> | reject <name|all> | undo <name> | retry | skip]" },
 	{ name: "telemetry", description: "model requests, latency and cost of the last 24 hours" },
+	{ name: "theme", description: "switch theme or open appearance settings", args: "[crimson | midnight | emerald | amber | violet | paper]" },
+	{ name: "codemode", description: "toggle, inspect or test Piroboros's independent codemode sandbox", args: "[on | off | status | tools | eval <code>]" },
+	{ name: "layer", description: "instant checkpoints, branches, diff, rewind and 3-way merge", args: "[status | save [note] | log | diff [ref] | branch [name] | switch <branch> | rewind <ref> | merge <branch> | delete <branch>]" },
 ];
 
 /** A loaded skill, as the command table sees it. */
@@ -30,8 +34,10 @@ export interface SkillCommand {
 	description: string;
 }
 
+const KNOWN_COMMAND_NAMES = new Set(COMMANDS.map((command) => command.name));
+
 /** The skills that are commands: a name that starts with a letter, and no built-in command of the same name (that one wins). */
-const commandSkills = (skills: readonly SkillCommand[]): SkillCommand[] => skills.filter((skill) => /^[a-z]/u.test(skill.name) && !COMMANDS.some((command) => command.name === skill.name));
+const commandSkills = (skills: readonly SkillCommand[]): SkillCommand[] => skills.filter((skill) => /^[a-z]/u.test(skill.name) && !KNOWN_COMMAND_NAMES.has(skill.name));
 
 export interface ParsedSlash {
 	name: string;
@@ -68,8 +74,12 @@ function distance(a: string, b: string): number {
 export function unknownCommand(text: string, skills: readonly SkillCommand[] = [], declined: readonly string[] = []): string | undefined {
 	const name = parseSlash(text, skills)?.name;
 	if (name === undefined) return undefined;
+	if (KNOWN_COMMAND_NAMES.has(name)) return undefined;
+	for (let i = 0; i < skills.length; i++) {
+		const s = skills[i]!;
+		if (s.name === name && /^[a-z]/u.test(s.name)) return undefined;
+	}
 	const known = [...COMMANDS.map((command) => command.name), ...commandSkills(skills).map((skill) => skill.name)];
-	if (known.includes(name)) return undefined;
 	if (declined.includes(name)) return "project skill declined; /reload asks again after it changes";
 	const near = known.map((candidate) => ({ known: candidate, d: distance(name, candidate) })).sort((a, b) => a.d - b.d)[0]!;
 	return `unknown command /${name}${near.d <= 2 && near.d < name.length ? `; did you mean /${near.known}?` : ""}`;
@@ -136,6 +146,9 @@ export function suggest(value: string, models: readonly ModelOption[] = [], logi
 		return models.filter((model) => model.ref.toLowerCase().includes(needle)).map((model) => ({ complete: `/model ${model.ref}`, label: model.ref, ...(model.disabled === undefined ? {} : { disabled: model.disabled }) }));
 	}
 	if (name === "conclave") return tokens.length > 1 ? [] : words(lead, last, ["approve", "cancel", "status", "undo", "merge", "discard", "retry"]);
+	if (name === "theme") return tokens.length > 1 ? [] : words(lead, last, THEME_IDS);
+	if (name === "codemode") return tokens.length > 1 ? [] : words(lead, last, ["on", "off", "status", "tools", "eval"], ["eval"]);
+	if (name === "layer") return tokens.length > 1 ? [] : words(lead, last, ["status", "save", "log", "diff", "branch", "switch", "rewind", "merge", "delete"], ["save", "diff", "branch", "switch", "rewind", "merge", "delete"]);
 	if (name === "thinking-steps") {
 		if (tokens.length === 1) return words(lead, last, [...MODES, "global"], ["global"]);
 		return tokens.length === 2 && tokens[0] === "global" ? words(lead, last, [...MODES, "clear"]) : [];

@@ -6,8 +6,53 @@ import { THEME } from "./theme.ts";
 
 const segmenter = new Intl.Segmenter();
 
+/** True when every code unit is printable ASCII (0x20..0x7E), where display width === string.length. */
+export function isAsciiPrintable(text: string): boolean {
+	for (let i = 0; i < text.length; i++) {
+		const c = text.charCodeAt(i);
+		if (c < 0x20 || c > 0x7e) return false;
+	}
+	return true;
+}
+
+/** True when every code unit is a verified 1-column standalone glyph whose `.toLowerCase()` preserves 1:1 UTF-16 length. */
+export function isSingleWidthFast(text: string): boolean {
+	for (let i = 0; i < text.length; i++) {
+		const c = text.charCodeAt(i);
+		if (c >= 0x20 && c <= 0x7e) continue;
+		if (c >= 0x2500 && c <= 0x257f) continue;
+		if (
+			c === 0x00b7 ||
+			c === 0x2022 ||
+			c === 0x2026 ||
+			(c >= 0x2190 && c <= 0x2193) ||
+			c === 0x22ee ||
+			c === 0x25b8 ||
+			c === 0x25c6 ||
+			c === 0x25c9 ||
+			c === 0x25cb ||
+			c === 0x25cf ||
+			c === 0x2713 ||
+			c === 0x2717
+		) {
+			continue;
+		}
+		return false;
+	}
+	return true;
+}
+
+/** Display column width with O(n) zero-allocation ASCII and verified UI-glyph fast path. */
+export function fastWidth(text: string): number {
+	return isSingleWidthFast(text) ? text.length : stringWidth(text);
+}
+
 /** Split `text` after the longest run of whole characters that fits `width` columns; `force` takes one character even when it is wider. */
 function takeColumns(text: string, width: number, force = false): [string, string] {
+	if (isSingleWidthFast(text)) {
+		const n = Math.min(text.length, Math.max(force ? 1 : 0, width));
+		return [text.slice(0, n), text.slice(n)];
+	}
 	let used = 0;
 	let head = "";
 	for (const { segment } of segmenter.segment(text)) {
@@ -26,28 +71,98 @@ function takeColumns(text: string, width: number, force = false): [string, strin
  */
 export function wrap(text: string, width: number): string[] {
 	const w = Math.max(1, width);
+	if (text.length === 0) return [""];
+	if (text.length <= w && isAsciiPrintable(text) && text.charCodeAt(0) !== 0x20) {
+		return [text];
+	}
 	const out: string[] = [];
 	for (const raw of sanitizeTerminal(text).split("\n")) {
-		const paragraph = raw.replace(/\t/gu, "    ");
-		const lead = /^ */u.exec(paragraph)![0];
-		const indent = lead.length * 2 < w ? lead : "";
-		const parts = paragraph.slice(lead.length).split(/( +)/u); // words and the space runs between them, alternating
+		const paragraph = raw.includes("\t") ? raw.replace(/\t/gu, "    ") : raw;
+		if (paragraph.length <= w && isAsciiPrintable(paragraph) && (paragraph.length === 0 || paragraph.charCodeAt(0) !== 0x20)) {
+			out.push(paragraph);
+			continue;
+		}
+		if (isAsciiPrintable(paragraph)) {
+			const len = paragraph.length;
+			let leadLen = 0;
+			while (leadLen < len && paragraph.charCodeAt(leadLen) === 0x20) leadLen += 1;
+			const indent = leadLen * 2 < w ? paragraph.slice(0, leadLen) : "";
+			const indentW = indent.length;
+			let line = indent;
+			let lineW = indentW;
+			let filled = false;
+			let pos = leadLen;
+			let gapStart = leadLen;
+			let hasGap = false;
+			while (pos < len) {
+				const wordStart = pos;
+				while (pos < len && paragraph.charCodeAt(pos) !== 0x20) pos += 1;
+				if (pos > wordStart) {
+					const wordLen = pos - wordStart;
+					const gapLen = filled && hasGap ? wordStart - gapStart : 0;
+					if (filled && lineW + gapLen + wordLen > w) {
+						out.push(line);
+						line = indent;
+						lineW = indentW;
+						filled = false;
+					}
+					if (filled && hasGap && wordStart > gapStart) {
+						line += paragraph.slice(gapStart, wordStart);
+						lineW += wordStart - gapStart;
+					}
+					let remStart = wordStart;
+					while (lineW + (pos - remStart) > w) {
+						const take = Math.max(1, w - lineW);
+						line += paragraph.slice(remStart, remStart + take);
+						out.push(line);
+						line = indent;
+						lineW = indentW;
+						remStart += take;
+					}
+					if (pos > remStart) {
+						line += paragraph.slice(remStart, pos);
+						lineW += pos - remStart;
+					}
+					filled = true;
+				}
+				gapStart = pos;
+				while (pos < len && paragraph.charCodeAt(pos) === 0x20) pos += 1;
+				hasGap = pos > gapStart;
+			}
+			out.push(filled ? line : "");
+			continue;
+		}
+		let leadLen = 0;
+		while (leadLen < paragraph.length && paragraph.charCodeAt(leadLen) === 0x20) leadLen += 1;
+		const indent = leadLen * 2 < w ? paragraph.slice(0, leadLen) : "";
+		const indentW = indent.length;
+		const parts = paragraph.slice(leadLen).split(/( +)/u); // words and the space runs between them, alternating
 		let line = indent;
+		let lineW = indentW;
 		let filled = false;
 		for (let i = 0; i < parts.length; i += 2) {
 			let rest = parts[i]!;
 			if (rest === "") continue;
 			let gap = i === 0 ? "" : parts[i - 1]!;
-			if (filled && stringWidth(line) + gap.length + stringWidth(rest) > w) { out.push(line); line = indent; filled = false; }
+			let restW = fastWidth(rest);
+			if (filled && lineW + gap.length + restW > w) {
+				out.push(line);
+				line = indent;
+				lineW = indentW;
+				filled = false;
+			}
 			if (!filled) gap = "";
-			while (stringWidth(line) + stringWidth(rest) > w) {
-				const [head, more] = takeColumns(rest, Math.max(1, w - stringWidth(line)), true);
-				if (more === "") { rest = head; break; } // a wide character wider than the line
+			while (lineW + restW > w) {
+				const [head, more] = takeColumns(rest, Math.max(1, w - lineW), true);
+				if (more === "") { rest = head; restW = fastWidth(rest); break; } // a wide character wider than the line
 				out.push(line + head);
 				line = indent;
+				lineW = indentW;
 				rest = more;
+				restW = fastWidth(rest);
 			}
 			line += gap + rest;
+			lineW += gap.length + restW;
 			filled = true;
 		}
 		out.push(filled ? line : "");
@@ -57,7 +172,11 @@ export function wrap(text: string, width: number): string[] {
 
 /** The last columns of `text` that fit `width`, with newlines shown as spaces. The input row uses it so a long draft shows its end. */
 export function tail(text: string, width: number): string {
-	const parts = [...segmenter.segment(sanitizeTerminal(text).replace(/\n/gu, " "))].map((part) => part.segment);
+	const clean = sanitizeTerminal(text).replace(/\n/gu, " ");
+	if (isAsciiPrintable(clean)) {
+		return clean.length <= width ? clean : clean.slice(clean.length - width);
+	}
+	const parts = [...segmenter.segment(clean)].map((part) => part.segment);
 	let used = 0;
 	let from = parts.length;
 	while (from > 0) {
@@ -72,7 +191,7 @@ export function tail(text: string, width: number): string {
 /** Cut one line to `width` columns, ending in an ellipsis when it was shortened. */
 export function clip(line: string, width: number): string {
 	const text = sanitizeTerminal(line).replace(/\n/gu, " ");
-	if (stringWidth(text) <= width) return text;
+	if (fastWidth(text) <= width) return text;
 	return width <= 1 ? takeColumns(text, width)[0] : `${takeColumns(text, width - 1)[0]}…`;
 }
 
@@ -107,9 +226,13 @@ export function indicator(start: number, end: number, total: number): string {
 export interface Span {
 	text: string;
 	color?: string;
+	/** Semantic syntax token role, used by the web UI to re-theme code blocks dynamically. */
+	token?: string;
 	/** A background color (a pill badge). It changes no width. */
 	bg?: string;
 	bold?: boolean;
+	italic?: boolean;
+	dim?: boolean;
 }
 
 /** `text` without its last whole character (a grapheme: an emoji or a letter with a mark goes at once). */
@@ -140,9 +263,34 @@ export function spansOf(line: FrameLine): Span[] {
  * (label, gap, value), so a cluster never straddles two spans and the cut can be mapped back by length.
  */
 export function spanRow(spans: readonly Span[], width: number): Span[] {
-	const clean = spans.map((span) => ({ ...span, text: sanitizeTerminal(span.text).replace(/\n/gu, " ") }));
-	const text = clean.map((span) => span.text).join("");
-	if (stringWidth(text) <= width) return clean;
+	let dirty = false;
+	let text = "";
+	for (let i = 0; i < spans.length; i++) {
+		const rawText = spans[i]!.text;
+		const sanitized = sanitizeTerminal(rawText);
+		if (sanitized !== rawText || sanitized.includes("\n")) {
+			dirty = true;
+			break;
+		}
+		text += rawText;
+	}
+	if (!dirty && fastWidth(text) <= width) {
+		return spans.slice();
+	}
+	let clean: Span[];
+	if (!dirty) {
+		clean = spans.slice();
+	} else {
+		clean = new Array<Span>(spans.length);
+		text = "";
+		for (let i = 0; i < spans.length; i++) {
+			const span = spans[i]!;
+			const t = sanitizeTerminal(span.text).replace(/\n/gu, " ");
+			clean[i] = t === span.text ? span : { ...span, text: t };
+			text += t;
+		}
+		if (fastWidth(text) <= width) return clean;
+	}
 	const head = takeColumns(text, width <= 1 ? width : width - 1)[0];
 	const ellipsis = width <= 1 ? "" : "…";
 	const out: Span[] = [];
@@ -164,7 +312,9 @@ export function spanRow(spans: readonly Span[], width: number): Span[] {
 /** A row drawn from spans, cut to `width`. */
 export function spanLine(spans: readonly Span[], width: number): FrameLine {
 	const cut = spanRow(spans, width);
-	return { text: cut.map((span) => span.text).join(""), spans: cut };
+	let text = "";
+	for (let i = 0; i < cut.length; i++) text += cut[i]!.text;
+	return { text, spans: cut };
 }
 
 /** What the frame would like to show, in rows. Arrays hold the rows of each item, oldest first. */

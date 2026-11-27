@@ -2,10 +2,12 @@ import { statSync } from "node:fs";
 import stringWidth from "string-width";
 import { createElement, useEffect, useRef, useState, type ReactElement } from "react";
 import { Box, render, useApp, useCursor, useInput, usePaste, useStdout } from "ink";
-import { ctx, LiveDoc, recentEntries, ROOT, SessionFailed } from "../durable.ts";
+import { AgentDoc, ctx, LiveDoc, recentEntries, ROOT, SessionFailed } from "../durable.ts";
+import { registerCache } from "../cache-telemetry.ts";
 import type { Runtime } from "../runtime.ts";
 import type { MemoryStatus } from "../memory/host.ts";
 import { PendingDoc, type TurnStatus } from "../chat/turn.ts";
+import { entryTimestamp } from "../chat/log.ts";
 import { statusText } from "../chat/status.ts";
 import { isStuckStop, STUCK_STOP_CODE } from "../chat/stuck.ts";
 import { ViewDoc } from "../chat/tree.ts";
@@ -13,13 +15,26 @@ import { viewBanner } from "../chat/view.ts";
 import { COMMANDS, suggest, unknownCommand, type LoginOption, type ModelOption, type PickEntry } from "./commands.ts";
 import { skillsReport } from "../skills.ts";
 import { runSettings, SECURITY_CONFIRM } from "./settings.ts";
+import { createHistory } from "./history.ts";
+import { highlightFrameLine, scrollOffsetForRow, searchChatLines } from "./chat-search.ts";
+import {
+	chatSearchActiveKey,
+	chatSearchQuery,
+	initialChatSearchState,
+	isChatSearchOpen,
+	transitionChatSearch,
+	type ChatSearchState,
+} from "../state/chat-search-fsm.ts";
+import { activeUiOwner } from "../state/input-fsm.ts";
+import { activateTuiTheme, getTheme, isValidThemeId, loadAppearance, saveAppearance, THEME_IDS } from "./appearance.ts";
+import { messageFrameRows } from "./highlight.ts";
 import { route, type Keys, type Owner } from "./keys.ts";
 import { ConclavePane, formatDuration, paneLines, paneVisible, pill, rightPanelLines, seatsOf, SIDE_BY_SIDE_MIN_COLUMNS, textOf, toolCallParts, toolCallText, usePane, type PillState } from "./pane.ts";
 import { panelLines, SessionPanel, type PanelData } from "./panel.ts";
 import { buildPicker, PICKER_MAX_ROWS } from "./picker.ts";
 import { rowsOf } from "./sanitize.ts";
 import { applyOverlay, buildFrame, createSetupDriver, type SetupDriver } from "./setup.ts";
-import { THEME } from "./theme.ts";
+import { getActiveThemeVersion, onThemeChange, THEME } from "./theme.ts";
 import { allocate, chatIndicator, chatWindow, clip, dropLast, spanLine, spanRow, spansOf, tail, wrap, type FrameLine, type Span } from "./viewport.ts";
 import { runLogin, SetupCancelled, type SetupIO } from "../setup.ts";
 import { modelChoices, providerChoices, resolveModel } from "../models.ts";
@@ -183,8 +198,24 @@ export function headerRow(running: boolean, status: TurnStatus, conclave: { done
 	return spanLine([...left, { text: " ".repeat(Math.max(2, width - size(left) - size(right))) }, ...right], width);
 }
 
-/** A full-width rule in the border color. */
-const ruleLine = (width: number): FrameLine => spanLine([{ text: "─".repeat(width), color: THEME.border }], width);
+/** A full-width rule in the border color (U+2500 is provably safe and 1 column wide). */
+let ruleLineThemeBorder = "";
+const ruleLineCache = new Map<number, FrameLine>();
+const ruleLine = (width: number): FrameLine => {
+	const w = Math.max(0, width);
+	const border = THEME.border;
+	if (border !== ruleLineThemeBorder) {
+		ruleLineCache.clear();
+		ruleLineThemeBorder = border;
+	}
+	const hit = ruleLineCache.get(w);
+	if (hit !== undefined) return hit;
+	const text = "─".repeat(w);
+	const line: FrameLine = { text, spans: w === 0 ? [] : [{ text, color: border }] };
+	if (ruleLineCache.size >= 64) ruleLineCache.clear();
+	ruleLineCache.set(w, line);
+	return line;
+};
 
 /** The local HH:MM of an epoch time in ms. */
 const clock = (ms: number): string => { const at = new Date(ms); return `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`; };
@@ -198,6 +229,8 @@ export interface Line {
 	key: string;
 	role: "user" | "assistant" | "tool" | "system" | "error" | "hint" | "report";
 	text: string;
+	/** Entry creation time (epoch ms), when present on user and assistant entries. */
+	timestamp?: number;
 	/** Assistant lines: the thinking blocks of the entry, for the thinking panel. Absent on an entry with only tool calls. */
 	thinking?: ThinkingSourceBlock[];
 	/** Reports: the member that wrote it, and whether the report says the member did not finish. */
@@ -216,71 +249,119 @@ export interface Line {
 type Entry = Awaited<ReturnType<typeof recentEntries>>[number];
 type Block = { type?: string; text?: string; name?: string; arguments?: unknown };
 
+const linesOfMemo = new WeakMap<readonly Entry[], { len: number; firstId: unknown; lastId: unknown; lines: Line[] }>();
+const entryLinesMemo = new WeakMap<Entry, { id: unknown; model: unknown; at: unknown; lines: Line[] }>();
+
+const linesOfMetrics = registerCache({
+	name: "tui.linesOfMemo",
+	file: "src/tui/app.ts",
+	policy: "WeakMap (GC-bounded)",
+	maxCap: "weak",
+});
+const entryLinesMetrics = registerCache({
+	name: "tui.entryLinesMemo",
+	file: "src/tui/app.ts",
+	policy: "WeakMap (GC-bounded)",
+	maxCap: "weak",
+});
+
 export function linesOf(entries: readonly Entry[]): Line[] {
+	const len = entries.length;
+	const firstId = len > 0 ? entries[0]!.id : undefined;
+	const lastId = len > 0 ? entries[len - 1]!.id : undefined;
+	const cached = linesOfMemo.get(entries);
+	if (cached !== undefined && cached.len === len && cached.firstId === firstId && cached.lastId === lastId) {
+		linesOfMetrics.hit();
+		return cached.lines;
+	}
+	linesOfMetrics.miss();
 	const out: Line[] = [];
 	// The marker entry before a user entry says which of its blocks are Conclave reports.
 	let marker: Array<{ source?: unknown; member?: unknown } | null> | undefined;
-	for (const entry of entries.slice().reverse()) {
+	let markerAt: number | undefined;
+	for (let idx = len - 1; idx >= 0; idx--) {
+		const entry = entries[idx]!;
 		if (entry.kind === "piroboros.turn") {
 			const items = (entry.data as { items?: unknown } | undefined)?.items;
 			marker = Array.isArray(items) ? (items as typeof marker) : [];
+			markerAt = entryTimestamp(entry);
 			continue;
 		}
 		const message = (entry.model as Array<{ role?: string; content?: unknown; toolName?: string; isError?: boolean }> | undefined)?.[0];
 		if (message === undefined) continue;
+		const canUseEntryMemo = !(message.role === "user" && marker !== undefined);
+		const entryAt = (entry as { at?: unknown }).at;
+		if (canUseEntryMemo) {
+			const cachedEntry = entryLinesMemo.get(entry);
+			if (cachedEntry !== undefined && cachedEntry.id === entry.id && cachedEntry.model === entry.model && Object.is(cachedEntry.at, entryAt)) {
+				entryLinesMetrics.hit();
+				for (let k = 0; k < cachedEntry.lines.length; k++) out.push(cachedEntry.lines[k]!);
+				continue;
+			}
+			entryLinesMetrics.miss();
+		}
+		const produced: Line[] = [];
+		const stamp = entryTimestamp(entry);
 		const failed = message as { role?: string; stopReason?: string; errorMessage?: string; provider?: string; model?: string };
 		if (failed.role === "assistant" && failed.stopReason === "error") {
-			out.push({ key: `${entry.id}e`, role: "error", text: `error: ${failed.provider ?? "?"}/${failed.model ?? "?"}: ${friendlyError(failed.errorMessage ?? "the provider returned an error")}` });
-			out.push({ key: `${entry.id}h`, role: "hint", text: errorHint(failed.errorMessage ?? "") });
-			continue;
+			produced.push({ key: `${entry.id}e`, role: "error", text: `error: ${failed.provider ?? "?"}/${failed.model ?? "?"}: ${friendlyError(failed.errorMessage ?? "the provider returned an error")}` });
+			produced.push({ key: `${entry.id}h`, role: "hint", text: errorHint(failed.errorMessage ?? "") });
+		} else if (isStuckStop(entry)) {
+			produced.push({ key: `${entry.id}s`, role: "error", text: `stopped (${STUCK_STOP_CODE}): the same call kept failing, so the turn was ended` });
+		} else {
+			const content = message.content;
+			const blocks: Block[] = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? (content as Block[]).filter((block) => block !== null && typeof block === "object") : [];
+			const textOnly = blocks.map((block) => (block.type === "text" ? block.text ?? "" : "")).join("");
+			if (message.role === "user") {
+				const items = marker;
+				const userTime = stamp ?? markerAt;
+				const timestamp = typeof userTime === "number" && Number.isFinite(userTime) ? userTime : undefined;
+				marker = undefined;
+				markerAt = undefined;
+				let user: string[] = [];
+				let firstUser = true;
+				const flush = (at: number): void => {
+					if (user.length > 0) produced.push({ key: firstUser ? String(entry.id) : `${entry.id}u${at}`, role: "user", text: user.join("\n"), ...(timestamp === undefined ? {} : { timestamp }) });
+					if (user.length > 0) firstUser = false;
+					user = [];
+				};
+				blocks.forEach((block, k) => {
+					const text = block.type === "text" ? block.text ?? "" : "";
+					if (text === "") return;
+					const item = items?.[k];
+					if (item?.source !== "conclave") { user.push(text); return; }
+					flush(k);
+					const named = /^\[([^\]\n]*)\] report\n?/u.exec(text);
+					const member = typeof item.member === "string" ? item.member : named?.[1] ?? "member";
+					const body = named === null ? text : text.slice(named[0].length);
+					const [first = "", ...rest] = body.split("\n");
+					produced.push({ key: `${entry.id}:${k}`, role: "report", member, failed: first.startsWith("FAILED"), text: (first.startsWith("FAILED") ? [friendlyError(first), ...rest] : [first, ...rest]).join("\n") });
+				});
+				flush(blocks.length);
+			} else if (message.role === "toolResult") {
+				if (textOnly.length > 0) {
+					if (message.isError === true) {
+						const detail = textOnly.replace(/<\/?harness>/gu, "").trim().replace(/^\[error\] ?/u, "");
+						produced.push({ key: String(entry.id), role: "error", bounded: true, text: `tool error (${message.toolName ?? "tool"}): ${detail}`, toolName: message.toolName ?? "tool", detail });
+					} else produced.push({ key: String(entry.id), role: "tool", bounded: true, text: textOnly });
+				}
+			} else {
+				const callBlocks = blocks.filter((block) => block.type === "toolCall");
+				const calls = callBlocks.map((block) => toolCallText(block));
+				const text = message.role === "assistant" ? [textOnly, ...calls].filter((part) => part !== "").join("\n") : textOnly;
+				if (text.length > 0) {
+					const thinking = message.role === "assistant" ? thinkingBlocksOf(message) : undefined;
+					const timestamp = message.role === "assistant" && typeof stamp === "number" && Number.isFinite(stamp) ? stamp : undefined;
+					produced.push({ key: String(entry.id), role: message.role === "assistant" ? "assistant" : "system", text, ...(timestamp === undefined ? {} : { timestamp }), ...(message.role === "assistant" ? { body: textOnly, calls: callBlocks.map((block) => toolCallParts(block)) } : {}), ...(thinking === undefined || (textOnly === "" && thinking.length === 0) ? {} : { thinking }) });
+				}
+			}
 		}
-		if (isStuckStop(entry)) {
-			out.push({ key: `${entry.id}s`, role: "error", text: `stopped (${STUCK_STOP_CODE}): the same call kept failing, so the turn was ended` });
-			continue;
+		if (canUseEntryMemo) {
+			entryLinesMemo.set(entry, { id: entry.id, model: entry.model, at: entryAt, lines: produced });
 		}
-		const content = message.content;
-		const blocks: Block[] = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? (content as Block[]).filter((block) => block !== null && typeof block === "object") : [];
-		const textOnly = blocks.map((block) => (block.type === "text" ? block.text ?? "" : "")).join("");
-		if (message.role === "user") {
-			const items = marker;
-			marker = undefined;
-			let user: string[] = [];
-			let firstUser = true;
-			const flush = (at: number): void => {
-				if (user.length > 0) out.push({ key: firstUser ? String(entry.id) : `${entry.id}u${at}`, role: "user", text: user.join("\n") });
-				if (user.length > 0) firstUser = false;
-				user = [];
-			};
-			blocks.forEach((block, k) => {
-				const text = block.type === "text" ? block.text ?? "" : "";
-				if (text === "") return;
-				const item = items?.[k];
-				if (item?.source !== "conclave") { user.push(text); return; }
-				flush(k);
-				const named = /^\[([^\]\n]*)\] report\n?/u.exec(text);
-				const member = typeof item.member === "string" ? item.member : named?.[1] ?? "member";
-				const body = named === null ? text : text.slice(named[0].length);
-				const [first = "", ...rest] = body.split("\n");
-				out.push({ key: `${entry.id}:${k}`, role: "report", member, failed: first.startsWith("FAILED"), text: (first.startsWith("FAILED") ? [friendlyError(first), ...rest] : [first, ...rest]).join("\n") });
-			});
-			flush(blocks.length);
-			continue;
-		}
-		if (message.role === "toolResult") {
-			if (textOnly.length === 0) continue;
-			if (message.isError === true) {
-				const detail = textOnly.replace(/<\/?harness>/gu, "").trim().replace(/^\[error\] ?/u, "");
-				out.push({ key: String(entry.id), role: "error", bounded: true, text: `tool error (${message.toolName ?? "tool"}): ${detail}`, toolName: message.toolName ?? "tool", detail });
-			} else out.push({ key: String(entry.id), role: "tool", bounded: true, text: textOnly });
-			continue;
-		}
-		const callBlocks = blocks.filter((block) => block.type === "toolCall");
-		const calls = callBlocks.map((block) => toolCallText(block));
-		const text = message.role === "assistant" ? [textOnly, ...calls].filter((part) => part !== "").join("\n") : textOnly;
-		if (text.length === 0) continue;
-		const thinking = message.role === "assistant" ? thinkingBlocksOf(message) : undefined;
-		out.push({ key: String(entry.id), role: message.role === "assistant" ? "assistant" : "system", text, ...(message.role === "assistant" ? { body: textOnly, calls: callBlocks.map((block) => toolCallParts(block)) } : {}), ...(thinking === undefined || (textOnly === "" && thinking.length === 0) ? {} : { thinking }) });
+		for (let k = 0; k < produced.length; k++) out.push(produced[k]!);
 	}
+	linesOfMemo.set(entries, { len, firstId, lastId, lines: out });
 	return out;
 }
 
@@ -303,7 +384,7 @@ export function lastResponseOf(entries: readonly Entry[]): LastResponse | undefi
 	return undefined;
 }
 
-const IDLE_KEYS = "Enter sends, / commands, PgUp scrolls, Ctrl+T thinking, Ctrl+C exits";
+const IDLE_KEYS = "Enter sends, / commands, ↑/↓ history, Ctrl+F search, PgUp scrolls, Ctrl+T thinking, Ctrl+C exits";
 const RUNNING_KEYS = "Esc or Ctrl+C stops the turn, PgUp scrolls";
 const ASSISTANT_LABEL = "◆ piroboros";
 const INDENT = "  ";
@@ -318,7 +399,8 @@ function capRows(source: string, width: number): { rows: string[]; more: number 
 	const rows: string[] = [];
 	let whole = 0;
 	for (const text of sourceLines) {
-		const wrapped = wrap([...text].slice(0, 6 * width).join(""), width);
+		const limit = 6 * width;
+		const wrapped = wrap(text.length <= limit ? text : [...text].slice(0, limit).join(""), width);
 		if (rows.length + wrapped.length > 3) { rows.push(...wrapped.slice(0, 3 - rows.length)); break; }
 		rows.push(...wrapped);
 		whole += 1;
@@ -336,11 +418,70 @@ export function groupOf(line: Line): string | undefined {
 	return line.role === "report" ? `report:${line.key}` : undefined;
 }
 
+const labelPlanMemo = new WeakMap<readonly Line[], { len: number; plan: { marks: Array<{ label: boolean; blank: boolean }>; group: string | undefined } }>();
+const labelPlanMetrics = registerCache({
+	name: "tui.labelPlanMemo",
+	file: "src/tui/app.ts",
+	policy: "WeakMap + prefix-reuse",
+	maxCap: "weak",
+});
+let lastLabelPlan: { lines: readonly Line[]; plan: { marks: Array<{ label: boolean; blank: boolean }>; group: string | undefined } } | undefined;
+
 /**
  * Which framed lines start a group (a label row), and which of those are user labels (a blank row before them), plus the group
  * the chat ends in. A label row comes when the group differs from that of the last line that has one.
  */
 export function labelPlan(lines: readonly Line[]): { marks: Array<{ label: boolean; blank: boolean }>; group: string | undefined } {
+	const cached = labelPlanMemo.get(lines);
+	if (cached !== undefined && cached.len === lines.length) {
+		labelPlanMetrics.hit();
+		return cached.plan;
+	}
+	// Incremental prefix reuse when streaming appends or updates only the tail of a newly allocated array.
+	if (lastLabelPlan !== undefined && lines.length >= lastLabelPlan.lines.length && lastLabelPlan.lines.length > 0) {
+		const prevLines = lastLabelPlan.lines;
+		const prevLen = prevLines.length;
+		let prefixEnd = prevLen;
+		// Check if the shared prefix holds identical Line object references (or if only the last line changed).
+		if (lines[0] === prevLines[0]) {
+			if (lines[prevLen - 1] !== prevLines[prevLen - 1]) prefixEnd = prevLen - 1;
+			let same = prefixEnd > 0;
+			for (let i = 0; i < prefixEnd; i++) {
+				if (lines[i] !== prevLines[i]) {
+					same = false;
+					break;
+				}
+			}
+			if (same) {
+				labelPlanMetrics.hit();
+				const marks = lastLabelPlan.plan.marks.slice(0, prefixEnd);
+				let group: string | undefined;
+				if (prefixEnd === prevLen) {
+					group = lastLabelPlan.plan.group;
+				} else {
+					for (let i = prefixEnd - 1; i >= 0; i--) {
+						const g = groupOf(lines[i]!);
+						if (g !== undefined) {
+							group = g;
+							break;
+						}
+					}
+				}
+				for (let i = prefixEnd; i < lines.length; i++) {
+					const line = lines[i]!;
+					const next = groupOf(line);
+					const label = next !== undefined && next !== group;
+					if (next !== undefined) group = next;
+					marks.push({ label, blank: label && line.role === "user" });
+				}
+				const plan = { marks, group };
+				labelPlanMemo.set(lines, { len: lines.length, plan });
+				lastLabelPlan = { lines, plan };
+				return plan;
+			}
+		}
+	}
+	labelPlanMetrics.miss();
 	let group: string | undefined;
 	const marks = lines.map((line) => {
 		const next = groupOf(line);
@@ -348,45 +489,298 @@ export function labelPlan(lines: readonly Line[]): { marks: Array<{ label: boole
 		if (next !== undefined) group = next;
 		return { label, blank: label && line.role === "user" };
 	});
-	return { marks, group };
+	const plan = { marks, group };
+	labelPlanMemo.set(lines, { len: lines.length, plan });
+	lastLabelPlan = { lines, plan };
+	return plan;
+}
+
+interface FramedRowCacheEntry {
+	key: string;
+	role: Line["role"];
+	text: string;
+	body: string | undefined;
+	timestamp: number | undefined;
+	member: string | undefined;
+	failed: boolean | undefined;
+	bounded: boolean | undefined;
+	calls: Line["calls"];
+	toolName: string | undefined;
+	detail: string | undefined;
+	rows: FrameLine[];
+}
+
+const FRAMED_ROWS_MAX_VARIANTS = 16;
+interface FramedRowVariantBucket {
+	themeVersion: number;
+	s0: boolean;
+	w0: number;
+	l0: boolean;
+	b0: boolean;
+	e0: FramedRowCacheEntry | undefined;
+	s1: boolean;
+	w1: number;
+	l1: boolean;
+	b1: boolean;
+	e1: FramedRowCacheEntry | undefined;
+	entries: Map<string, FramedRowCacheEntry>;
+}
+const framedRowsMemo = new WeakMap<Line, FramedRowVariantBucket>();
+const framedRowsMetrics = registerCache({
+	name: "tui.framedRowsMemo",
+	file: "src/tui/app.ts",
+	policy: "WeakMap + per-Line LRU(16)",
+	maxCap: FRAMED_ROWS_MAX_VARIANTS,
+});
+const fnIdentityMemo = new WeakMap<object, number>();
+let nextIdentityId = 1;
+const objectId = (obj: object): number => {
+	let id = fnIdentityMemo.get(obj);
+	if (id === undefined) {
+		id = nextIdentityId++;
+		fnIdentityMemo.set(obj, id);
+	}
+	return id;
+};
+
+function matchesLineSnapshot(entry: FramedRowCacheEntry, line: Line): boolean {
+	return (
+		entry.key === line.key &&
+		entry.role === line.role &&
+		entry.text === line.text &&
+		entry.body === line.body &&
+		Object.is(entry.timestamp, line.timestamp) &&
+		entry.member === line.member &&
+		entry.failed === line.failed &&
+		entry.bounded === line.bounded &&
+		entry.calls === line.calls &&
+		entry.toolName === line.toolName &&
+		entry.detail === line.detail
+	);
 }
 
 /**
  * The rows of one entry in the framed layout: an optional divider row (a rule across the chat) and label row, the thinking rows (already indented), then the
  * body indented by 2. `width` is the inner width of the chat box. The text of every row stays one span per piece the app chooses.
  * A report's label ends with a pill (done or failed, or the `badge` state) and, when the app has one for it, the `(2m 14s)` duration: render only, never stored.
+ *
+ * Uses granular row-level memoization keyed strictly on immutable Line identity + verified block fields + active theme version + relevant viewport/render dimensions.
  */
-export function framedRows(line: Line, { label, blank, width, thinking = [], badge }: { label: boolean; blank: boolean; width: number; thinking?: FrameLine[]; badge?: { state?: PillState; duration?: string } }): FrameLine[] {
+export function framedRows(line: Line, { label, blank, width, thinking = [], badge, formatTime = clock }: { label: boolean; blank: boolean; width: number; thinking?: FrameLine[]; badge?: { state?: PillState; duration?: string }; formatTime?: (ms: number) => string }): FrameLine[] {
+	const themeVersion = getActiveThemeVersion();
+	const isSimple = badge === undefined && thinking.length === 0 && formatTime === clock;
+	let bucket = framedRowsMemo.get(line);
+	if (bucket !== undefined) {
+		if (bucket.themeVersion !== themeVersion) {
+			// Evict stale-theme variants immediately so old-theme rows never linger or consume LRU capacity.
+			bucket.entries.clear();
+			bucket.e0 = undefined;
+			bucket.s0 = false;
+			bucket.e1 = undefined;
+			bucket.s1 = false;
+			bucket.themeVersion = themeVersion;
+		} else if (isSimple) {
+			if (
+				bucket.s0 &&
+				bucket.w0 === width &&
+				bucket.l0 === label &&
+				bucket.b0 === blank &&
+				bucket.e0 !== undefined &&
+				matchesLineSnapshot(bucket.e0, line)
+			) {
+				framedRowsMetrics.hit();
+				return bucket.e0.rows;
+			}
+			if (
+				bucket.s1 &&
+				bucket.w1 === width &&
+				bucket.l1 === label &&
+				bucket.b1 === blank &&
+				bucket.e1 !== undefined &&
+				matchesLineSnapshot(bucket.e1, line)
+			) {
+				// Promote slot 1 -> slot 0 so two-width alternating resize stays Map-free.
+				const hitEntry = bucket.e1;
+				const hitW = bucket.w1;
+				const hitL = bucket.l1;
+				const hitB = bucket.b1;
+				bucket.s1 = bucket.s0;
+				bucket.w1 = bucket.w0;
+				bucket.l1 = bucket.l0;
+				bucket.b1 = bucket.b0;
+				bucket.e1 = bucket.e0;
+				bucket.s0 = true;
+				bucket.w0 = hitW;
+				bucket.l0 = hitL;
+				bucket.b0 = hitB;
+				bucket.e0 = hitEntry;
+				framedRowsMetrics.hit();
+				return hitEntry.rows;
+			}
+		}
+	}
+	const fmtId = formatTime === clock ? 0 : objectId(formatTime);
+	const thinkId = thinking.length === 0 ? 0 : objectId(thinking);
+	const dimKey = `${width}|${label ? 1 : 0}|${blank ? 1 : 0}|${badge?.state ?? ""}|${badge?.duration ?? ""}|${fmtId}|${thinkId}`;
+	if (bucket !== undefined) {
+		const hit = bucket.entries.get(dimKey);
+		if (hit !== undefined && matchesLineSnapshot(hit, line)) {
+			framedRowsMetrics.hit();
+			if (bucket.entries.size > 1) {
+				// Refresh LRU order when hitting among multiple viewport widths.
+				bucket.entries.delete(dimKey);
+				bucket.entries.set(dimKey, hit);
+			}
+			if (isSimple) {
+				bucket.s1 = bucket.s0;
+				bucket.w1 = bucket.w0;
+				bucket.l1 = bucket.l0;
+				bucket.b1 = bucket.b0;
+				bucket.e1 = bucket.e0;
+				bucket.s0 = true;
+				bucket.w0 = width;
+				bucket.l0 = label;
+				bucket.b0 = blank;
+				bucket.e0 = hit;
+			}
+			return hit.rows;
+		}
+	}
+
+	framedRowsMetrics.miss();
+	const rows = computeFramedRows(line, { label, blank, width, thinking, badge, formatTime });
+	const entry: FramedRowCacheEntry = {
+		key: line.key,
+		role: line.role,
+		text: line.text,
+		body: line.body,
+		timestamp: line.timestamp,
+		member: line.member,
+		failed: line.failed,
+		bounded: line.bounded,
+		calls: line.calls,
+		toolName: line.toolName,
+		detail: line.detail,
+		rows,
+	};
+	if (bucket === undefined) {
+		bucket = {
+			themeVersion,
+			s0: isSimple,
+			w0: width,
+			l0: label,
+			b0: blank,
+			e0: isSimple ? entry : undefined,
+			s1: false,
+			w1: 0,
+			l1: false,
+			b1: false,
+			e1: undefined,
+			entries: new Map(),
+		};
+		framedRowsMemo.set(line, bucket);
+	} else {
+		if (bucket.entries.size >= FRAMED_ROWS_MAX_VARIANTS) {
+			const oldest = bucket.entries.keys().next().value;
+			if (oldest !== undefined) {
+				bucket.entries.delete(oldest);
+				framedRowsMetrics.evict();
+			}
+		}
+		if (isSimple) {
+			bucket.s1 = bucket.s0;
+			bucket.w1 = bucket.w0;
+			bucket.l1 = bucket.l0;
+			bucket.b1 = bucket.b0;
+			bucket.e1 = bucket.e0;
+			bucket.s0 = true;
+			bucket.w0 = width;
+			bucket.l0 = label;
+			bucket.b0 = blank;
+			bucket.e0 = entry;
+		}
+	}
+	bucket.entries.set(dimKey, entry);
+	return rows;
+}
+
+function computeFramedRows(line: Line, { label, blank, width, thinking = [], badge, formatTime = clock }: { label: boolean; blank: boolean; width: number; thinking?: FrameLine[]; badge?: { state?: PillState; duration?: string }; formatTime?: (ms: number) => string }): FrameLine[] {
 	const rows: FrameLine[] = [];
 	if (blank) rows.push(ruleLine(width));
-	const report: Span[] = [{ text: `◆ ${line.member ?? "member"} report`, color: THEME.accentText, bold: true }, { text: "  " }, pill(badge?.state ?? (line.failed === true ? "failed" : "done")), ...(badge?.duration === undefined ? [] : [{ text: `  (${badge.duration})`, color: THEME.muted }])];
-	if (label) rows.push(spanLine(line.role === "user" ? [{ text: "● ", color: THEME.accent }, { text: "You", bold: true }] : line.role === "report" ? report : [{ text: ASSISTANT_LABEL, color: THEME.accentText, bold: true }], width));
+	const timeText = (line.role === "user" || line.role === "assistant") && typeof line.timestamp === "number" && Number.isFinite(line.timestamp) ? formatTime(line.timestamp) : undefined;
+	if (label) {
+		if (line.role === "user") {
+			rows.push(spanLine(timeText === undefined ? [{ text: "● ", color: THEME.accent }, { text: "You", bold: true }] : [{ text: "● ", color: THEME.accent }, { text: "You", bold: true }, { text: `  ${timeText}`, color: THEME.muted }], width));
+		} else if (line.role === "report") {
+			const report: Span[] = [{ text: `◆ ${line.member ?? "member"} report`, color: THEME.accentText, bold: true }, { text: "  " }, pill(badge?.state ?? (line.failed === true ? "failed" : "done"))];
+			if (badge?.duration !== undefined) report.push({ text: `  (${badge.duration})`, color: THEME.muted });
+			rows.push(spanLine(report, width));
+		} else {
+			rows.push(spanLine(timeText === undefined ? [{ text: ASSISTANT_LABEL, color: THEME.accentText, bold: true }] : [{ text: ASSISTANT_LABEL, color: THEME.accentText, bold: true }, { text: `  ${timeText}`, color: THEME.muted }], width));
+		}
+	} else if (timeText !== undefined) {
+		rows.push(spanLine([{ text: INDENT }, { text: timeText, color: THEME.muted }], width));
+	}
 	const body = Math.max(1, width - 2);
-	const indent = (text: string, color?: string): FrameLine[] => wrap(text, body).map((row) => ({ text: INDENT + row, ...(color === undefined ? {} : { color }) }));
-	if (line.role === "error" && line.bounded !== true) return [...rows, ...wrap(`✗ ${line.text}`, width).map((text) => ({ text, color: THEME.error }))];
-	if (line.role === "system") return [...rows, ...wrap(`system: ${line.text}`, width).map((text) => ({ text }))];
-	if (line.role === "hint") return [...rows, ...indent(line.text, THEME.muted)];
+	if (line.role === "error" && line.bounded !== true) {
+		const wrapped = wrap(`✗ ${line.text}`, width);
+		for (let i = 0; i < wrapped.length; i++) rows.push({ text: wrapped[i]!, color: THEME.error });
+		return rows;
+	}
+	if (line.role === "system") {
+		const wrapped = wrap(`system: ${line.text}`, width);
+		for (let i = 0; i < wrapped.length; i++) rows.push({ text: wrapped[i]! });
+		return rows;
+	}
+	if (line.role === "hint") {
+		const wrapped = wrap(line.text, body);
+		for (let i = 0; i < wrapped.length; i++) rows.push({ text: INDENT + wrapped[i]!, color: THEME.muted });
+		return rows;
+	}
 	if (line.role === "tool") {
 		const capped = capRows(line.text, body);
-		return [...rows, ...capped.rows.map((row) => ({ text: INDENT + row, color: THEME.muted })), ...(capped.more > 0 ? [{ text: INDENT + moreText(capped.more), color: THEME.muted }] : [])];
+		for (let i = 0; i < capped.rows.length; i++) rows.push({ text: INDENT + capped.rows[i]!, color: THEME.muted });
+		if (capped.more > 0) rows.push({ text: INDENT + moreText(capped.more), color: THEME.muted });
+		return rows;
 	}
 	if (line.role === "error") {
 		// A tool error: the cross and the tool in bold, then the error text, in at most 3 rows.
 		const head = `✗ ${line.toolName ?? "tool"}  `;
 		const capped = capRows(head + (line.detail ?? line.text), body);
-		const errorRows = capped.rows.map((row, i): FrameLine => (i === 0 && row.startsWith(head)
-			? spanLine([{ text: INDENT }, { text: "✗ ", color: THEME.error }, { text: line.toolName ?? "tool", color: THEME.error, bold: true }, { text: `  ${row.slice(head.length)}`, color: THEME.error }], width)
-			: { text: INDENT + row, color: THEME.error }));
-		return [...rows, ...errorRows, ...(capped.more > 0 ? [{ text: INDENT + moreText(capped.more), color: THEME.error }] : [])];
-	}
-	if (line.role === "assistant") {
-		rows.push(...thinking);
-		const text = line.body ?? line.text;
-		if (text !== "") rows.push(...indent(text));
-		for (const call of line.calls ?? []) rows.push(spanLine([{ text: INDENT }, { text: "▸ ", color: THEME.accent }, { text: call.name, bold: true }, ...(call.arg === undefined ? [] : [{ text: "  " }, { text: call.arg, color: THEME.muted }])], width));
+		for (let i = 0; i < capped.rows.length; i++) {
+			const row = capped.rows[i]!;
+			rows.push(
+				i === 0 && row.startsWith(head)
+					? spanLine([{ text: INDENT }, { text: "✗ ", color: THEME.error }, { text: line.toolName ?? "tool", color: THEME.error, bold: true }, { text: `  ${row.slice(head.length)}`, color: THEME.error }], width)
+					: { text: INDENT + row, color: THEME.error },
+			);
+		}
+		if (capped.more > 0) rows.push({ text: INDENT + moreText(capped.more), color: THEME.error });
 		return rows;
 	}
-	return [...rows, ...indent(line.text)];
+	if (line.role === "assistant") {
+		for (let i = 0; i < thinking.length; i++) rows.push(thinking[i]!);
+		const text = line.body ?? line.text;
+		if (text !== "") {
+			const msgRows = messageFrameRows(text, body, { indent: INDENT });
+			for (let i = 0; i < msgRows.length; i++) rows.push(msgRows[i]!);
+		}
+		const calls = line.calls;
+		if (calls !== undefined) {
+			for (let i = 0; i < calls.length; i++) {
+				const call = calls[i]!;
+				const callSpans: Span[] = [{ text: INDENT }, { text: "▸ ", color: THEME.accent }, { text: call.name, bold: true }];
+				if (call.arg !== undefined) {
+					callSpans.push({ text: "  " }, { text: call.arg, color: THEME.muted });
+				}
+				rows.push(spanLine(callSpans, width));
+			}
+		}
+		return rows;
+	}
+	const userRows = messageFrameRows(line.text, body, { indent: INDENT });
+	for (let i = 0; i < userRows.length; i++) rows.push(userRows[i]!);
+	return rows;
 }
 
 export { unknownCommand };
@@ -441,21 +835,37 @@ async function undoCommand(rt: Runtime, ask: (question: string) => Promise<boole
 	const workspace = await rt.conclave.undoWorkspace(ask);
 	if (workspace !== undefined) return workspace;
 	const home = rt.guard.config().home;
-	const folder = loadRun(home);
+	const snap = await rt.harness.snapshot(AgentDoc, ROOT, ctx).catch(() => undefined);
+	const rootCwd = typeof snap?.cwd === "string" ? snap.cwd : undefined;
+	const folder = loadRun(home, rootCwd);
 	if (folder === undefined) return "nothing to undo";
 	const allowed = (path: string, cwd: string): boolean => checkPath(path, cwd, rt.guard.config()).allowed;
 	if (!(await ask(`${preview(plan(home, folder, allowed), folder.bash)}\nRestore these files?`))) return "undo cancelled; nothing was changed";
+	const reblocked = await rt.conclave.undoBlocked();
+	if (reblocked !== undefined) return reblocked;
 	const result = apply(home, folder, allowed);
 	if (result.restored) await rt.conclave.markRestored(folder.run);
 	return result.text;
 }
 
+const EMPTY_STR_ARRAY: string[] = [];
+
 /** Slash commands handled in the UI. Returns the reply text, or undefined when the text is chat for the model. */
 export function runCommand(rt: Runtime, text: string, ask?: (question: string) => Promise<boolean>, flow?: Flow): string | Promise<string> | undefined {
 	if (!text.startsWith("/")) return undefined;
-	const unknown = unknownCommand(text, rt.skills.state().skills, rt.skills.state().declined.map((skill) => skill.name));
+	const skillsState = rt.skills.state();
+	const declined = skillsState.declined.length === 0 ? EMPTY_STR_ARRAY : skillsState.declined.map((skill) => skill.name);
+	const unknown = unknownCommand(text, skillsState.skills, declined);
 	if (unknown !== undefined) return unknown;
-	const [name = "", ...rest] = text.slice(1).split(/\s+/u);
+	let name = "";
+	let rest: string[] = EMPTY_STR_ARRAY;
+	if (!/\s/u.test(text)) {
+		name = text.slice(1);
+	} else {
+		const parts = text.slice(1).split(/\s+/u);
+		name = parts[0] ?? "";
+		rest = parts.slice(1);
+	}
 	if (name === "model") {
 		const ref = rest[0];
 		if (ref === undefined) return `main model: ${rt.settings().main ?? "not set"}`;
@@ -465,7 +875,12 @@ export function runCommand(rt: Runtime, text: string, ask?: (question: string) =
 			const result = rt.setMain(ref);
 			return result.ok ? `main model set to ${ref}; it applies at the next turn` : `model not changed: ${result.error}`;
 		};
-		const lines = securityChanges(rt.stored(), { set: { main: ref } });
+		let lines: string[] = [];
+		try {
+			lines = securityChanges(rt.stored(), { set: { main: ref } });
+		} catch (err) {
+			return `model not changed: ${err instanceof Error ? err.message : String(err)}`;
+		}
 		if (lines.length === 0) return write();
 		if (ask === undefined) return "model not changed: this change needs a confirmation, which only the chat screen can ask";
 		return ask(`${lines.join("\n")}\n${SECURITY_CONFIRM}`).then((yes) => (yes ? write() : "model not changed"));
@@ -516,6 +931,153 @@ export function runCommand(rt: Runtime, text: string, ask?: (question: string) =
 	if (name === "akashic") return rt.akashic(rest.join(" "));
 	if (name === "learn") return rt.learner.command(rest.filter((word) => word !== ""), ask);
 	if (name === "thinking-steps") return thinkingStepsCommand(rt, rest);
+	if (name === "theme") {
+		const home = rt.guard.config().home;
+		const current = loadAppearance(home);
+		const target = rest[0]?.toLowerCase();
+		if (target === undefined) {
+			const preset = getTheme(current.theme);
+			return `theme: ${preset.name} (${preset.id}) — available: ${THEME_IDS.join(", ")}`;
+		}
+		if (!isValidThemeId(target)) {
+			return `unknown theme "${rest[0]}"; choose one of: ${THEME_IDS.join(", ")}`;
+		}
+		saveAppearance(home, { ...current, theme: target });
+		const next = activateTuiTheme(target);
+		return `theme set to ${next.name} (${next.id})`;
+	}
+	if (name === "codemode") {
+		const sub = rest[0]?.toLowerCase();
+		if (sub === undefined || sub === "status") {
+			const st = rt.codemode.status();
+			return `codemode: ${st.enabled ? "on" : "off"} (Piroboros Worker+VM sandbox, ${st.toolCount} tools, timeout ${Math.round(st.timeoutMs / 1000)}s, mem ${st.memoryLimitMb} MB, max calls ${st.maxToolCalls})`;
+		}
+		if (sub === "on" || sub === "off") {
+			const enabled = sub === "on";
+			const res = rt.updateSettings({ set: { codemode: { enabled } } });
+			if (!res.ok) return `codemode not changed: ${res.error}`;
+			const st = rt.codemode.status();
+			return `codemode ${st.enabled ? "enabled" : "disabled"} (${st.toolCount} tools available in sandbox)`;
+		}
+		if (sub === "tools") {
+			const st = rt.codemode.status();
+			const lines = st.tools.map((t) => `  tools.${t.jsName}${t.name !== t.jsName ? ` (${t.name})` : ""}: ${t.description.split("\n")[0] ?? ""}`);
+			return `codemode tools (${st.toolCount}):\n${lines.join("\n")}`;
+		}
+		if (sub === "eval") {
+			if (!rt.codemode.status().enabled) {
+				return "codemode is disabled (use /codemode on to enable it).";
+			}
+			const match = /^\/codemode\s+eval\s+([\s\S]+)$/iu.exec(text);
+			if (!match || match[1]!.trim() === "") {
+				return "usage: /codemode eval <js code>";
+			}
+			return rt.codemode.evalDirect(match[1]!).then((result) => {
+				const parts: string[] = [];
+				for (const item of result.output) {
+					if (item.type === "text") parts.push(item.text);
+					else parts.push(`[image ${item.mimeType}]`);
+				}
+				if (result.ok) {
+					if (result.value !== undefined) {
+						parts.push(`=> ${typeof result.value === "string" ? result.value : JSON.stringify(result.value)}`);
+					}
+					const body = parts.length > 0 ? parts.join("\n") : "(no output)";
+					return `codemode eval ok (${result.durationMs} ms, ${result.calls.length} calls):\n${body}`;
+				}
+				const errLine = `codemode eval ${result.error.kind} error (${result.durationMs} ms): ${result.error.message}`;
+				return parts.length > 0 ? `${parts.join("\n")}\n${errLine}` : errLine;
+			});
+		}
+		return "usage: /codemode [on | off | status | tools | eval <code>]";
+	}
+	if (name === "layer") {
+		const project = process.cwd();
+		const sub = rest[0]?.toLowerCase() ?? "status";
+		const argRest = text.replace(/^\/layer\s+\S+\s*/iu, "").trim();
+		const run = async (): Promise<string> => {
+			try {
+				if (sub === "status") {
+					const st = await rt.layers.status(project, 5);
+					const brList = st.branches.map((b) => `${b.active ? "*" : " "}${b.name}${b.head === null ? " (empty)" : ` (#${b.head})`}`).join("  ");
+					const dirtyLine =
+						st.headId === null
+							? `no checkpoints yet (${st.trackedFiles} tracked files — run /layer save)`
+							: st.dirty.length === 0
+								? `working tree clean (${st.trackedFiles} tracked files)`
+								: `${st.dirty.length} unsaved change${st.dirty.length === 1 ? "" : "s"}: ${st.dirty.slice(0, 10).map((d) => `${d.kind === "added" ? "+" : d.kind === "deleted" ? "-" : "~"}${d.path}`).join(", ")}${st.dirty.length > 10 ? ` (+${st.dirty.length - 10} more)` : ""}`;
+					const lines = [
+						`layer branch: ${st.branch}${st.headId === null ? "" : ` (#${st.headId})`} · ${st.totalCommits} checkpoint${st.totalCommits === 1 ? "" : "s"} · ${st.casObjects} deduplicated CAS objects`,
+						`branches: ${brList}`,
+						dirtyLine,
+					];
+					if (st.workspace !== undefined) {
+						lines.push(`conclave workspace #${st.workspace.id}: ${st.workspace.state} (${st.workspace.changedCount} changed${st.workspace.holdLabel ? ` — ${st.workspace.holdLabel}` : ""})`);
+					}
+					return lines.join("\n");
+				}
+				if (sub === "save" || sub === "commit" || sub === "checkpoint") {
+					const res = await rt.layers.checkpoint(project, argRest);
+					if (!res.created || !res.commit) return `layer: nothing changed on "${res.branch}" since latest checkpoint`;
+					return `layer saved #${res.commit.id} on ${res.branch} (${res.changed} file${res.changed === 1 ? "" : "s"}): ${res.commit.note}`;
+				}
+				if (sub === "log") {
+					const limit = rest[1] && /^\d+$/u.test(rest[1]) ? Math.min(50, Math.max(1, Number(rest[1]))) : 12;
+					const st = await rt.layers.status(project, limit);
+					if (st.commits.length === 0) return `layer log (${st.branch}): no checkpoints yet — run /layer save [note]`;
+					const rows = st.commits.map((c) => {
+						const t = new Date(c.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+						return `  #${c.id} [${c.kind}] ${t} (${c.changed}f) ${c.note}${c.isHead ? "  <- HEAD" : ""}`;
+					});
+					return `layer log (${st.branch}):\n${rows.join("\n")}`;
+				}
+				if (sub === "diff") {
+					const ref = rest[1] ?? "HEAD";
+					const d = await rt.layers.diff(project, ref);
+					if (d.files.length === 0) return `layer diff (${d.refLabel} #${d.commitId}): working tree clean`;
+					const blocks = d.files.slice(0, 8).map((f) => {
+						const tag = f.kind === "added" ? "+" : f.kind === "deleted" ? "-" : "~";
+						const previewLines = f.patch.split("\n").slice(0, 14).join("\n");
+						return `${tag} ${f.path} (+${f.additions}/-${f.deletions})\n${previewLines}`;
+					});
+					if (d.files.length > 8) blocks.push(`... and ${d.files.length - 8} more files`);
+					return `layer diff vs ${d.refLabel} (#${d.commitId}): ${d.files.length} file${d.files.length === 1 ? "" : "s"}\n${blocks.join("\n")}`;
+				}
+				if (sub === "branch") {
+					if (!rest[1]) {
+						const st = await rt.layers.status(project, 1);
+						return `layer branches:\n${st.branches.map((b) => `  ${b.active ? "*" : " "} ${b.name}${b.head === null ? " (empty)" : ` (#${b.head})`}`).join("\n")}`;
+					}
+					const created = await rt.layers.createBranch(project, rest[1], { switchTo: true });
+					return `layer branched and switched to "${created.branch.name}"${created.branch.head === null ? "" : ` at #${created.branch.head}`}`;
+				}
+				if (sub === "switch" || sub === "checkout") {
+					if (!rest[1]) return "usage: /layer switch <branch>";
+					const res = await rt.layers.switchBranch(project, rest[1]);
+					return `layer switched ${res.previousBranch} -> ${res.branch} (${res.written} written, ${res.deleted} deleted${res.safetyCommitId ? `; safety checkpoint #${res.safetyCommitId}` : ""})`;
+				}
+				if (sub === "rewind") {
+					if (!rest[1]) return "usage: /layer rewind <#id | branch>";
+					const res = await rt.layers.rewind(project, rest[1]);
+					return `layer rewound to #${res.targetId} -> new commit #${res.commit.id} (${res.written} restored, ${res.deleted} removed${res.safetyCommitId ? `; safety #${res.safetyCommitId}` : ""})`;
+				}
+				if (sub === "merge") {
+					if (!rest[1]) return "usage: /layer merge <branch>";
+					const res = await rt.layers.merge(project, rest[1]);
+					return res.message;
+				}
+				if (sub === "delete") {
+					if (!rest[1]) return "usage: /layer delete <branch>";
+					await rt.layers.deleteBranch(project, rest[1]);
+					return `layer deleted branch "${rest[1]}"`;
+				}
+				return "usage: /layer [status | save [note] | log | diff [ref] | branch [name] | switch <branch> | rewind <ref> | merge <branch> | delete <branch>]";
+			} catch (error) {
+				return `layer error: ${error instanceof Error ? error.message : String(error)}`;
+			}
+		};
+		return run();
+	}
 	return undefined;
 }
 
@@ -573,8 +1135,8 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 
 	// One input handler for the whole app. ownerRef is set synchronously (when the overlay opens or closes and when the
 	// text changes), never through isActive, which switches one render late: a secret typed or pasted in that gap would reach the chat.
-	const [driver] = useState(() => overlay ?? createSetupDriver());
 	const flows = useRef(new Set<AbortController>());
+	const [driver] = useState(() => overlay ?? createSetupDriver(undefined, () => { for (const c of flows.current) c.abort(); }));
 	const ownerRef = useRef<Owner>("chat");
 	const valueRef = useRef("");
 	const restoredRef = useRef<string | undefined>(undefined);
@@ -587,6 +1149,10 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 	const scrollRef = useRef(0);
 	const heightRef = useRef(3);
 	const seenRef = useRef({ width: 0, total: 0 });
+	const historyRef = useRef(createHistory());
+	const searchStateRef = useRef<ChatSearchState>(initialChatSearchState(true));
+	const searchMetaRef = useRef<{ total: number; rowStarts: number[]; totalRows: number }>({ total: 0, rowStarts: [], totalRows: 0 });
+	const pendingSearchScrollRef = useRef(false);
 	/** The text in the input was typed or pasted since the last Ctrl+C or send; restored text is not a draft. */
 	const typedRef = useRef(false);
 	const rowCache = useRef(new Map<string, FrameLine[]>());
@@ -596,12 +1162,21 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 	const loginOptions = (): LoginOption[] => providerChoices(rt.models).map((provider) => ({ id: provider.id, name: provider.name }));
 	// Under 7 rows the frame has no room for the list (see allocate), so the chat keeps the keys.
 	const listNow = (): PickEntry[] => (dismissedRef.current || sizeOf().rows < 7 ? [] : suggest(valueRef.current, valueRef.current.startsWith("/model ") ? modelOptions() : [], valueRef.current.startsWith("/login ") ? loginOptions() : [], rt.skills.state().skills));
-	const sync = (): void => { ownerRef.current = driver.state().request !== undefined ? "overlay" : listNow().length > 0 ? "picker" : "chat"; };
+	const sync = (): void => {
+		const uiOwner = activeUiOwner({
+			drawerOpen: false,
+			overlayOpen: driver.state().request !== undefined || flows.current.size > 0,
+			searchOpen: isChatSearchOpen(searchStateRef.current),
+			pickerOpen: listNow().length > 0,
+			turnRunning: false,
+		});
+		ownerRef.current = uiOwner === "overlay" || uiOwner === "search" || uiOwner === "picker" ? uiOwner : "chat";
+	};
 	syncRef.current = sync;
-	/** Any change of the text reopens a dismissed list and selects its first entry. */
-	const setValue = (text: string): void => {
+	/** Any change of the text reopens a dismissed list and selects its first entry. Pass keepDismissed when recalling history so Up/Down keeps browsing. */
+	const setValue = (text: string, keepDismissed = false): void => {
 		valueRef.current = text;
-		dismissedRef.current = false;
+		dismissedRef.current = keepDismissed;
 		indexRef.current = 0;
 		offsetRef.current = 0;
 		sync();
@@ -614,12 +1189,15 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 	const runFlow: Flow = async (flow) => {
 		const controller = new AbortController();
 		flows.current.add(controller);
+		sync();
+		repaint((n) => n + 1);
 		try {
 			return await flow(flowIo, controller.signal);
 		} finally {
 			flows.current.delete(controller);
 			controller.abort();
-			driver.reset();
+			if (flows.current.size === 0) driver.reset();
+			sync();
 			refreshRef.current();
 		}
 	};
@@ -652,6 +1230,7 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 	const submit = (override?: string): void => {
 		const text = (override ?? valueRef.current).trim();
 		if (text.length === 0) return;
+		historyRef.current.record(text);
 		scrollRef.current = 0;
 		typedRef.current = false;
 		setValue("");
@@ -663,36 +1242,92 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 		const routed = route(ownerRef.current, input, key as Keys, state, driver.state().request?.kind, valueRef.current, list[Math.min(indexRef.current, list.length - 1)]);
 		if (key.ctrl && input === "c") { lastCtrlC.current = state.now; typedRef.current = false; }
 		if (routed.to === "overlay") { applyOverlay(driver, routed.action, Math.max(1, sizeOf().rows - 8)); return; }
+		if (routed.to === "search") {
+			const action = routed.action;
+			const cur = searchStateRef.current;
+			if (action.t === "close") {
+				searchStateRef.current = transitionChatSearch(cur, { type: "close" });
+				scrollRef.current = 0;
+				sync();
+				repaint((n) => n + 1);
+			} else if (action.t === "insert") {
+				const nextQ = chatSearchQuery(cur) + action.text;
+				const matched = searchChatLines(linesOf(entries), nextQ).matches.map((m) => m.key);
+				searchStateRef.current = transitionChatSearch(cur, { type: "set-query", query: nextQ, matchKeys: matched });
+				scrollRef.current = 0;
+				repaint((n) => n + 1);
+			} else if (action.t === "backspace") {
+				const nextQ = dropLast(chatSearchQuery(cur));
+				const matched = nextQ.trim() === "" ? [] : searchChatLines(linesOf(entries), nextQ).matches.map((m) => m.key);
+				searchStateRef.current = transitionChatSearch(cur, { type: "set-query", query: nextQ, matchKeys: matched });
+				scrollRef.current = 0;
+				repaint((n) => n + 1);
+			} else if (action.t === "toggleFilter") {
+				const next = transitionChatSearch(cur, { type: "toggle-filter" });
+				searchStateRef.current = next;
+				pendingSearchScrollRef.current = true;
+				repaint((n) => n + 1);
+			} else if (action.t === "next" || action.t === "prev") {
+				const next = transitionChatSearch(cur, { type: "step", dir: action.t });
+				searchStateRef.current = next;
+				const meta = searchMetaRef.current;
+				if (next.kind === "matched" && meta.rowStarts[next.activeIndex] !== undefined) {
+					scrollRef.current = scrollOffsetForRow(meta.totalRows, heightRef.current, meta.rowStarts[next.activeIndex]!);
+				}
+				repaint((n) => n + 1);
+			}
+			return;
+		}
 		if (routed.to === "picker") {
 			const action = routed.action;
 			if (action.t === "move") { indexRef.current = Math.min(Math.max(0, indexRef.current + action.delta), Math.max(0, list.length - 1)); repaint((n) => n + 1); }
-			else if (action.t === "complete") setValue(action.value);
+			else if (action.t === "complete") { historyRef.current.reset(); setValue(action.value); }
 			else if (action.t === "dismiss") { dismissedRef.current = true; sync(); repaint((n) => n + 1); }
 			else if (action.t === "submit") submit(action.text);
 			return;
 		}
 		const action = routed.action;
 		if (action.t === "exit") { cancelFlows(); app.exit(); }
-		else if (action.t === "abort") void rt.root.abort(ctx).catch(failure);
+		else if (action.t === "abort") { rt.agentTree.abortRoot("user aborted"); void rt.root.abort(ctx).catch(failure); }
 		else if (action.t === "cycle") note(`thinking steps: ${rt.thinking.cycle()}`);
 		else if (action.t === "level") {
 			const next = THINKING_LEVELS[(THINKING_LEVELS.indexOf((rt.settings().thinking ?? "medium") as never) + 1) % THINKING_LEVELS.length]!;
 			const result = rt.updateSettings({ set: { thinking: next } });
 			note(result.ok ? `thinking: ${next}; it applies at the next turn` : `thinking not changed: ${result.error}`);
 		}
+		else if (action.t === "search") {
+			dismissedRef.current = true;
+			searchStateRef.current = transitionChatSearch(searchStateRef.current, { type: "open" });
+			sync();
+			repaint((n) => n + 1);
+		}
 		else if (action.t === "submit") submit();
-		else if (action.t === "clear") setValue("");
+		else if (action.t === "clear") { historyRef.current.reset(); setValue(""); }
+		else if (action.t === "history") {
+			const recalled = action.dir === "prev" ? historyRef.current.prev(valueRef.current) : historyRef.current.next();
+			if (recalled !== undefined) {
+				typedRef.current = recalled !== "";
+				setValue(recalled, true);
+			}
+		}
 		else if (action.t === "scroll") {
 			scrollRef.current = action.to === "end" ? 0 : Math.max(0, scrollRef.current + (action.to === "up" ? 1 : -1) * Math.max(1, heightRef.current - 2));
 			repaint((n) => n + 1);
-		} else if (action.t === "backspace") { typedRef.current = true; setValue(dropLast(valueRef.current)); }
-		else if (action.t === "insert") { typedRef.current = true; setValue(valueRef.current + action.text); }
+		} else if (action.t === "backspace") { historyRef.current.reset(); typedRef.current = true; setValue(dropLast(valueRef.current)); }
+		else if (action.t === "insert") { historyRef.current.reset(); typedRef.current = true; setValue(valueRef.current + action.text); }
 	});
 	usePaste((text) => {
 		if (ownerRef.current === "overlay") applyOverlay(driver, { t: "type", text: text.replace(/[\r\n]+/gu, "") }, 1);
-		else { typedRef.current = true; setValue(valueRef.current + text); }
+		else if (ownerRef.current === "search") {
+			const nextQ = chatSearchQuery(searchStateRef.current) + text.replace(/[\r\n]+/gu, "");
+			const matched = searchChatLines(linesOf(entries), nextQ).matches.map((m) => m.key);
+			searchStateRef.current = transitionChatSearch(searchStateRef.current, { type: "set-query", query: nextQ, matchKeys: matched });
+			repaint((n) => n + 1);
+		}
+		else { historyRef.current.reset(); typedRef.current = true; setValue(valueRef.current + text); }
 	});
 	useEffect(() => driver.subscribe(() => { sync(); repaint((n) => n + 1); }), [driver]);
+	useEffect(() => onThemeChange(() => { rowCache.current.clear(); repaint((n) => n + 1); }), []);
 	useEffect(() => () => cancelFlows(), []);
 	useEffect(() => rt.thinking.subscribe(() => setModeTick((n) => n + 1)), [rt]);
 	// Project skills seen for the first time (or changed): one question once the screen is up. Until it is answered the index holds user skills only.
@@ -743,7 +1378,7 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 	const settings = rt.settings();
 	const label = rt.compactor.state().label;
 	const growing = viewBanner(label, viewBytes);
-	const frameWidth = Math.max(10, columns - 1);
+	const frameWidth = Math.max(1, columns - 1);
 	// The framed layout (P18): a header row, a chat box, a right box and an input box. Under 60 columns or 16 rows the P17 layout is drawn.
 	const framed = screenRows >= 16 && columns >= 60;
 	// Tall: a rule under the header and the title row of the chat box (2 more rows of chrome).
@@ -768,7 +1403,7 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 	const statusText = formatStatus(statusInput, frameWidth);
 	// An open overlay replaces the chat and the pane, and the input line is hidden. State keeps updating underneath.
 	// The frame plus the one-line status stays under the terminal height, and no line is wider than the terminal.
-	if (driver.state().request !== undefined) {
+	if (driver.state().request !== undefined || flows.current.size > 0) {
 		setCursorPosition(undefined);
 		const frame = buildFrame(driver.state(), columns, screenRows - 1);
 		return createElement(Box, { flexDirection: "column" }, ...rowsOf(frame, "o"), ...rowsOf([{ text: clip(statusText, frameWidth), dim: true }], "status"));
@@ -803,11 +1438,29 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 			const capped = capRows(source, chatWidth);
 			body = capped.rows.map((row) => ({ text: row, ...style }));
 			if (capped.more > 0) body.push({ text: moreText(capped.more), dim: true });
-		} else body = wrap(source, chatWidth).map((text) => ({ text, ...style }));
+		} else {
+			body = messageFrameRows(source, chatWidth, style.color === undefined ? {} : { defaultColor: style.color });
+		}
 		return line.thinking === undefined || suppressed ? body : [...thinkingOf(line.key, line.thinking, false), ...body];
 	};
 	const chatRows: FrameLine[] = entries.length >= 60 ? [{ text: "(older history not shown)", dim: true }] : [];
-	const lines = linesOf(entries);
+	const allLines = linesOf(entries);
+	const currentSearchQuery = chatSearchQuery(searchStateRef.current);
+	const searchResult = isChatSearchOpen(searchStateRef.current) ? searchChatLines(allLines, currentSearchQuery) : undefined;
+	const searchState = searchResult?.active
+		? transitionChatSearch(searchStateRef.current, {
+				type: "sync-matches",
+				matchKeys: searchResult.matches.map((m) => m.key),
+			})
+		: searchStateRef.current;
+	useEffect(() => {
+		if (searchState !== searchStateRef.current) {
+			searchStateRef.current = searchState;
+		}
+	}, [searchState]);
+	const activeMatchIdx = searchState.kind === "matched" ? searchState.activeIndex : -1;
+	const activeMatchKey = chatSearchActiveKey(searchState);
+	const lines = searchResult?.active && searchState.filterOnly ? allLines.filter((line) => searchResult.matchedKeys.has(line.key)) : allLines;
 	const { marks, group } = framed ? labelPlan(lines) : { marks: lines.map(() => ({ label: false, blank: false })), group: undefined };
 	// Report labels end with a pill and, for the newest report of a member whose run has ended, its duration. Render only: no line or document stores them.
 	const newestReport = new Map<string, number>();
@@ -822,16 +1475,32 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 		const ended = paneSeats[k] === "vesperia" && (row.state === "done" || row.state === "partial" || row.state === "blocked" || row.state === "failed");
 		return { ...(ended ? { state: row.state } : {}), ...(waiting || row.start === undefined ? {} : { duration: formatDuration(row.end - row.start) }) };
 	};
+	const themeVersion = getActiveThemeVersion();
+	const matchStartByKey = new Map<string, number>();
 	for (const [i, line] of lines.entries()) {
 		const { label: labeled } = marks[i]!;
 		// The first line of the chat has no rule above it, so what the cache holds never depends on the scroll.
 		const blank = marks[i]!.blank && i > 0;
 		const badge = badgeOf(line, i);
-		const key = `${line.key}|${line.text.length}|${chatWidth}|${mode}|${suppressed}|${framed}|${labeled}|${blank}|${badge?.state ?? ""}|${badge?.duration ?? ""}`;
-		const rows = rowCache.current.get(key) ?? rowsOfLine(line, labeled, blank, badge);
-		cache.set(key, rows);
-		chatRows.push(...rows);
+		const key = `${themeVersion}|${objectId(line)}|${line.key}|${chatWidth}|${mode}|${suppressed}|${framed}|${labeled}|${blank}|${badge?.state ?? ""}|${badge?.duration ?? ""}`;
+		const baseRows = rowCache.current.get(key) ?? rowsOfLine(line, labeled, blank, badge);
+		cache.set(key, baseRows);
+		if (searchResult?.active && searchResult.matchedKeys.has(line.key)) {
+			matchStartByKey.set(line.key, chatRows.length);
+			const isActive = line.key === activeMatchKey;
+			chatRows.push(...baseRows.map((row) => highlightFrameLine(row, searchResult.query, isActive)));
+		} else {
+			chatRows.push(...baseRows);
+		}
 	}
+	if (searchResult?.active && searchResult.totalMatches === 0) {
+		chatRows.push({ text: clip(`  No messages match "${searchResult.query}"`, chatWidth), color: THEME.muted });
+	}
+	searchMetaRef.current = {
+		total: searchResult?.totalMatches ?? 0,
+		rowStarts: searchResult?.active ? searchResult.matches.map((m) => matchStartByKey.get(m.key) ?? 0) : [],
+		totalRows: chatRows.length,
+	};
 	rowCache.current = cache;
 	if (live !== undefined) {
 		const liveRows: FrameLine[] = [];
@@ -847,7 +1516,7 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 
 	// Everything else the frame can show, then the split of the rows.
 	const list = listNow();
-	const queuedItems = pending.map((item) => ({ text: item.source === "conclave" ? `(queued) report from ${item.member ?? "member"}` : `(queued) ${item.text.split("\n")[0]}`, dim: true }));
+	const queuedItems = pending.map((item) => ({ text: item.source === "conclave" ? `(queued) report from ${item.member ?? "member"}` : `(queued) ${item.text.split(/\r\n?|\n/u)[0] ?? ""}`, dim: true }));
 	const noteRows = notes.map((text) => wrap(text, framed ? frameWidth - 2 : frameWidth));
 	const paneStacked = !sideBySide && showPane;
 	const alloc = allocate(screenRows, {
@@ -863,6 +1532,14 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 		chrome: framed ? (tall ? 7 : 5) : 0,
 		live: framed && (running || pane?.live === true) ? 2 : 0,
 	});
+
+	// Recompute post-layout search scroll after toggleFilter so rowStarts/totalRows match current mode.
+	if (pendingSearchScrollRef.current) {
+		pendingSearchScrollRef.current = false;
+		const targetRow = searchState.kind === "matched" ? searchMetaRef.current.rowStarts[searchState.activeIndex] : undefined;
+		scrollRef.current = targetRow !== undefined ? scrollOffsetForRow(searchMetaRef.current.totalRows, alloc.chat, targetRow) : 0;
+		seenRef.current = { width: chatWidth, total: chatRows.length };
+	}
 
 	// The chat view: which rows show, where the view sits (see chatWindow), and the indicator row.
 	let offset = scrollRef.current;
@@ -928,15 +1605,31 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 	const standingShown = alloc.standing.filter((n) => n > 0).length;
 	const alertsShown = alerts.slice(0, alloc.alerts).length;
 	const value = valueRef.current;
+	const searchActive = isChatSearchOpen(searchState);
+	const searchQuery = chatSearchQuery(searchState);
+	const searchCountText = !searchActive || !searchResult?.active
+		? ""
+		: searchResult.totalMatches === 0
+			? "0 matches"
+			: `${activeMatchIdx + 1}/${searchResult.totalMatches}`;
+	const searchRightSpans: Span[] = !searchActive
+		? []
+		: [
+			...(searchCountText === "" ? [] : [{ text: searchCountText, color: searchResult!.totalMatches > 0 ? THEME.accentText : THEME.warn }]),
+			{ text: ` [${searchState.filterOnly ? "filter" : "all"}]`, color: THEME.muted },
+			{ text: " ↑↓ Tab Esc", color: THEME.muted },
+		];
 	if (!framed) {
 		// The cursor row: every row built above the input. The body is as tall as its taller column, or the chat and the pane under it.
 		const maxRows = alloc.chat + alloc.queued;
 		const bodyRows = sideBySide
 			? Math.max(leftRows.length, showPane ? paneLines(pane!, rightWidth - 2, maxRows, paneThinking, false).length : panelLines(panelData, rightWidth - 2).slice(0, Math.max(0, maxRows)).length)
 			: leftRows.length + (alloc.pane === 0 ? 0 : 1 + paneLines(pane!, frameWidth, alloc.pane, paneThinking, true).length);
-		const shownTail = tail(value, columns - 3);
+		const inputPrefix = clip(searchActive ? "search: " : "> ", frameWidth);
+		const inputPrefixWidth = stringWidth(inputPrefix);
+		const shownTail = frameWidth > inputPrefixWidth ? tail(searchActive ? searchQuery : value, frameWidth - inputPrefixWidth) : "";
 		const y = inputRowIndex([bodyRows, Math.min(standingShown, standing.length), noteFrame.length, alertsShown, alloc.status === 0 ? 0 : 1, picker.lines.length, hint.length], false);
-		setCursorPosition(alloc.input === 0 ? undefined : { x: 2 + stringWidth(shownTail), y });
+		setCursorPosition(alloc.input === 0 ? undefined : { x: Math.min(frameWidth, inputPrefixWidth + stringWidth(shownTail)), y });
 		return createElement(
 			Box,
 			{ flexDirection: "column" },
@@ -945,25 +1638,28 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 			...(alloc.status === 0 ? [] : rowsOf([{ text: statusText, dim: true }], "t")),
 			...rowsOf(picker.lines, "k"),
 			...rowsOf(hint, "h"),
-			...(alloc.input === 0 ? [] : rowsOf([{ text: `> ${shownTail}` }], "i")),
+			...(alloc.input === 0 ? [] : rowsOf([{ text: `${inputPrefix}${shownTail}` }], "i")),
 		);
 	}
 	// The stat strip sits at the right of the input row. An empty input keeps its whole placeholder, so the strip needs room for both;
 	// typed text keeps 22 columns. The cache counts show in the status row exactly when the strip is hidden.
-	const stripSpans = statsOf(lastReply, contextWindow);
+	const stripSpans = searchActive ? searchRightSpans : statsOf(lastReply, contextWindow);
 	const stripWidth = stripSpans === undefined ? 0 : stringWidth(stripSpans.map((span) => span.text).join(""));
-	const placeholder = running ? RUNNING_KEYS : IDLE_KEYS;
+	const placeholder = searchActive ? "Type to search session messages…" : running ? RUNNING_KEYS : IDLE_KEYS;
+	const prefixText = searchActive ? "Search: " : "> ";
+	const prefixWidth = stringWidth(prefixText);
+	const activeValue = searchActive ? searchQuery : value;
 	// The strip gives way to the Input row of the right panel, when that row is on screen.
-	const showStrip = stripSpans !== undefined && panel?.usage.input !== true && (value === "" ? 2 + stringWidth(placeholder) + 2 + stripWidth <= innerWidth : innerWidth - 2 - stripWidth - 2 >= 22);
-	const room = innerWidth - 2 - (showStrip ? stripWidth + 2 : 0);
-	const left: Span[] = [{ text: "> ", color: THEME.accent }, value === "" ? { text: clip(placeholder, room), color: THEME.muted } : { text: tail(value, room) }];
-	const used = 2 + stringWidth(left[1]!.text);
-	const inputRow = spanLine([...left, ...(showStrip ? [{ text: " ".repeat(innerWidth - used - stripWidth) }, ...stripSpans!] : [])], innerWidth);
+	const showStrip = stripSpans !== undefined && (searchActive || panel?.usage.input !== true) && (activeValue === "" ? prefixWidth + stringWidth(placeholder) + 2 + stripWidth <= innerWidth : innerWidth - prefixWidth - stripWidth - 2 >= 16);
+	const room = Math.max(1, innerWidth - prefixWidth - (showStrip ? stripWidth + 2 : 0));
+	const left: Span[] = [{ text: prefixText, color: THEME.accent, ...(searchActive ? { bold: true } : {}) }, activeValue === "" ? { text: clip(placeholder, room), color: THEME.muted } : { text: tail(activeValue, room) }];
+	const used = prefixWidth + stringWidth(left[1]!.text);
+	const inputRow = spanLine([...left, ...(showStrip ? [{ text: " ".repeat(Math.max(1, innerWidth - used - stripWidth)) }, ...stripSpans!] : [])], innerWidth);
 	// The cache counts show in the status row unless the strip or the Read and Cache rows of the right panel show them.
 	const statusRow = spanLine(statusSpans({ ...statusInput, busy: false, failed: undefined }, frameWidth, !showStrip && panel?.usage.cache !== true), frameWidth);
-	// The cursor sits after the typed text, at the start of the placeholder when the input is empty: border, padding, "> ", then the text.
+	// The cursor sits after the typed text, at the start of the placeholder when the input is empty: border, padding, prefix, then the text.
 	const y = inputRowIndex([1, tall ? 1 : 0, boxHeight, Math.min(standingShown, standing.length), noteFrame.length, alertsShown, alloc.status === 0 ? 0 : 1, picker.lines.length], true);
-	setCursorPosition({ x: 4 + (value === "" ? 0 : stringWidth(left[1]!.text)), y });
+	setCursorPosition({ x: 2 + prefixWidth + (activeValue === "" ? 0 : stringWidth(left[1]!.text)), y });
 	return createElement(
 		Box,
 		{ flexDirection: "column" },

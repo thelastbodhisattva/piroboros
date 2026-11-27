@@ -6,7 +6,7 @@ const LEADING_SUMMARY_PHRASE_RE =
 	/^(?:i\s+(?:need|should|want)\s+to|need\s+to|i(?:'m| am)\s+going\s+to|i(?:'ll| will)|let\s+me|let'?s|first,?\s+|next,?\s+|then,?\s+|now,?\s+|okay,?\s+)/i;
 
 function normalizeNewlines(text: string): string {
-	return text.replace(/\r\n?/g, "\n");
+	return text.includes("\r") ? text.replace(/\r\n?/g, "\n") : text;
 }
 
 function collapseWhitespace(text: string): string {
@@ -54,11 +54,12 @@ function ensureCompleteVisibleSummary(summary: string): string {
 }
 
 function splitListChunk(chunk: string): string[] {
+	if (!chunk.includes("\n")) return [chunk.trim()];
 	const lines = normalizeNewlines(chunk).split("\n");
 	let contentStartIndex = 0;
 	while (contentStartIndex < lines.length) {
 		const trimmed = lines[contentStartIndex]!.trim();
-		if (!trimmed || isStandaloneHeadingChunk(trimmed)) {
+		if (!trimmed || isStandaloneHeadingLine(trimmed)) {
 			contentStartIndex += 1;
 			continue;
 		}
@@ -67,19 +68,23 @@ function splitListChunk(chunk: string): string[] {
 
 	const headingPrefix = lines.slice(0, contentStartIndex).join("\n").trim();
 	const contentLines = lines.slice(contentStartIndex);
-	const itemLineIndexes = contentLines.reduce<number[]>((indexes, line, index) => {
-		if (LIST_ITEM_RE.test(line)) indexes.push(index);
-		return indexes;
-	}, []);
+	let itemLineCount = 0;
+	for (let i = 0; i < contentLines.length; i += 1) {
+		if (LIST_ITEM_RE.test(contentLines[i]!)) {
+			itemLineCount += 1;
+			if (itemLineCount >= 2) break;
+		}
+	}
 
-	if (itemLineIndexes.length < 2) return [chunk.trim()];
+	if (itemLineCount < 2) return [chunk.trim()];
 
 	const items: string[] = [];
 	let current: string[] = [];
 	for (const line of contentLines) {
 		if (LIST_ITEM_RE.test(line) && current.length > 0) {
 			const item = current.join("\n").trim();
-			items.push(headingPrefix ? `${headingPrefix}\n\n${item}` : item);
+			if (item) items.push(headingPrefix ? `${headingPrefix}\n\n${item}` : item);
+			else if (headingPrefix) items.push(headingPrefix);
 			current = [line];
 		} else {
 			current.push(line);
@@ -87,12 +92,14 @@ function splitListChunk(chunk: string): string[] {
 	}
 	if (current.length > 0) {
 		const item = current.join("\n").trim();
-		items.push(headingPrefix ? `${headingPrefix}\n\n${item}` : item);
+		if (item) items.push(headingPrefix ? `${headingPrefix}\n\n${item}` : item);
+		else if (headingPrefix) items.push(headingPrefix);
 	}
-	return items.filter(Boolean);
+	return items;
 }
 
 function stripMarkdownEmphasis(text: string): string {
+	if (!text.includes("*") && !text.includes("_")) return text;
 	return text
 		// The span is capped at 160 characters: an unclosed marker would otherwise scan to the end of
 		// the text from every position, which is quadratic on a long reasoning block.
@@ -101,41 +108,63 @@ function stripMarkdownEmphasis(text: string): string {
 		.replace(/(^|[^\w/.-])_(?=\S)([\s\S]{0,160}?\S)_(?=[^\w/.-]|$)/g, "$1$2");
 }
 
-function isStandaloneHeadingChunk(chunk: string): boolean {
-	const lines = normalizeNewlines(chunk)
-		.split("\n")
-		.map((line) => line.trim())
-		.filter(Boolean);
-	if (lines.length !== 1) return false;
+const STANDALONE_BOLD_RE = /^(\*\*|__)(.+?)\1$/;
 
-	const line = lines[0]!;
+function isStandaloneHeadingLine(line: string): boolean {
 	if (LIST_ITEM_RE.test(line)) return false;
 	if (HEADING_RE.test(line)) return true;
-	if (!/^(\*\*|__)(.+?)\1$/.test(line)) return false;
+	if (!STANDALONE_BOLD_RE.test(line)) return false;
 
 	const stripped = stripMarkdownEmphasis(stripLeadingMarker(line));
 	return stripped.length > 0 && stripped.length <= 80 && !/[.!?]/.test(stripped);
 }
 
+function isStandaloneHeadingChunk(chunk: string): boolean {
+	const normalized = normalizeNewlines(chunk);
+	if (!normalized.includes("\n")) {
+		const line = normalized.trim();
+		return line.length > 0 && isStandaloneHeadingLine(line);
+	}
+	let onlyLine: string | undefined;
+	let pos = 0;
+	const len = normalized.length;
+	while (pos <= len) {
+		const nl = normalized.indexOf("\n", pos);
+		const end = nl < 0 ? len : nl;
+		const trimmed = normalized.slice(pos, end).trim();
+		if (trimmed.length > 0) {
+			if (onlyLine !== undefined) return false;
+			onlyLine = trimmed;
+		}
+		if (nl < 0) break;
+		pos = nl + 1;
+	}
+	return onlyLine !== undefined && isStandaloneHeadingLine(onlyLine);
+}
+
 function mergeHeadingParagraphChunks(chunks: string[]): string[] {
+	const n = chunks.length;
+	const isHeading = new Uint8Array(n);
+	const isList = new Uint8Array(n);
+	for (let k = 0; k < n; k += 1) {
+		const c = chunks[k]!;
+		if (isStandaloneHeadingChunk(c)) isHeading[k] = 1;
+		else if (isListParagraphChunk(c)) isList[k] = 1;
+	}
 	const merged: string[] = [];
-	for (let index = 0; index < chunks.length; index += 1) {
+	for (let index = 0; index < n; index += 1) {
 		const chunk = chunks[index]!;
 		const nextChunk = chunks[index + 1];
-		if (isStandaloneHeadingChunk(chunk)) {
+		if (isHeading[index] === 1) {
 			const introChunks: string[] = [];
 			let nextIndex = index + 1;
-			while (
-				nextIndex < chunks.length
-				&& !isStandaloneHeadingChunk(chunks[nextIndex]!)
-				&& !isListParagraphChunk(chunks[nextIndex]!)
-			) {
+			while (nextIndex < n && isHeading[nextIndex] === 0 && isList[nextIndex] === 0) {
 				introChunks.push(chunks[nextIndex]!);
 				nextIndex += 1;
 			}
 
 			const followingListChunks: string[] = [];
-			while (nextIndex < chunks.length && isListParagraphChunk(chunks[nextIndex]!)) {
+			while (nextIndex < n && isList[nextIndex] === 1) {
 				followingListChunks.push(chunks[nextIndex]!);
 				nextIndex += 1;
 			}
@@ -154,7 +183,7 @@ function mergeHeadingParagraphChunks(chunks: string[]): string[] {
 				index = nextIndex - 1;
 				continue;
 			}
-			if (nextChunk && !isStandaloneHeadingChunk(nextChunk)) {
+			if (nextChunk && isHeading[index + 1] === 0) {
 				merged.push(`${chunk}\n\n${nextChunk}`);
 				index += 1;
 				continue;
@@ -166,14 +195,23 @@ function mergeHeadingParagraphChunks(chunks: string[]): string[] {
 }
 
 function isListParagraphChunk(chunk: string): boolean {
-	const lines = normalizeNewlines(chunk)
-		.split("\n")
-		.map((line) => line.trim())
-		.filter(Boolean);
-
-	for (const line of lines) {
-		if (LIST_ITEM_RE.test(line)) return true;
-		if (!isStandaloneHeadingChunk(line)) return false;
+	const normalized = normalizeNewlines(chunk);
+	if (!normalized.includes("\n")) {
+		const line = normalized.trim();
+		return line.length > 0 && LIST_ITEM_RE.test(line);
+	}
+	let pos = 0;
+	const len = normalized.length;
+	while (pos <= len) {
+		const nl = normalized.indexOf("\n", pos);
+		const end = nl < 0 ? len : nl;
+		const line = normalized.slice(pos, end).trim();
+		if (line.length > 0) {
+			if (LIST_ITEM_RE.test(line)) return true;
+			if (!isStandaloneHeadingLine(line)) return false;
+		}
+		if (nl < 0) break;
+		pos = nl + 1;
 	}
 	return false;
 }
@@ -261,22 +299,38 @@ const DIRECT_ACTION_START_RE = /^(?:use|inspect|check|verify|compare|search|find
 const WEAK_ORIENTATION_RE = /\bconnect and orient ourselves\b/i;
 const TOOL_AVAILABILITY_CHATTER_RE = /\b(?:while (?:there(?:'s| is)) a tool for it|might not retrieve\b|can't retrieve\b|cannot retrieve\b)\b/i;
 const OUTCOME_UNCERTAINTY_CONTEXT_RE = /\b(?:whether|if|not sure|unsure|uncertain|unverified|not verified|haven'?t verified|maybe|might|may be|possibly|probably|seems|looks like|suspect|before I call this)\b/i;
-const EXPLICIT_SUCCESS_RESULT_RE = /\b(?:(?:npm(?: run)? [a-z0-9:-]+|tests?|build|typecheck|lint|validation|suite|command)\s+(?:has\s+)?(?:passed|succeeded)|(?:passed|succeeded)\s+(?:after|once)\b(?=.*\b(?:npm|test|build|typecheck|lint|validation|suite|command)\b))/i;
+const EXPLICIT_SUCCESS_DIRECT_RE = /\b(?:npm(?: run)? [a-z0-9:-]+|tests?|build|typecheck|lint|validation|suite|command)\s+(?:has\s+)?(?:passed|succeeded)\b/i;
+const EXPLICIT_SUCCESS_AFTER_RE = /\b(?:passed|succeeded)\s+(?:after|once)\b/i;
+const EXPLICIT_SUCCESS_TARGET_RE = /\b(?:npm|test|build|typecheck|lint|validation|suite|command)\b/i;
 const EXPLICIT_FAILURE_RESULT_RE = /\b(?:failed|blocked|abort(?:ed)?|cannot|unable|did not complete|not completed|reverted|rollback|locked)\b/i;
-const EXPLICIT_ERROR_RESULT_RE = /\b(?:error|errors)\b(?:(?:\s*(?::|=|-))|(?:\s+(?:with|from|because|during|while|after|in|code|message)\b)|(?=.*\b(?:threw|throwing|throws|raised|encountered|reported|returned|hit|shows?|caught)\b))/i;
+const EXPLICIT_ERROR_DIRECT_RE = /\b(?:error|errors)\b(?:\s*(?::|=|-)|\s+(?:with|from|because|during|while|after|in|code|message)\b)/i;
+const EXPLICIT_ERROR_WORD_RE = /\b(?:error|errors)\b/i;
+const EXPLICIT_ERROR_VERB_RE = /\b(?:threw|throwing|throws|raised|encountered|reported|returned|hit|shows?|caught)\b/i;
 const FAILURE_REFERENCE_CONTEXT_RE = /\b(?:failure|failures|error|errors)\s+(?:handling|rendering|renderer|case|cases|path|paths|state|states|logic|message|messages|copy|text|wording|semantics|classification|detection|cue|cues|recovery|fallback|branch|branches|surface|mode|modes)\b/i;
 const STANDALONE_LIST_ACTION_RE = /^(?:(?:i\s+)?(?:need|should|will|want|plan)\s+to|(?:next|then|now)\b|(?:need|should|must)\s+)/i;
+
+function matchesExplicitErrorResult(text: string): boolean {
+	if (EXPLICIT_ERROR_DIRECT_RE.test(text)) return true;
+	const m = EXPLICIT_ERROR_WORD_RE.exec(text);
+	return m !== null && EXPLICIT_ERROR_VERB_RE.test(text.slice(m.index + m[0].length));
+}
+
+function matchesExplicitSuccessResult(text: string): boolean {
+	if (EXPLICIT_SUCCESS_DIRECT_RE.test(text)) return true;
+	const m = EXPLICIT_SUCCESS_AFTER_RE.exec(text);
+	return m !== null && EXPLICIT_SUCCESS_TARGET_RE.test(text.slice(m.index + m[0].length));
+}
 
 function hasExplicitFailureCue(sentence: string): boolean {
 	const normalized = collapseWhitespace(sentence);
 	if (!FAILURE_CUE_RE.test(normalized) || OUTCOME_UNCERTAINTY_CONTEXT_RE.test(normalized)) return false;
 	if (EXPLICIT_FAILURE_RESULT_RE.test(normalized)) return true;
-	if (EXPLICIT_ERROR_RESULT_RE.test(normalized) && !FAILURE_REFERENCE_CONTEXT_RE.test(normalized)) return true;
+	if (matchesExplicitErrorResult(normalized) && !FAILURE_REFERENCE_CONTEXT_RE.test(normalized)) return true;
 	return false;
 }
 
 function hasExplicitSuccessCue(sentence: string): boolean {
-	return EXPLICIT_SUCCESS_RESULT_RE.test(sentence) && !OUTCOME_UNCERTAINTY_CONTEXT_RE.test(sentence);
+	return matchesExplicitSuccessResult(sentence) && !OUTCOME_UNCERTAINTY_CONTEXT_RE.test(sentence);
 }
 
 type SummaryCandidateKind = "sentence" | "clause" | "bullet" | "heading";
@@ -309,21 +363,19 @@ function isNoiseLine(value: string): boolean {
 }
 
 function splitSummarySentences(value: string): string[] {
-	const placeholders = new Map<string, string>();
+	const placeholders: string[] = [];
 	const protectedValue = value.replace(PATH_TOKEN_RE, (match) => {
-		const token = `__PI_THINKING_PATH_${placeholders.size}__`;
-		placeholders.set(token, match);
+		const token = `__PI_THINKING_PATH_${placeholders.length}__`;
+		placeholders.push(match);
 		return token;
 	});
 
 	return (protectedValue.match(/[^.!?\n]+(?:[.!?]+|$)/g) ?? [protectedValue])
-		.map((sentence) => {
-			let restored = sentence.trim();
-			for (const [token, original] of placeholders) {
-				restored = restored.replaceAll(token, original);
-			}
-			return restored;
-		})
+		.map((sentence) =>
+			sentence
+				.trim()
+				.replace(/__PI_THINKING_PATH_(\d+)__/g, (m, i: string) => placeholders[Number(i)] ?? m),
+		)
 		.filter(Boolean);
 }
 
@@ -384,27 +436,31 @@ function compressCandidate(value: string): string {
 	return collapseWhitespace(candidate).replace(/^[,;:.-]+|[,;:.-]+$/g, "").trim();
 }
 
+const THINKING_STOPWORDS = new Set([
+	"a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "for", "from", "had", "has", "have",
+	"i", "if", "in", "into", "is", "it", "its", "just", "let", "me", "my", "now", "of", "on", "or",
+	"our", "so", "that", "the", "their", "them", "then", "there", "these", "they", "this", "to", "up",
+	"was", "we", "were", "what", "when", "which", "while", "with", "would", "yet", "you",
+]);
+
+function stemThinkingToken(token: string): string {
+	if (token.length > 5 && token.endsWith("ing")) return token.slice(0, -3);
+	if (token.length > 4 && token.endsWith("ed")) return token.slice(0, -2);
+	if (token.length > 4 && token.endsWith("es")) return token.slice(0, -2);
+	if (token.length > 3 && token.endsWith("s")) return token.slice(0, -1);
+	return token;
+}
+
 function tokenize(value: string): string[] {
-	const stopwords = new Set([
-		"a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "for", "from", "had", "has", "have",
-		"i", "if", "in", "into", "is", "it", "its", "just", "let", "me", "my", "now", "of", "on", "or",
-		"our", "so", "that", "the", "their", "them", "then", "there", "these", "they", "this", "to", "up",
-		"was", "we", "were", "what", "when", "which", "while", "with", "would", "yet", "you",
-	]);
-
-	const stem = (token: string): string => {
-		if (token.length > 5 && token.endsWith("ing")) return token.slice(0, -3);
-		if (token.length > 4 && token.endsWith("ed")) return token.slice(0, -2);
-		if (token.length > 4 && token.endsWith("es")) return token.slice(0, -2);
-		if (token.length > 3 && token.endsWith("s")) return token.slice(0, -1);
-		return token;
-	};
-
-	return collapseWhitespace(value)
-		.toLowerCase()
-		.split(/[^a-z0-9._/-]+/i)
-		.map((token) => stem(token.trim()))
-		.filter((token) => token.length > 1 && !stopwords.has(token));
+	const parts = collapseWhitespace(value).toLowerCase().split(/[^a-z0-9._/-]+/);
+	const out: string[] = [];
+	for (let i = 0; i < parts.length; i += 1) {
+		const raw = parts[i]!.trim();
+		if (raw.length <= 1) continue;
+		const stemmed = stemThinkingToken(raw);
+		if (stemmed.length > 1 && !THINKING_STOPWORDS.has(stemmed)) out.push(stemmed);
+	}
+	return out;
 }
 
 function extractCandidates(value: string): SummaryCandidate[] {
@@ -483,8 +539,13 @@ function limitSummaryCandidates(candidates: SummaryCandidate[]): SummaryCandidat
 		selected.add(candidates.length - 1 - index);
 	}
 
+	const scoreMap = new Map<SummaryCandidate, number>();
+	for (let k = 0; k < candidates.length; k++) {
+		const c = candidates[k]!;
+		scoreMap.set(c, preliminaryCandidateScore(c, candidates.length));
+	}
 	const ranked = [...candidates].sort((left, right) =>
-		preliminaryCandidateScore(right, candidates.length) - preliminaryCandidateScore(left, candidates.length)
+		(scoreMap.get(right)! - scoreMap.get(left)!)
 		|| left.index - right.index
 	);
 	for (const candidate of ranked) {
@@ -520,53 +581,86 @@ function summarizeThinkingTextBaseline(text: string, fallback = "Reasoning is hi
 	const raw = normalizeNewlines(text).trim();
 	if (!raw) return fallback;
 
-	const candidates = limitSummaryCandidates(extractCandidates(raw));
-	if (candidates.length === 0) {
+	const rawCandidates = extractCandidates(raw);
+	if (rawCandidates.length === 0) {
 		return truncateText(`${capitalize(collapseWhitespace(stripMarkdownEmphasis(raw))).replace(/[.!?;:,]+$/g, "")}.`, SUMMARY_MAX_CHARS);
 	}
+	if (rawCandidates.length === 1) {
+		return truncateText(formatSummarySentence([rawCandidates[0]!.compressed], fallback) || fallback, SUMMARY_MAX_CHARS);
+	}
+	const candidates = limitSummaryCandidates(rawCandidates);
 
+	const n = candidates.length;
 	const documentFrequency = new Map<string, number>();
-	for (const candidate of candidates) {
-		for (const token of candidate.tokenSet) {
+	for (let i = 0; i < n; i++) {
+		for (const token of candidates[i]!.tokenSet) {
 			documentFrequency.set(token, (documentFrequency.get(token) ?? 0) + 1);
 		}
 	}
+	const idfWeight = new Map<string, number>();
+	for (const [token, df] of documentFrequency) {
+		idfWeight.set(token, 1 + Math.log((1 + n) / (1 + df)));
+	}
+	const weightSums = new Float64Array(n);
+	const posByCandidate = new Map<SummaryCandidate, number>();
+	for (let i = 0; i < n; i++) {
+		const c = candidates[i]!;
+		posByCandidate.set(c, i);
+		let sum = 0;
+		for (const token of c.tokenSet) {
+			sum += idfWeight.get(token)!;
+		}
+		weightSums[i] = sum;
+	}
 
 	const similarity = (left: SummaryCandidate, right: SummaryCandidate): number => {
-		if (left.tokenSet.size === 0 && right.tokenSet.size === 0) return 0;
-		let intersectionWeight = 0;
-		let unionWeight = 0;
-		for (const token of left.tokenSet) {
-			const weight = 1 + Math.log((1 + candidates.length) / (1 + (documentFrequency.get(token) ?? 0)));
-			if (right.tokenSet.has(token)) intersectionWeight += weight;
-			unionWeight += weight;
+		const i = posByCandidate.get(left)!;
+		const j = posByCandidate.get(right)!;
+		if (i === j) return left.tokenSet.size === 0 ? 0 : 1;
+		const [small, large] = left.tokenSet.size <= right.tokenSet.size ? [left.tokenSet, right.tokenSet] : [right.tokenSet, left.tokenSet];
+		let inter = 0;
+		for (const token of small) {
+			if (large.has(token)) inter += idfWeight.get(token)!;
 		}
-		for (const token of right.tokenSet) {
-			if (left.tokenSet.has(token)) continue;
-			const weight = 1 + Math.log((1 + candidates.length) / (1 + (documentFrequency.get(token) ?? 0)));
-			unionWeight += weight;
-		}
-		return unionWeight === 0 ? 0 : intersectionWeight / unionWeight;
+		if (inter === 0) return 0;
+		const union = weightSums[i]! + weightSums[j]! - inter;
+		return union === 0 ? 0 : inter / union;
 	};
 
-	const maxIndex = Math.max(...candidates.map((candidate) => candidate.index), 1);
-	const maxCentrality = Math.max(
-		...candidates.map((candidate) => {
-			if (candidates.length === 1) return 1;
-			const total = candidates
-				.filter((other) => other !== candidate)
-				.reduce((sum, other) => sum + similarity(candidate, other), 0);
-			return total / Math.max(candidates.length - 1, 1);
-		}),
-		1,
-	);
+	const simSums = new Float64Array(n);
+	for (let i = 0; i < n; i++) {
+		const a = candidates[i]!.tokenSet;
+		const aWeight = weightSums[i]!;
+		for (let j = i + 1; j < n; j++) {
+			const b = candidates[j]!.tokenSet;
+			const [small, large] = a.size <= b.size ? [a, b] : [b, a];
+			let inter = 0;
+			for (const token of small) {
+				if (large.has(token)) inter += idfWeight.get(token)!;
+			}
+			if (inter === 0) continue;
+			const union = aWeight + weightSums[j]! - inter;
+			if (union === 0) continue;
+			const sim = inter / union;
+			simSums[i]! += sim;
+			simSums[j]! += sim;
+		}
+	}
 
-	for (const candidate of candidates) {
-		const centralityRaw = candidates.length === 1
-			? 1
-			: candidates
-				.filter((other) => other !== candidate)
-				.reduce((sum, other) => sum + similarity(candidate, other), 0) / Math.max(candidates.length - 1, 1);
+	let maxIndex = 1;
+	const rawCentrality = new Float64Array(n);
+	let maxCentrality = 1;
+	for (let i = 0; i < n; i++) {
+		const idx = candidates[i]!.index;
+		if (idx > maxIndex) maxIndex = idx;
+		const cRaw = n === 1 ? 1 : simSums[i]! / (n - 1);
+		rawCentrality[i] = cRaw;
+		if (cRaw > maxCentrality) maxCentrality = cRaw;
+	}
+
+	for (let i = 0; i < n; i++) {
+		const candidate = candidates[i]!;
+		const centralityRaw = rawCentrality[i]!;
 		candidate.centrality = maxCentrality === 0 ? 0 : centralityRaw / maxCentrality;
 		candidate.positionPrior = 1 - candidate.index / maxIndex;
 		candidate.structurePrior = Math.min(
@@ -883,11 +977,12 @@ function summarizeThinkingTextDetailed(text: string, fallback = "Reasoning is hi
 	const laterExplicitSuccess = latestSuccessOrder > latestFailureOrder;
 	const baselineHasExplicitSuccess = hasExplicitSuccessCue(baselineSummary);
 	const baselineHasExplicitFailure = hasExplicitFailureCue(baselineSummary);
-	const baselineRetainedPathCount = countRetainedPathTokens(raw, baselineSummary);
-	const challengerRetainedPathCount = countRetainedPathTokens(raw, challengerSummary);
+	const rawPaths = collectPathTokens(raw);
+	const baselineRetainedPathCount = rawPaths.length === 0 ? 0 : rawPaths.filter((token) => baselineSummary.includes(token)).length;
+	const challengerRetainedPathCount = rawPaths.length === 0 ? 0 : rawPaths.filter((token) => challengerSummary.includes(token)).length;
 	const sourceSymbols = Array.from(new Set(raw.match(SYMBOL_TOKEN_RE) ?? []));
-	const baselineRetainedSymbolCount = sourceSymbols.filter((token) => baselineSummary.includes(token)).length;
-	const challengerRetainedSymbolCount = sourceSymbols.filter((token) => challengerSummary.includes(token)).length;
+	const baselineRetainedSymbolCount = sourceSymbols.length === 0 ? 0 : sourceSymbols.filter((token) => baselineSummary.includes(token)).length;
+	const challengerRetainedSymbolCount = sourceSymbols.length === 0 ? 0 : sourceSymbols.filter((token) => challengerSummary.includes(token)).length;
 	const startsWithStrongHypothesis = /^(?:maybe|perhaps)\b/i.test(raw) || /^whether\b/i.test(raw);
 	const startsWithExplicitIntent = /^(?:i\s+(?:should|will|want\s+to|plan\s+to))\b/i.test(raw);
 	const challengerFramesPlan = /^Planning to\b/i.test(challengerSummary);
@@ -1009,57 +1104,37 @@ export function inferThinkingRole(text: string): ThinkingSemanticRole {
 	const haystack = ` ${normalizeNewlines(text).toLowerCase()} `;
 	const referenceOnlyFailureCue = FAILURE_REFERENCE_CONTEXT_RE.test(haystack)
 		&& !EXPLICIT_FAILURE_RESULT_RE.test(haystack)
-		&& !EXPLICIT_ERROR_RESULT_RE.test(haystack);
+		&& !matchesExplicitErrorResult(haystack);
 	const referenceOnlyIssueCue = /\b(?:issue|issues|problem|problems|warning|warnings)\s+(?:handling|rendering|renderer|case|cases|path|paths|state|states|logic|message|messages|copy|text|wording|semantics|classification|detection|cue|cues|recovery|fallback|branch|branches|surface|mode|modes|statement|matching|reproduction|steps?)\b/.test(haystack);
-	const scoredRoles: Array<{ role: ThinkingSemanticRole; score: number }> = [
-		{
-			role: "error",
-			score:
-				(Number(!referenceOnlyFailureCue && !referenceOnlyIssueCue && /\b(error|errors|fail|failed|failure|blocked|locked|cannot|unable|exception|bug|issue|problem|warning|debug|stack trace|traceback)\b/.test(haystack)) * 4) +
-				(Number(/\bfix\b/.test(haystack)) * 2),
-		},
-		{
-			role: "compare",
-			score:
-				(Number(/\b(compare|comparison|versus|\bvs\b|trade-?off|alternative|option|weigh|choose between)\b/.test(haystack)) * 4),
-		},
-		{
-			role: "search",
-			score:
-				(Number(/\b(search|grep|find|locate|lookup|browse|discover)\b/.test(haystack)) * 3) +
-				(Number(/\b(list|describe)\b(?=.*\btools?\b)/.test(haystack)) * 2),
-		},
-		{
-			role: "inspect",
-			score:
-				(Number(/\b(inspect|examine|read|open|scan|review|trace|look at|understand|orient|connection)\b/.test(haystack)) * 3) +
-				(Number(/\bconnect\b/.test(haystack)) * 2),
-		},
-		{
-			role: "plan",
-			score:
-				(Number(/\b(plan|planning|approach|strategy|outline|decide|figure out|map out|organize|break down)\b/.test(haystack)) * 3),
-		},
-		{
-			role: "write",
-			score:
-				(Number(/\b(write|implement|patch|update|refactor|create|add|remove|rename|modify)\b/.test(haystack)) * 3) +
-				(Number(/\bedit\b/.test(haystack)) * 2),
-		},
-		{
-			role: "verify",
-			score:
-				(Number(/\b(verify|verification|validate|validation|recheck|prove)\b/.test(haystack)) * 4) +
-				(Number(/\b(test|confirm)\b/.test(haystack)) * 2) +
-				(Number(/\b(check|ensure)\b/.test(haystack)) * 1),
-		},
-	];
+	const listMatch = /\b(?:list|describe)\b/.exec(haystack);
+	const hasListToolsCue = listMatch !== null && /\btools?\b/.test(haystack.slice(listMatch.index + listMatch[0].length));
 
-	const bestRole = scoredRoles
-		.sort((a, b) => b.score - a.score)
-		.find((entry) => entry.score > 0);
+	let bestRole: ThinkingSemanticRole = "default";
+	let bestScore = 0;
+	const consider = (role: ThinkingSemanticRole, score: number): void => {
+		if (score > bestScore) {
+			bestScore = score;
+			bestRole = role;
+		}
+	};
+	consider(
+		"error",
+		(Number(!referenceOnlyFailureCue && !referenceOnlyIssueCue && /\b(error|errors|fail|failed|failure|blocked|locked|cannot|unable|exception|bug|issue|problem|warning|debug|stack trace|traceback)\b/.test(haystack)) * 4) +
+		(Number(/\bfix\b/.test(haystack)) * 2),
+	);
+	consider("compare", Number(/\b(compare|comparison|versus|\bvs\b|trade-?off|alternative|option|weigh|choose between)\b/.test(haystack)) * 4);
+	consider("search", (Number(/\b(search|grep|find|locate|lookup|browse|discover)\b/.test(haystack)) * 3) + (Number(hasListToolsCue) * 2));
+	consider("inspect", (Number(/\b(inspect|examine|read|open|scan|review|trace|look at|understand|orient|connection)\b/.test(haystack)) * 3) + (Number(/\bconnect\b/.test(haystack)) * 2));
+	consider("plan", Number(/\b(plan|planning|approach|strategy|outline|decide|figure out|map out|organize|break down)\b/.test(haystack)) * 3);
+	consider("write", (Number(/\b(write|implement|patch|update|refactor|create|add|remove|rename|modify)\b/.test(haystack)) * 3) + (Number(/\bedit\b/.test(haystack)) * 2));
+	consider(
+		"verify",
+		(Number(/\b(verify|verification|validate|validation|recheck|prove)\b/.test(haystack)) * 4) +
+		(Number(/\b(test|confirm)\b/.test(haystack)) * 2) +
+		(Number(/\b(check|ensure)\b/.test(haystack)) * 1),
+	);
 
-	return bestRole?.role ?? "default";
+	return bestRole;
 }
 
 export function iconForThinkingRole(role: ThinkingSemanticRole): string {

@@ -5,7 +5,7 @@ import { overlayKey, type OverlayAction } from "./setup.ts";
 // handler in app.ts applies the action. Which function sees a key depends on the owner: the overlay while a
 // request is open, the command list while one is shown, the chat otherwise.
 
-export type Owner = "chat" | "picker" | "overlay";
+export type Owner = "chat" | "picker" | "overlay" | "search";
 
 export interface Keys {
 	upArrow: boolean; downArrow: boolean; leftArrow: boolean; rightArrow: boolean; pageUp: boolean; pageDown: boolean; home: boolean; end: boolean;
@@ -20,10 +20,14 @@ export type ChatAction =
 	| { t: "cycle" }
 	/** Ctrl+T: the next main-model thinking level, written to settings.json. */
 	| { t: "level" }
+	/** Ctrl+F: open session chat search. */
+	| { t: "search" }
 	| { t: "submit" }
 	| { t: "backspace" }
 	/** PgUp and PgDn move the chat view a page; End goes back to the newest line. */
 	| { t: "scroll"; to: "up" | "down" | "end" }
+	/** Up and Down arrows step through previously submitted commands when the picker is closed. */
+	| { t: "history"; dir: "prev" | "next" }
 	| { t: "insert"; text: string };
 
 export interface ChatState {
@@ -53,11 +57,34 @@ export function chatKey(input: string, key: Keys, state: ChatState): ChatAction 
 	if (key.pageUp) return { t: "scroll", to: "up" };
 	if (key.pageDown) return { t: "scroll", to: "down" };
 	if (key.end) return { t: "scroll", to: "end" };
+	if (key.upArrow) return { t: "history", dir: "prev" };
+	if (key.downArrow) return { t: "history", dir: "next" };
 	if (key.meta && input.toLowerCase() === "t") return { t: "cycle" };
 	if (key.ctrl && input === "t") return { t: "level" };
+	if (key.ctrl && input === "f") return { t: "search" };
 	if (key.return) return { t: "submit" };
 	if (key.backspace || key.delete) return { t: "backspace" };
 	if (input.length > 0 && !key.ctrl && !key.meta && !key.tab) return { t: "insert", text: input };
+	return { t: "none" };
+}
+
+export type SearchAction =
+	| { t: "close" }
+	| { t: "next" }
+	| { t: "prev" }
+	| { t: "toggleFilter" }
+	| { t: "backspace" }
+	| { t: "insert"; text: string }
+	| { t: "none" };
+
+/** Keys while session chat search is active. */
+export function searchKey(input: string, key: Keys): SearchAction {
+	if (key.escape || (key.ctrl && input === "f")) return { t: "close" };
+	if (key.return || key.downArrow) return { t: "next" };
+	if (key.upArrow) return { t: "prev" };
+	if (key.tab) return { t: "toggleFilter" };
+	if (key.backspace || key.delete) return { t: "backspace" };
+	if (input.length > 0 && !key.ctrl && !key.meta) return { t: "insert", text: input };
 	return { t: "none" };
 }
 
@@ -97,16 +124,18 @@ export function pickerKey(value: string, entry: PickEntry | undefined, key: Keys
 
 export type Route =
 	| { to: "overlay"; action: OverlayAction }
+	| { to: "search"; action: SearchAction }
 	| { to: "picker"; action: PickerAction }
 	| { to: "chat"; action: ChatAction };
 
 /**
  * The single entry point for a key. Ctrl+C always has its chat meaning. Otherwise the owner decides: the overlay
- * takes every key, the command list takes the keys it uses and passes the rest to the chat.
+ * takes every key, session search takes every key while open, the command list takes the keys it uses and passes the rest to the chat.
  */
 export function route(owner: Owner, input: string, key: Keys, state: ChatState, requestKind: Parameters<typeof overlayKey>[0], value: string, entry: PickEntry | undefined): Route {
 	if (key.ctrl && input === "c") return { to: "chat", action: chatKey(input, key, state) };
 	if (owner === "overlay") return { to: "overlay", action: overlayKey(requestKind, input, key) };
+	if (owner === "search") return { to: "search", action: searchKey(input, key) };
 	if (owner === "picker") {
 		const action = pickerKey(value, entry, key);
 		if (action.t !== "none" || key.tab) return { to: "picker", action };
