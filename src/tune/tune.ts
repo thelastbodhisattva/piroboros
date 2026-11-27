@@ -1,12 +1,14 @@
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { FileCredentialStore } from "../auth.ts";
 import { clauseCut, MAX_CALLS } from "../chat/compactor.ts";
+import { outboundVerdict } from "../chat/outbound.ts";
 import { CHAT_PROMPT, compactMergeTask, compactMessageTask, tooLongRetry } from "../chat/prompt.ts";
 import { NODE_TEXT_MAX, utf8Bytes } from "../chat/view.ts";
-import { ensureHome, homePaths, readSettings, resolveHome, withDefaults } from "../config.ts";
+import { ensureHome, homePaths, readSettings, resolveHome, withDefaults, writeTextAtomic, type Settings } from "../config.ts";
 import { createAppModels, customProviders, hasAuth, resolveModel, type AnyModel, type CredentialStore, type Message, type Models } from "../models.ts";
+import { redactSensitive } from "../redact.ts";
 
 // Compactor prompt tuning: runs the real compaction prompts over a synthetic corpus, scores the produced lines
 // with fixed probes (no judge model) and keeps a candidate only if it beats the baseline on the held-out chats.
@@ -52,8 +54,8 @@ const MARKER = /\b(?:was|replaced|not|instead of)\b|\u{2192}/iu;
 
 /** The new value is present, and the old one is absent or sits next to a replaced marker everywhere it appears. */
 export function correctionHit(text: string, old: string, now: string): boolean {
-	if (!text.includes(now)) return false;
-	for (let at = text.indexOf(old); at >= 0; at = text.indexOf(old, at + 1)) {
+	if (old === "" || now === "" || !text.includes(now)) return false;
+	for (let at = text.indexOf(old); at >= 0; at = text.indexOf(old, at + Math.max(1, old.length))) {
 		if (!MARKER.test(text.slice(Math.max(0, at - 24), at + old.length + 24))) return false;
 	}
 	return true;
@@ -287,9 +289,11 @@ export async function main(argv: string[], deps: Deps = {}): Promise<number> {
 	let models = deps.models;
 	let ref: string | undefined;
 	let thinking = "off";
+	let loadedSettings: Settings | undefined;
 	try {
 		const home = resolveHome(env, deps.profile);
 		const settings = readSettings(home);
+		loadedSettings = settings;
 		ref = values.model ?? settings.compactor?.model;
 		thinking = withDefaults(settings).compactor.thinking;
 		if (ref !== undefined) {
@@ -306,7 +310,7 @@ export async function main(argv: string[], deps: Deps = {}): Promise<number> {
 			model = resolveModel(models, ref);
 		}
 	} catch (error) {
-		err(`tune: ${error instanceof Error ? error.message : String(error)}\n`);
+		err(`tune: ${redactSensitive(error instanceof Error ? error.message : String(error))}\n`);
 		return 2;
 	}
 
@@ -314,14 +318,23 @@ export async function main(argv: string[], deps: Deps = {}): Promise<number> {
 	out(`${chats.length} chats (${chats.filter((c) => c.split === "dev").length} dev, ${chats.filter((c) => c.split === "heldout").length} held-out), ${variants.length} variants, ${repeats} repeat(s): ${calls} calls at least; a reply over ${NODE_TEXT_MAX} bytes adds retries. ${where}\n`);
 	if (dry) { out("dry run: no request was sent\n"); return 0; }
 	if (model === undefined || models === undefined) { err("tune: no compactor model: set compactor.model in settings.json or pass --model provider/id\n"); return 2; }
+	const verdict = outboundVerdict(loadedSettings ?? { thinking: "off" } as Settings, model, models);
+	if (!verdict.ok) { err(`tune: ${verdict.reason}\n`); return 2; }
 	if (!(await hasAuth(models, model.provider))) { err(`tune: login required for ${model.provider}: npm run setup\n`); return 4; }
 	if (values.yes !== true) { err(`tune: this sends real requests to ${model.provider} and costs money; add --yes to run\n`); return 2; }
 
 	// ponytail: six requests in flight; add a flag if a provider needs fewer.
 	const report = await runAll(chats, variants, repeats, limited(makeAsk(models, model, thinking), 6), margin);
 	const meta = { date: new Date().toISOString(), model: ref, thinking, repeats, margin, candidates: variants.slice(1) };
-	if (values.out !== undefined) writeFileSync(values.out, `${JSON.stringify({ ...report, meta }, null, 2)}\n`);
-	if (report.failed !== undefined) { err(`tune: a request failed, the run was stopped: ${report.failed.replace(/\s+/gu, " ").trim()}${values.out === undefined ? "" : ` (partial results in ${values.out})`}\n`); return 1; }
+	if (values.out !== undefined) {
+		try {
+			if (lstatSync(values.out).isSymbolicLink()) throw new Error(`refusing to overwrite symlink ${values.out}`);
+		} catch (e) {
+			if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") throw e;
+		}
+		writeTextAtomic(values.out, redactSensitive(`${JSON.stringify({ ...report, meta }, null, 2)}\n`));
+	}
+	if (report.failed !== undefined) { err(`tune: a request failed, the run was stopped: ${redactSensitive(report.failed.replace(/\s+/gu, " ").trim())}${values.out === undefined ? "" : ` (partial results in ${values.out})`}\n`); return 1; }
 	out(`${table(report)}${report.calls} requests sent\n`);
 	return 0;
 }

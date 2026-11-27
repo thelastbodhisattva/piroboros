@@ -97,11 +97,18 @@ export const isWildcardOnly = (pattern: string): boolean => /^(?:[.^$]*(?:[.][*+
 export function normalizeConstraint(value: string, cwd: string): string | undefined {
 	let text = value.trim();
 	if (text === "") return undefined;
+	if (/[\s\0]/u.test(text) || text.startsWith("!")) {
+		throw new Error(`glob must stay inside the working directory: ${value}`);
+	}
 	if (isAbsolute(text)) {
 		const rel = relative(cwd, text).split(sep).join("/");
 		if (rel === "") return undefined;
 		if (rel.startsWith("../") || rel === ".." || isAbsolute(rel)) throw new Error(`glob must stay inside the working directory: ${value}`);
 		text = rel;
+	}
+	const normParts = text.replaceAll("\\", "/").split("/");
+	if (normParts.includes("..")) {
+		throw new Error(`glob must stay inside the working directory: ${value}`);
 	}
 	if (text === "." || text === "./") return undefined;
 	if (text.startsWith("./")) text = text.slice(2);

@@ -3,15 +3,88 @@
 
 export const REDACTION_MARKER = "[REDACTED]";
 
+const PEM_END_SUFFIX = /PRIVATE KEY-----/iu;
+
+function redactPemBlocks(value: string): string {
+	const upper = value.toUpperCase();
+	const BEGIN_PREFIX = "-----BEGIN ";
+	const END_PREFIX = "-----END ";
+	const BLOCK_SUFFIXES = ["PRIVATE KEY-----", "PGP PRIVATE KEY BLOCK-----"];
+	let cursor = 0;
+	let out = "";
+	while (cursor < value.length) {
+		const begin = upper.indexOf(BEGIN_PREFIX, cursor);
+		if (begin < 0) {
+			out += value.slice(cursor);
+			break;
+		}
+		const lineEnd = value.indexOf("\n", begin);
+		const searchLimit = lineEnd < 0 ? value.length : lineEnd;
+		let keyMarker = -1;
+		let matchedSuffix = "";
+		for (const suffix of BLOCK_SUFFIXES) {
+			const idx = upper.indexOf(suffix, begin + BEGIN_PREFIX.length);
+			if (idx >= 0 && idx < searchLimit && (keyMarker < 0 || idx < keyMarker)) {
+				keyMarker = idx;
+				matchedSuffix = suffix;
+			}
+		}
+		if (keyMarker < 0 || value.slice(begin + BEGIN_PREFIX.length, keyMarker).includes("-")) {
+			out += value.slice(cursor, begin + BEGIN_PREFIX.length);
+			cursor = begin + BEGIN_PREFIX.length;
+			continue;
+		}
+		const afterHeader = keyMarker + matchedSuffix.length;
+		const endStart = upper.indexOf(END_PREFIX, afterHeader);
+		if (endStart >= 0) {
+			const endLineEnd = value.indexOf("\n", endStart);
+			const endLimit = endLineEnd < 0 ? value.length : endLineEnd;
+			const endKey = upper.indexOf(matchedSuffix, endStart + END_PREFIX.length);
+			if (endKey >= 0 && endKey < endLimit && !value.slice(endStart + END_PREFIX.length, endKey).includes("-")) {
+				out += value.slice(cursor, begin) + REDACTION_MARKER;
+				cursor = endKey + matchedSuffix.length;
+				continue;
+			}
+		}
+		// Truncated / unclosed PEM block: advance linearly through contiguous PEM body characters until blank line or delimiter.
+		let end = afterHeader;
+		while (end < value.length) {
+			const ch = value[end]!;
+			if (ch === '"' || ch === "'") break;
+			if (ch === "\n") {
+				const next = value[end + 1];
+				if (next === "\n" || next === "\r") {
+					end += 1;
+					break;
+				}
+			}
+			end += 1;
+		}
+		out += value.slice(cursor, begin) + REDACTION_MARKER;
+		cursor = end;
+	}
+	return out;
+}
+
 /** Remove common credentials before anything is persisted or injected. */
 export function redactSensitive(value: string): string {
 	const markerToken = "__AKASHIC_FORGE_REDACTED__";
 	let result = value.replaceAll(REDACTION_MARKER, markerToken);
-	result = result.replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?-----END [^-]*PRIVATE KEY-----/gi, REDACTION_MARKER);
+	result = redactPemBlocks(result);
 	result = result.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, `Bearer ${REDACTION_MARKER}`);
+	result = result.replace(
+		/(\b(?:Proxy-)?Authorization\b["']?\s*[:=]\s*["']?(?:Bearer|Basic|Token|Api[-_]?Key)\s+)([^\s"',;}\]\n\r]{4,})/gi,
+		`$1${REDACTION_MARKER}`,
+	);
+	result = result.replace(
+		/(\b(?:Proxy-)?Authorization\b["']?\s*[:=]\s*["']?(?:Digest|AWS4-HMAC-SHA256)\s+)([^\n\r"';}]+)/gi,
+		`$1${REDACTION_MARKER}`,
+	);
 	result = result.replace(/([?&](?:api[_-]?key|api[_-]?token|access[_-]?token|password|secret|token)=)[^&#\s]+/gi, `$1${REDACTION_MARKER}`);
 	result = result.replace(/\b(?:sk|rk)-[A-Za-z0-9_-]{12,}\b/g, REDACTION_MARKER);
-	result = result.replace(/\bAKIA[0-9A-Z]{16}\b/g, REDACTION_MARKER);
+	result = result.replace(/\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{12,}\b/g, REDACTION_MARKER);
+	result = result.replace(/\b(?:glpat|xai)-[A-Za-z0-9_-]{16,}\b/g, REDACTION_MARKER);
+	result = result.replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, REDACTION_MARKER);
 	// GitHub tokens (fine-grained and classic) and JWT-shaped values such as the `"access":"eyJ..."` of an OAuth blob.
 	result = result.replace(/\b(?:github_pat_|gh[pousr]_)[A-Za-z0-9_]{20,}/g, REDACTION_MARKER);
 	result = result.replace(/\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}/g, REDACTION_MARKER);
@@ -35,8 +108,18 @@ export function redactSensitive(value: string): string {
 	// joins them to the word: AWS_SECRET_ACCESS_KEY=..., AccountKey=.... The value must be 8 or more characters, so
 	// constants such as `MAX_TOKENS = 72_000` in source text are left alone.
 	result = result.replace(
-		/(\b(?:[A-Z][A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|ACCOUNT_?KEY|PRIVATE_?KEY)[A-Z0-9_]*|(?:Account|SharedAccess)Key)\s*[:=]\s*)(["']?)([^\s"',;}\]\[]{8,})/g,
-		`$1$2${REDACTION_MARKER}`,
+		/\b([A-Za-z][A-Za-z0-9_]{1,64})(["']?\s*[:=]\s*["']?)([^\s"',;}\]\[]{8,})/g,
+		(match: string, name: string, sep: string, val: string) => {
+			if (
+				/(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|ACCOUNT_?KEY|PRIVATE_?KEY)/.test(name) ||
+				name === "AccountKey" ||
+				name === "SharedAccessKey"
+			) {
+				return `${name}${sep}${REDACTION_MARKER}`;
+			}
+			void val;
+			return match;
+		},
 	);
 	// A phrase such as `the admin <label> is <value> for the box`: the value must hold a non-letter, so plain prose stays.
 	result = result.replace(
@@ -83,10 +166,25 @@ export function redactOutbound(value: string, options: OutboundScrub): string {
 	return result;
 }
 
-/** Redact string leaves before serializing, so redaction can never break the surrounding JSON. */
-export function redactJsonValue(value: unknown): unknown {
+const SENSITIVE_JSON_KEY_RE = /(?:^|[_-])(?:password|passwd|passphrase|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|authorization|credential|cookie)(?:$|[_-])/iu;
+
+/** Redact string leaves and sensitive-keyed fields before serializing, guarding circular references. */
+export function redactJsonValue(value: unknown, seen = new WeakSet<object>()): unknown {
 	if (typeof value === "string") return redactSensitive(value);
-	if (Array.isArray(value)) return value.map((item) => redactJsonValue(item));
-	if (value && typeof value === "object") return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, redactJsonValue(item)]));
-	return value;
+	if (!value || typeof value !== "object") return value;
+	if (seen.has(value)) return "[Circular]";
+	seen.add(value);
+	try {
+		if (Array.isArray(value)) return value.map((item) => redactJsonValue(item, seen));
+		return Object.fromEntries(
+			Object.entries(value as Record<string, unknown>).map(([key, item]) => {
+				if (SENSITIVE_JSON_KEY_RE.test(key) && typeof item === "string" && item.length > 0) {
+					return [key, REDACTION_MARKER];
+				}
+				return [key, redactJsonValue(item, seen)];
+			}),
+		);
+	} finally {
+		seen.delete(value);
+	}
 }

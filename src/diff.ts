@@ -16,7 +16,7 @@ export function diffChunks(a: string[], b: string[]): DiffOp[] | null {
 	while (ea > lo && eb > lo && a[ea - 1] === b[eb - 1]) { ea -= 1; eb -= 1; }
 	const n = ea - lo;
 	const m = eb - lo;
-	if (n * m > LCS_CELLS) return null;
+	if (n * m > LCS_CELLS || (n + 1) * (m + 1) > LCS_CELLS) return null;
 	const ops: DiffOp[] = new Array<DiffOp>(lo).fill(" ");
 	// ponytail: dense table, bounded by LCS_CELLS (16 MB); Myers' O(ND) diff if a changed middle ever needs to be bigger
 	const w = m + 1;

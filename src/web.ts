@@ -9,6 +9,7 @@ import { Type } from "typebox";
 import { ctx, defineTool, type EntryRecord, type ToolExecutionApi, type ToolRegistration, type Tx } from "./durable.ts";
 import { readJsonFile } from "./config.ts";
 import { scanMemoryText } from "./memory/akashic/scanner.ts";
+import { initialWebFetchLifecycleState, transitionWebFetchLifecycle } from "./state/web-fetch-fsm.ts";
 
 // web_fetch (P8a): one https page as plain text, for the Vaelia seat only. Two layers keep other callers out: the
 // tool lives in a `web` extension that the root never selects, and the tool itself checks the caller's seat and
@@ -150,14 +151,16 @@ export function checkUrl(raw: string, policy: UrlPolicy): URL {
 	if (policy.allowHosts.length > 0 && !policy.allowHosts.includes(host)) throw urlError("the host is not in web.allowHosts");
 	if (url.pathname.split("/").some(looksRandom)) throw urlError("a path segment looks like a random identifier or key, which is not allowed in a URL");
 	// ponytail: a tripwire, not a guarantee. It catches secret-shaped strings and known credential values; a long readable path still passes (README, accepted risk).
-	if (policy.scrub(url.href) !== url.href) throw urlError("the URL holds something that looks like a secret");
+	let decodedHref = url.href;
+	try { decodedHref = decodeURIComponent(url.href); } catch { /* leave url.href */ }
+	if (policy.scrub(url.href) !== url.href || policy.scrub(decodedHref) !== decodedHref) throw urlError("the URL holds something that looks like a secret");
 	return url;
 }
 
 /* --- HTML to text ------------------------------------------------------------------------------------------------- */
 
 const VOID = new Set("area base br col embed hr img input link meta param source track wbr".split(" "));
-const DROP = new Set(["script", "style", "noscript", "template", "svg", "head"]);
+const DROP = new Set(["script", "style", "noscript", "template", "svg", "head", "iframe", "noframes", "object", "embed"]);
 const BLOCK = new Set(["address", "article", "aside", "blockquote", "body", "caption", "dd", "details", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr", "li", "main", "nav", "ol", "p", "section", "summary", "table", "tbody", "tfoot", "thead", "tr", "ul"]);
 const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", nbsp: "\u{a0}", copy: "\u{a9}", reg: "\u{ae}", trade: "\u{2122}", hellip: "\u{2026}", mdash: "\u{2014}", ndash: "\u{2013}", lsquo: "\u{2018}", rsquo: "\u{2019}", ldquo: "\u{201c}", rdquo: "\u{201d}", laquo: "\u{ab}", raquo: "\u{bb}", bull: "\u{2022}", middot: "\u{b7}", times: "\u{d7}", divide: "\u{f7}", deg: "\u{b0}", plusmn: "\u{b1}", euro: "\u{20ac}", pound: "\u{a3}", yen: "\u{a5}", cent: "\u{a2}", sect: "\u{a7}", para: "\u{b6}", larr: "\u{2190}", rarr: "\u{2192}", uarr: "\u{2191}", darr: "\u{2193}" };
 const HIDDEN_STYLE = /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/iu;
@@ -337,10 +340,10 @@ export function htmlToText(html: string, base: URL): { text: string; title: stri
 			}
 		}
 		if (DROP.has(name)) {
-			if (!(tag.selfClosing && name === "svg")) skip = { name, depth: 1 };
+			if (!tag.selfClosing && !VOID.has(name)) skip = { name, depth: 1 };
 			continue;
 		}
-		if (!VOID.has(name) && (attrs.has("hidden") || HIDDEN_STYLE.test(attrs.get("style") ?? ""))) {
+		if (!VOID.has(name) && !tag.selfClosing && (attrs.has("hidden") || HIDDEN_STYLE.test(attrs.get("style") ?? ""))) {
 			skip = { name, depth: 1 };
 			continue;
 		}
@@ -499,15 +502,21 @@ const isHtmlType = (mime: string): boolean => mime === "text/html" || mime === "
 export interface Fetched { finalUrl: URL; text: string; note?: string }
 
 /** GET with manual redirects. Every hop passes checkUrl again and is resolved, checked and connected on its own. */
-export async function fetchPage(start: URL, policy: UrlPolicy, deps: NetDeps): Promise<Fetched> {
-	const signal = AbortSignal.timeout(deps.testing?.timeoutMs ?? TIMEOUT_MS);
+export async function fetchPage(start: URL, policy: UrlPolicy, deps: NetDeps, abortSignal?: AbortSignal): Promise<Fetched> {
+	const timeoutSignal = AbortSignal.timeout(deps.testing?.timeoutMs ?? TIMEOUT_MS);
+	const signal = abortSignal === undefined ? timeoutSignal : AbortSignal.any([timeoutSignal, abortSignal]);
+	let fsm = transitionWebFetchLifecycle(initialWebFetchLifecycleState(MAX_REDIRECTS, MAX_BYTES), { type: "begin_request" }).state;
 	let url = start;
 	for (let hop = 0; ; hop += 1) {
+		fsm = transitionWebFetchLifecycle(fsm, { type: "url_valid" }).state;
 		const raw = await requestOnce(url, deps, signal);
+		fsm = transitionWebFetchLifecycle(fsm, { type: "peer_verified" }).state;
 		if (raw.status >= 300 && raw.status < 400) {
 			const location = raw.headers.location;
 			if (typeof location !== "string" || location === "") throw new WebError("redirect", `the server answered ${raw.status} without a Location header`);
-			if (hop >= MAX_REDIRECTS) throw new WebError("redirect", `the page redirected more than ${MAX_REDIRECTS} times`);
+			const hopRes = transitionWebFetchLifecycle(fsm, { type: "redirect" });
+			fsm = hopRes.state;
+			if (!hopRes.ok) throw new WebError("redirect", `the page redirected more than ${MAX_REDIRECTS} times`);
 			try {
 				url = checkUrl(new URL(location, url).href, policy);
 			} catch (error) {
@@ -522,6 +531,7 @@ export async function fetchPage(start: URL, policy: UrlPolicy, deps: NetDeps): P
 		const mime = contentType.split(";")[0]!.trim().toLowerCase();
 		if (!isTextType(mime)) throw new WebError("type", `the content type ${mime === "" ? "(none)" : mime} is not text, JSON or XML`);
 		const body = await decodeBody(raw.body, String(raw.headers["content-encoding"] ?? "").trim().toLowerCase());
+		fsm = transitionWebFetchLifecycle(fsm, { type: "complete_ok" }).state;
 		const decoded = decodeText(body, contentType, isHtmlType(mime));
 		if (!isHtmlType(mime)) return { finalUrl: url, text: stripInvisible(decoded).trim() };
 		const page = htmlToText(decoded, url);
@@ -721,10 +731,11 @@ export function createWeb(deps: WebDeps): ToolRegistration {
 		// A crash in the middle of a request may have sent it, so it is not replayed: pi-durable settles it as interrupted.
 		replay: "unsafe",
 		executionMode: "sequential",
-		async execute(args, api) {
+		async execute(args, api, context) {
 			// True once the call may have reached the network; the final details carry it.
 			let net = false;
 			try {
+				context?.abortSignal?.throwIfAborted();
 				const who = await deps.caller(api);
 				if (who.role !== "vaelia") throw new WebError("seat", "web_fetch is available only to the Vaelia seat of a Conclave run");
 				const settings = deps.settings();
@@ -736,17 +747,22 @@ export function createWeb(deps: WebDeps): ToolRegistration {
 				if (!policy.allowHosts.includes(url.hostname) && !policy.queryHosts.includes(url.hostname) && !fold.seen.has(url.href)) throw new WebError("unseen", "this URL has not appeared in this run: not in the task, in an earlier report, in a web_search result or in a page you fetched. Search for it, follow a link from a fetched page, or ask the user to add the host to web.allowHosts. Use the URL exactly as written; a trailing slash counts");
 				const key = `${api.conversationId as number}\n${url.href}`;
 				let cached = cache.get(key);
+				if (cached !== undefined) {
+					cache.delete(key);
+					cache.set(key, cached);
+				}
 				if (cached === undefined) {
 					if (fold.fetches >= settings.maxFetches) throw new WebError("limit", `this run has used its ${settings.maxFetches} fetches; read the pages you already have, or report what is missing`);
 					// Recorded before the request, so a crash while it runs still counts: pi-durable copies these details into the interrupted result.
 					net = true;
 					await api.details({ net: true }, ctx);
-					const got = await fetchPage(url, policy, { resolve: deps.resolve ?? defaultResolve, ...(deps.testing === undefined ? {} : { testing: deps.testing }) });
+					const got = await fetchPage(url, policy, { resolve: deps.resolve ?? defaultResolve, ...(deps.testing === undefined ? {} : { testing: deps.testing }) }, context?.abortSignal);
 					cached = { finalUrl: got.finalUrl.href, fetchedAt: now(), pages: paginate(got.text, PAGE_CHARS), ...(got.note === undefined ? {} : { note: got.note }) };
 					cache.set(key, cached);
 					while (cache.size > CACHE_PAGES) cache.delete(cache.keys().next().value as string);
 				}
 				const page = args.page ?? 1;
+				if (!Number.isInteger(page) || page < 1) throw new WebError("page", `page ${page} is invalid: must be a positive integer`);
 				if (page > cached.pages.length) throw new WebError("page", `page ${page} does not exist: the document has ${cached.pages.length} page${cached.pages.length === 1 ? "" : "s"}`);
 				const body = cached.pages[page - 1]!;
 				// ponytail: the scanner is a tripwire for obvious injection phrases in the page slice returned here, not a defense. Docs may hold `curl | sh`, so a hit warns and never blocks.
@@ -807,10 +823,11 @@ export function createWebSearch(deps: WebDeps): ToolRegistration {
 		parameters: Type.Object({ query: Type.String({ description: "Plain words, at most 300 characters." }) }),
 		replay: "unsafe",
 		executionMode: "sequential",
-		async execute(args, api) {
+		async execute(args, api, context) {
 			// True once the call may have reached the network; the final details carry it.
 			let net = false;
 			try {
+				context?.abortSignal?.throwIfAborted();
 				const who = await deps.caller(api);
 				if (who.role !== "vaelia") throw new WebError("seat", "web_search is available only to the Vaelia seat of a Conclave run");
 				const settings = deps.settings();
@@ -838,7 +855,9 @@ export function createWebSearch(deps: WebDeps): ToolRegistration {
 				// Recorded before the request, so a crash while it runs still counts.
 				net = true;
 				await api.details({ net: true }, ctx);
-				const raw = await requestOnce(url, { resolve: deps.resolve ?? defaultResolve, ...(deps.testing === undefined ? {} : { testing: deps.testing }) }, AbortSignal.timeout(deps.testing?.timeoutMs ?? TIMEOUT_MS), exchange);
+				const timeoutSig = AbortSignal.timeout(deps.testing?.timeoutMs ?? TIMEOUT_MS);
+				const reqSig = context?.abortSignal === undefined ? timeoutSig : AbortSignal.any([timeoutSig, context.abortSignal]);
+				const raw = await requestOnce(url, { resolve: deps.resolve ?? defaultResolve, ...(deps.testing === undefined ? {} : { testing: deps.testing }) }, reqSig, exchange);
 				if (raw.status !== 200) {
 					const tag = errorTag(raw.body);
 					const meaning = raw.status === 401 ? "the API key was rejected" : raw.status === 402 ? "the account has no credits left" : raw.status === 429 ? "rate limited" : raw.status >= 500 ? "server error" : "unexpected answer";

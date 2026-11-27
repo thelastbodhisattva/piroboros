@@ -1,7 +1,9 @@
 import { BASH_HINT, findBash } from "./shell.ts";
 import { probeSearch } from "./search.ts";
 import { spawnSync } from "node:child_process";
-import { THINKING_STEP_MODES, ensureHome, homePaths, mergeSettings, recordIntegrity, splitModelRef, unsetSettings, ConfigError, type Settings } from "./config.ts";
+import { THINKING_STEP_MODES, ensureHome, homePaths, mergeSettings, profileDir, recordIntegrity, splitModelRef, ConfigError, type Settings } from "./config.ts";
+import { redactSensitive } from "./redact.ts";
+import { initialSetupWizardState, transitionSetupWizard } from "./state/setup-wizard-fsm.ts";
 import {
 	MODELS_JSON_EXAMPLE, apiKeyEnvName, contextCheck, hasAuth, loginAndStore, modelChoices, providerChoices, type AuthEvent, type AuthInteraction, type AuthPrompt, type AuthType, type CredentialStore, type CustomProviders, type ModelRole, type Models, type ProviderChoice, type ProviderMethod,
 } from "./models.ts";
@@ -68,7 +70,7 @@ export interface SetupEnv {
 
 export type SetupResult = { status: "done"; settings: Settings } | { status: "cancelled" };
 
-const MIN_NODE = [26, 5, 0] as const;
+const MIN_NODE = [22, 0, 0] as const;
 
 export function nodeAtLeast(version: string, min: readonly [number, number, number] = MIN_NODE): boolean {
 	const [major = 0, minor = 0, patch = 0] = version.replace(/^v/u, "").split(".").map(Number);
@@ -200,7 +202,7 @@ export async function signIn(env: Pick<SetupEnv, "models" | "store" | "deviceId"
 		await loginAndStore(env.models, env.store, entry.provider.id, entry.method.type as AuthType, interactionFor(io, signal), env.deviceId);
 	} catch (error) {
 		if (error instanceof SetupCancelled) throw error;
-		io.notify("error", `Sign-in failed: ${error instanceof Error ? error.message : String(error)}`);
+		io.notify("error", `Sign-in failed: ${redactSensitive(error instanceof Error ? error.message : String(error))}`);
 		return false;
 	}
 	if (!(await hasAuth(env.models, entry.provider.id))) {
@@ -339,7 +341,9 @@ export async function runLogin(env: SetupEnv, plain: SetupIO, signal: AbortSigna
 
 /** Run the wizard. Throws SetupError for a missing hard requirement; returns `cancelled` and writes nothing on cancel. */
 export async function runSetup(env: SetupEnv, io: SetupIO, signal: AbortSignal = new AbortController().signal): Promise<SetupResult> {
+	let fsm = transitionSetupWizard(initialSetupWizardState(), { type: "start" }).state;
 	try {
+		signal.throwIfAborted();
 		// Step 1
 		await checkRequirements(env, io);
 		if (!(await io.confirm("Continue with setup?", true))) throw new SetupCancelled();
@@ -374,19 +378,25 @@ export async function runSetup(env: SetupEnv, io: SetupIO, signal: AbortSignal =
 
 		// Step 5: optional web search for the Vaelia seat. Off changes nothing; a provider turns web access on.
 		const webProvider = await pickWebSearch(env, io, signal);
+		fsm = transitionSetupWizard(fsm, { type: "ready_to_confirm" }).state;
 
-		// Step 6: summary and one write
+		// Step 6: summary and one atomic write
 		const patch: Settings = { main, tui: { thinkingSteps: stepsPick } };
 		if (webProvider !== undefined) patch.web = { enabled: true, search: { provider: webProvider } };
 		if (compactor !== undefined) patch.compactor = compactor;
 		if (conclaveDefault !== main) patch.conclave = { defaultModel: conclaveDefault };
 		const lines = [`main: ${main}`, `compactor: ${compactor?.model ?? env.existing.compactor?.model ?? "not configured"}`, `conclave default: ${conclaveDefault}`, `thinking display: ${stepsPick}`, ...(webProvider === undefined ? [] : [`web search: ${webProvider}`])];
 		io.notify("info", lines.join("\n"));
-		if (!(await io.confirm("Write these settings?", true))) throw new SetupCancelled();
-		let settings = mergeSettings(env.home, patch);
-		if (conclaveDefault === main && settings.conclave?.defaultModel !== undefined) settings = unsetSettings(env.home, "conclave.defaultModel");
+		const approved = await io.confirm("Write these settings?", true);
+		const confirmRes = transitionSetupWizard(fsm, { type: "confirm", approved });
+		fsm = confirmRes.state;
+		if (!approved || signal.aborted || !confirmRes.ok) throw new SetupCancelled();
+		const unsets = conclaveDefault === main && env.existing.conclave?.defaultModel !== undefined ? ["conclave.defaultModel"] : [];
+		const settings = mergeSettings(env.home, patch, profileDir(), unsets);
+		fsm = transitionSetupWizard(fsm, { type: "write_committed" }).state;
 		return { status: "done", settings };
 	} catch (error) {
+		fsm = transitionSetupWizard(fsm, { type: "abort_signal" }).state;
 		if (error instanceof SetupCancelled) return { status: "cancelled" };
 		throw error;
 	}

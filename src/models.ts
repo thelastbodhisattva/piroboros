@@ -22,28 +22,248 @@ export const estimateTokens = (message: Message): number => estimateMessageToken
 
 type Block = { type?: string; text?: string; cache_control?: unknown };
 
+const MAX_ANTHROPIC_BREAKPOINTS = 4;
 /**
- * Rearrange the cache marks of an Anthropic Messages payload. pi-ai marks the identity block, the system text, the
- * last tool and the last user block. Marks go on the system text (which covers the tools, since tools come first),
- * the last full view block, and the last user block: three of the four allowed. A Conclave member brief gets the
- * fourth, on its last report. The block that holds the closing `</chat>` stays unmarked, because it changes whenever a
- * line is appended. Does nothing when no mark is present (cache retention off).
+ * Stride for the rolling intermediate breakpoint across long multi-step tool turns.
+ * Kept strictly under Anthropic's 20-block lookback window so even parallel tool bursts
+ * or 50+ sequential tool-call steps never fall off the 20-block lookback cliff.
+ */
+const ROLLING_BREAKPOINT_STRIDE = 12;
+
+const isPlanBlock = (block: Block): boolean =>
+	block.type === "text" && typeof block.text === "string" && block.text.startsWith("<plan>\n") && block.text.endsWith("\n</plan>");
+
+const isCompactionTaskBlock = (block: Block): boolean =>
+	block.type === "text" && typeof block.text === "string" && block.text.startsWith("Compaction:");
+
+const isCacheableBlock = (block: Block | undefined): boolean => {
+	if (block === undefined || block === null || typeof block !== "object") return false;
+	if (block.type === "text") return typeof block.text === "string" && block.text.length > 0;
+	return block.type === "tool_use" || block.type === "tool_result" || block.type === "image" || block.type === "document";
+};
+
+function toAnthropicContentBlocks(content: unknown): Block[] {
+	if (Array.isArray(content)) return (content as Block[]).filter((b) => b !== null && typeof b === "object");
+	if (typeof content === "string" && content.length > 0) return [{ type: "text", text: content }];
+	return [];
+}
+
+/**
+ * Enforce strict Anthropic Messages API role alternation by folding consecutive `user` (or consecutive
+ * `assistant`) messages into a single message's content block array.
+ *
+ * Specifically, pi-ai serializes `toolResult` as `{ role: "user", content: [tool_result] }` and a
+ * trailing mid-turn `<plan>` (or user steer) as a second `{ role: "user", content: [text] }`.
+ * Folding them produces a single valid `{ role: "user", content: [...tool_results, ...text] }`
+ * message — preserving `tool_use` -> `tool_result` adjacency and keeping leading `tool_result` blocks
+ * ahead of trailing `<plan>` text so Slot 4 `cache_control` lands cleanly on the immutable `tool_result`.
+ *
+ * Runs unconditionally even when cache retention is disabled (`template === undefined`).
+ */
+export function normalizeAnthropicMessages(payload: unknown): void {
+	const p = payload as { messages?: Array<{ role?: string; content?: unknown }> } | null;
+	if (p === null || typeof p !== "object" || !Array.isArray(p.messages) || p.messages.length === 0) return;
+	const msgs = p.messages;
+	let write = 0;
+	for (let read = 0; read < msgs.length; read++) {
+		const curr = msgs[read];
+		if (curr === undefined || curr === null) continue;
+		const currBlocks = toAnthropicContentBlocks(curr.content);
+		if (currBlocks.length === 0) continue;
+		if (
+			write > 0 &&
+			(curr.role === "user" || curr.role === "assistant") &&
+			msgs[write - 1]?.role === curr.role
+		) {
+			const prev = msgs[write - 1]!;
+			const prevBlocks = toAnthropicContentBlocks(prev.content);
+			prev.content = [...prevBlocks, ...currBlocks];
+		} else {
+			msgs[write++] = curr;
+		}
+	}
+	msgs.length = write;
+}
+
+/**
+ * Rearrange the cache marks of an Anthropic Messages payload while strictly enforcing:
+ *  0. Strict Anthropic role alternation via `normalizeAnthropicMessages` (even when caching is off).
+ *  1. Anthropic's hard ceiling of 4 `cache_control` breakpoints across tools, system, and messages.
+ *  2. Anthropic's 20-block lookback window across long multi-step tool turns (rolling stride-12 anchor).
+ *  3. Compactor breakpoint hygiene: mark the shared `<chat>...</chat>` prefix rather than the
+ *     single-use `Compaction:` task suffix so concurrent compactor jobs hit the prompt cache.
+ *  4. Prefix immutability: skip dynamic trailing `<plan>...</plan>` blocks so plan updates never
+ *     poison the cached prefix of preceding tool calls.
+ *
+ * Does nothing to cache marks when no mark is present (cache retention off), after normalizing roles.
  */
 export function markCache(payload: unknown): void {
 	const p = payload as { system?: unknown; tools?: unknown; messages?: Array<{ role?: string; content?: unknown }> } | null;
 	if (p === null || typeof p !== "object") return;
+	normalizeAnthropicMessages(p);
 	const system = Array.isArray(p.system) ? (p.system as Block[]) : [];
-	const template = [...system].reverse().find((block) => block.cache_control !== undefined)?.cache_control;
+	const tools = Array.isArray(p.tools) ? (p.tools as Block[]) : [];
+	const messages = Array.isArray(p.messages) ? p.messages : [];
+
+	// Locate the cache_control template emitted by pi-ai (system, tools, or messages).
+	let template: unknown = [...system].reverse().find((block) => block.cache_control !== undefined)?.cache_control;
+	if (template === undefined) {
+		template = [...tools].reverse().find((block) => block.cache_control !== undefined)?.cache_control;
+	}
+	if (template === undefined) {
+		for (let i = messages.length - 1; i >= 0 && template === undefined; i--) {
+			const c = messages[i]?.content;
+			if (!Array.isArray(c)) continue;
+			template = [...(c as Block[])].reverse().find((block) => block.cache_control !== undefined)?.cache_control;
+		}
+	}
 	if (template === undefined) return;
-	system.slice(0, -1).forEach((block) => { delete block.cache_control; });
-	if (Array.isArray(p.tools)) for (const tool of p.tools as Block[]) delete tool.cache_control;
-	const content = p.messages?.[0]?.content;
-	if (!Array.isArray(content)) return;
-	const tail = (content as Block[]).findIndex((block) => block.type === "text" && typeof block.text === "string" && block.text.endsWith("</chat>"));
-	if (tail > 0) (content as Block[])[tail - 1]!.cache_control = template;
-	// A Conclave member brief ends with the seat's own `<role>` block; the block before it (the last report) is shared with the next seat.
-	const role = (content as Block[]).findIndex((block) => block.type === "text" && typeof block.text === "string" && block.text.includes("\n<role>\n"));
-	if (role > 0) (content as Block[])[role - 1]!.cache_control = template;
+
+	// 1. Strip all existing marks so we never exceed MAX_ANTHROPIC_BREAKPOINTS (4).
+	for (const block of system) delete block.cache_control;
+	for (const tool of tools) delete tool.cache_control;
+	for (const msg of messages) {
+		if (!Array.isArray(msg?.content)) continue;
+		for (const block of msg.content as Block[]) {
+			if (block !== null && typeof block === "object") delete block.cache_control;
+		}
+	}
+
+	const marked = new Set<Block>();
+	const place = (block: Block | undefined): boolean => {
+		if (!isCacheableBlock(block) || marked.has(block!) || marked.size >= MAX_ANTHROPIC_BREAKPOINTS) return false;
+		block!.cache_control = template;
+		marked.add(block!);
+		return true;
+	};
+
+	// Slot 1: last cacheable system block (covers tools + static system prompt).
+	for (let i = system.length - 1; i >= 0; i--) {
+		if (place(system[i])) break;
+	}
+
+	const firstContent = Array.isArray(messages[0]?.content) ? (messages[0]!.content as Block[]) : [];
+
+	// Compactor request hygiene: messages[0].content = [<chat>...</chat>, "Compaction: ..."].
+	// Put the breakpoint on the shared `<chat>` context block instead of the single-use task suffix!
+	const isCompactorReq =
+		firstContent.length >= 2 &&
+		firstContent[0]?.type === "text" &&
+		typeof firstContent[0].text === "string" &&
+		firstContent[0].text.startsWith("<chat>") &&
+		firstContent[0].text.endsWith("</chat>") &&
+		isCompactionTaskBlock(firstContent[1]!);
+
+	if (isCompactorReq) {
+		place(firstContent[0]);
+		// On multi-turn "Too long" retries, also mark the latest cacheable user retry block so follow-up retries reuse prefix.
+		if (messages.length > 2) {
+			let placedRetry = false;
+			for (let i = messages.length - 1; i >= 1 && !placedRetry; i--) {
+				const c = messages[i]?.content;
+				if (!Array.isArray(c) || c.length === 0) continue;
+				for (let b = c.length - 1; b >= 0; b--) {
+					if (place((c as Block[])[b])) {
+						placedRetry = true;
+						break;
+					}
+				}
+			}
+		}
+		return;
+	}
+
+	// Flatten cacheable message blocks while preserving exact wire block indices for lookback math
+	// (never marking thinking, redacted_thinking, empty text, or dynamic trailing <plan> blocks).
+	const flat: Array<{ msgIdx: number; blockIdx: number; wireIdx: number; block: Block }> = [];
+	let wireIdx = 0;
+	for (let m = 0; m < messages.length; m++) {
+		const c = messages[m]?.content;
+		if (!Array.isArray(c)) continue;
+		const arr = c as Block[];
+		for (let b = 0; b < arr.length; b++) {
+			const blk = arr[b];
+			const curWireIdx = wireIdx++;
+			if (blk === null || typeof blk !== "object") continue;
+			if (!isCacheableBlock(blk)) continue;
+			if (m === messages.length - 1 && b === arr.length - 1 && isPlanBlock(blk)) continue;
+			flat.push({ msgIdx: m, blockIdx: b, wireIdx: curWireIdx, block: blk });
+		}
+	}
+
+	// Slot 2: `<chat>` view anchor — for multi-block viewBlocks (tail > 0), mark the last cacheable block
+	// before closing `</chat>`; for a single-block `<chat>...</chat>` followed by user/scout text (tail === 0),
+	// mark the `<chat>` block itself so forked-prefix scouts and follow-up turns hit the warm `<chat>` prefix.
+	const tail = firstContent.findIndex((block) => block.type === "text" && typeof block.text === "string" && block.text.endsWith("</chat>"));
+	let viewAnchorFlatIdx = -1;
+	if (tail > 0) {
+		for (let k = tail - 1; k >= 0; k--) {
+			if (place(firstContent[k])) {
+				viewAnchorFlatIdx = flat.findIndex((item) => item.block === firstContent[k]);
+				break;
+			}
+		}
+	} else if (tail === 0 && firstContent.length > 1 && place(firstContent[0])) {
+		viewAnchorFlatIdx = flat.findIndex((item) => item.block === firstContent[0]);
+	}
+
+	// Conclave member brief: mark the last shared cacheable report block right before `<role>` (Slot 3).
+	const role = firstContent.findIndex((block) => block.type === "text" && typeof block.text === "string" && block.text.includes("\n<role>\n"));
+	if (role > 0) {
+		for (let k = role - 1; k >= 0; k--) {
+			if (place(firstContent[k])) break;
+		}
+	}
+
+	// Slot 4 target: latest stable cacheable content block (the last cacheable block of the turn).
+	const lastFlatIdx = flat.length - 1;
+	const lastItem = lastFlatIdx >= 0 ? flat[lastFlatIdx] : undefined;
+	const lastBlock = lastItem?.block;
+
+	// Slot 3 (non-Conclave): Bridge Anthropic's 20-block lookback window across long multi-step turns,
+	// interleaved thinking/redacted_thinking blocks, AND large parallel tool-call bursts.
+	if (role <= 0 && lastItem !== undefined && lastFlatIdx > 0 && marked.size < MAX_ANTHROPIC_BREAKPOINTS - 1) {
+		const baseIdx = Math.max(0, viewAnchorFlatIdx);
+		const baseWireIdx = flat[baseIdx]!.wireIdx;
+		let lastAsstMsgIdx = -1;
+		for (let m = messages.length - 1; m >= 1; m--) {
+			if (messages[m]?.role === "assistant") {
+				lastAsstMsgIdx = m;
+				break;
+			}
+		}
+		let prevTurnEndIdx = -1;
+		if (lastAsstMsgIdx > 0) {
+			for (let i = flat.length - 1; i >= 0; i--) {
+				if (flat[i]!.msgIdx < lastAsstMsgIdx) {
+					prevTurnEndIdx = i;
+					break;
+				}
+			}
+		}
+		if (prevTurnEndIdx > baseIdx && lastItem.wireIdx - flat[prevTurnEndIdx]!.wireIdx > 16) {
+			place(flat[prevTurnEndIdx]!.block);
+		} else if (lastItem.wireIdx - baseWireIdx > ROLLING_BREAKPOINT_STRIDE) {
+			const quantizedWire = Math.floor((lastItem.wireIdx - 1) / ROLLING_BREAKPOINT_STRIDE) * ROLLING_BREAKPOINT_STRIDE;
+			const targetWire = quantizedWire > baseWireIdx ? quantizedWire : baseWireIdx + ROLLING_BREAKPOINT_STRIDE;
+			let anchorIdx = -1;
+			for (let i = baseIdx + 1; i < lastFlatIdx; i++) {
+				if (flat[i]!.wireIdx <= targetWire) anchorIdx = i;
+				else break;
+			}
+			if (anchorIdx === -1 && baseIdx + 1 < lastFlatIdx) {
+				anchorIdx = baseIdx + 1;
+			}
+			if (anchorIdx > baseIdx && anchorIdx < lastFlatIdx) {
+				place(flat[anchorIdx]!.block);
+			}
+		}
+	}
+
+	// Slot 4: latest cacheable block at the tail of the turn (skipping dynamic trailing <plan> blocks).
+	if (lastBlock !== undefined && lastBlock !== firstContent[tail]) {
+		place(lastBlock);
+	}
 }
 
 /** Wrap a provider so its Anthropic Messages requests go through markCache. Other providers are returned as they are. */
@@ -198,6 +418,7 @@ export function validateModelsFile(value: unknown, reserved: ReadonlySet<string>
 	const reservedEnv = new Set([...reserved].map(apiKeyEnvName).concat([...BUILTIN_ENV_NAMES]));
 	for (const [id, provider] of Object.entries(isObj(value.providers) ? value.providers : {})) {
 		const at = `providers.${id}`;
+		if (id === "__proto__" || id === "constructor" || id === "prototype") { add(at, "provider_id", "forbidden provider id"); continue; }
 		if (id === "" || id.includes("/")) { add(at, "provider_id", 'a provider id must not be empty or contain "/"'); continue; }
 		const env = apiKeyEnvName(id);
 		if (reservedLower.has(id.toLowerCase()) || reservedEnv.has(env)) { add(at, "provider_reserved", "this id belongs to a built-in provider or reads its key variable; choose another"); continue; }

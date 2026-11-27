@@ -4,7 +4,9 @@ import { join } from "node:path";
 import { Type } from "typebox";
 import type { FileFinderApi, GrepCursor, GrepMode } from "@ff-labs/fff-node";
 import { AgentDoc, ctx, defineTool, type ToolExecutionApi, type ToolRegistration } from "./durable.ts";
+import { canonicalize } from "./paths.ts";
 import { checkPath, type GuardConfig } from "./guard.ts";
+import { initialSearchIndexState, transitionSearchIndex } from "./state/search-index-fsm.ts";
 import { redactSensitive } from "./redact.ts";
 import { clampContext, formatFind, formatGrep, isWildcardOnly, normalizeConstraint, truncateLine, NO_FILES_FOUND, type GrepLine } from "./search-format.ts";
 
@@ -70,6 +72,8 @@ const shown = (path: string): string => path.replace(/^\.[\\/]/u, "").replaceAll
 /** An rg glob for a constraint: a directory prefix means everything under it. */
 const rgGlob = (constraint: string): string => (constraint.endsWith("/") ? `${constraint}**` : constraint);
 
+const RG_MAX_LINE_BYTES = 1_048_576;
+
 /** Run rg with an argument list. `onLine` returns true to stop early. Output is read as lines of UTF-8 text. */
 function runRg(program: string, args: string[], cwd: string, onLine: (line: string) => boolean): Promise<{ code: number | null; stderr: string }> {
 	return new Promise((resolve, reject) => {
@@ -77,8 +81,12 @@ function runRg(program: string, args: string[], cwd: string, onLine: (line: stri
 		let rest = "";
 		let stderr = "";
 		let stopped = false;
+		let killTimer: ReturnType<typeof setTimeout> | undefined;
 		const timer = setTimeout(() => {
+			stopped = true;
 			child.kill();
+			killTimer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* ignore */ } }, 1_000);
+			killTimer.unref();
 			reject(new SearchError("search_timeout", `ripgrep did not finish within ${RG_TIMEOUT_MS / 1000} seconds; narrow the search with glob`));
 		}, RG_TIMEOUT_MS);
 		child.stdout.setEncoding("utf8");
@@ -88,6 +96,7 @@ function runRg(program: string, args: string[], cwd: string, onLine: (line: stri
 			if (stopped) return;
 			const parts = (rest + text).split("\n");
 			rest = parts.pop() ?? "";
+			if (rest.length > RG_MAX_LINE_BYTES) rest = rest.slice(0, RG_MAX_LINE_BYTES);
 			for (const line of parts) {
 				if (onLine(line.replace(/\r$/u, ""))) {
 					stopped = true;
@@ -98,10 +107,12 @@ function runRg(program: string, args: string[], cwd: string, onLine: (line: stri
 		});
 		child.on("error", (error: NodeJS.ErrnoException) => {
 			clearTimeout(timer);
+			if (killTimer) clearTimeout(killTimer);
 			reject(error.code === "ENOENT" ? new SearchError("search_rg_unavailable", "ripgrep (rg) was not found on PATH") : error);
 		});
 		child.on("close", (code) => {
 			clearTimeout(timer);
+			if (killTimer) clearTimeout(killTimer);
 			if (!stopped && rest !== "") onLine(rest.replace(/\r$/u, ""));
 			resolve({ code, stderr });
 		});
@@ -127,37 +138,85 @@ export function createSearch(deps: SearchDeps): Search {
 	// Two indexes, least recently used first: the root's and Vesperia's Workspace, so alternating searches build each once.
 	let holders: Holder[] = [];
 	let creating: Promise<unknown> = Promise.resolve();
+	let closed = false;
+	let indexFsm = initialSearchIndexState();
+	const activeChildren = new Set<ReturnType<typeof spawn>>();
+	const stepSearch = (ev: Parameters<typeof transitionSearchIndex>[1]): ReturnType<typeof transitionSearchIndex> => {
+		const res = transitionSearchIndex(indexFsm, ev);
+		indexFsm = res.state;
+		return res;
+	};
 
-	const loadFff = (): Promise<Fff> => (fffPromise ??= (deps.loadFff ?? (() => import("@ff-labs/fff-node")))());
+	const loadFff = (): Promise<Fff> => {
+		fffPromise ??= (deps.loadFff ?? (() => import("@ff-labs/fff-node")))().catch((error) => {
+			fffPromise = undefined;
+			throw error;
+		});
+		return fffPromise;
+	};
 	const allowed = (path: string, cwd: string): boolean => checkPath(path, cwd, deps.guard()).allowed;
 	// Ignore files above a Workspace (and the global one) never describe the project, whose own rules already decided what was copied.
 	const wsFlags = (cwd: string): string[] => (deps.inWorkspace?.(cwd) ? ["--no-ignore-parent", "--no-ignore-global"] : []);
 
 	const drop = (h: Holder): void => { if (!h.finder.isDestroyed) h.finder.destroy(); };
 	const destroy = (): void => {
+		closed = true;
+		stepSearch({ type: "begin_close" });
 		for (const h of holders) drop(h);
 		holders = [];
+		for (const child of activeChildren) {
+			try { child.kill(); } catch { /* ignore */ }
+		}
+		activeChildren.clear();
+		stepSearch({ type: "finish_close" });
 	};
 
-	/** One index per working directory, at most two; the least recently used goes when a third is needed. Creation is serialized. */
-	const finderFor = (cwd: string): Promise<Holder> => {
-		const next = creating.then(async () => {
+	/** One index per working directory, at most two; evicts oldest ONLY AFTER replacement reaches Ready. Creation is serialized. */
+	const finderFor = (cwdIn: string): Promise<Holder | undefined> => {
+		let cwd: string;
+		try { cwd = canonicalize(cwdIn); } catch { cwd = cwdIn; }
+		const next = creating.then(async (): Promise<Holder | undefined> => {
+			if (closed || indexFsm.phase !== "active") return undefined;
 			const hit = holders.find((h) => h.cwd === cwd && !h.finder.isDestroyed);
-			if (hit !== undefined) { holders = [...holders.filter((h) => h !== hit), hit]; return hit; }
+			if (hit !== undefined) {
+				stepSearch({ type: "acquire_reader", cwd });
+				stepSearch({ type: "release_reader", cwd });
+				holders = [...holders.filter((h) => h !== hit), hit];
+				return hit;
+			}
 			holders = holders.filter((h) => !h.finder.isDestroyed);
-			while (holders.length >= 2) drop(holders.shift()!);
 			const fff = await loadFff();
+			if (closed || indexFsm.phase !== "active") return undefined;
+			stepSearch({ type: "begin_build", cwd });
 			const base = { basePath: cwd, aiMode: true, enableHomeDirScanning: false, enableFsRootScanning: false };
 			mkdirSync(join(deps.home, "fff"), { recursive: true });
 			let made = fff.FileFinder.create({ ...base, frecencyDbPath: join(deps.home, "fff", "frecency.db"), historyDbPath: join(deps.home, "fff", "history.db") });
 			// a locked or damaged database must not turn search off
 			if (!made.ok) made = fff.FileFinder.create(base);
-			if (!made.ok) throw new Error(made.error);
+			if (!made.ok) {
+				stepSearch({ type: "build_fail", cwd });
+				throw new Error(made.error);
+			}
 			const waited = await made.value.waitForScan(SCAN_MS);
 			if (!waited.ok) {
 				made.value.destroy();
+				stepSearch({ type: "build_fail", cwd });
 				throw new Error(waited.error);
 			}
+			if (closed || indexFsm.phase !== "active") {
+				if (!made.value.isDestroyed) made.value.destroy();
+				stepSearch({ type: "build_fail", cwd });
+				return undefined;
+			}
+			const builtRes = stepSearch({ type: "build_ok", cwd });
+			if (builtRes.ok && builtRes.evicted !== undefined) {
+				const victim = holders.find((h) => h.cwd === builtRes.evicted);
+				if (victim) {
+					drop(victim);
+					holders = holders.filter((h) => h !== victim);
+				}
+			}
+			while (holders.length >= 2) drop(holders.shift()!);
 			deps.holderBuilt?.(cwd);
 			const built = { cwd, finder: made.value, cursors: new Map<string, GrepCursor[]>() };
 			holders.push(built);
@@ -186,23 +245,35 @@ export function createSearch(deps: SearchDeps): Search {
 
 	async function findFff(cwd: string, query: string, constraint: string | undefined, page: number): Promise<Reply> {
 		const h = await finderFor(cwd);
+		if (h === undefined) throw new SearchError("search_closed", "search has been closed");
 		// fff-node 0.11.0 reads pageIndex as the offset of the first item (checked: 30 returns the 31st item on), not as a page number.
 		const res = h.finder.fileSearch([constraint, query].filter((part) => part !== undefined && part !== "").join(" "), { pageIndex: (page - 1) * FIND_LIMIT, pageSize: FIND_LIMIT });
 		if (!res.ok) throw new Error(res.error);
-		const { items, scores, totalMatched } = res.value;
-		const formatted = formatFind(items.filter((item) => allowed(item.relativePath, cwd)), scores[0]?.total ?? 0, FIND_LIMIT, query);
+		const { items: rawItems, scores, totalMatched } = res.value;
+		const allowedEntries: number[] = [];
+		const items = rawItems.filter((item, idx) => {
+			const ok = allowed(item.relativePath, cwd);
+			if (ok) allowedEntries.push(idx);
+			return ok;
+		});
+		const topAllowedScore = allowedEntries.length > 0 ? (scores[allowedEntries[0]!]?.total ?? 0) : 0;
+		const hiddenCount = rawItems.length - items.length;
+		const filteredTotal = hiddenCount > 0 ? items.length : totalMatched;
+		const formatted = formatFind(items, topAllowedScore, FIND_LIMIT, query);
 		const notes: string[] = [];
 		const seen = (page - 1) * FIND_LIMIT + items.length;
-		if (formatted.weak && formatted.shown > 0) notes.push(`"${query}" gave only weak fuzzy matches; showing ${formatted.shown} of ${totalMatched}`);
-		else if (items.length >= FIND_LIMIT && totalMatched > seen) notes.push(`${totalMatched - seen} more; page=${page + 1}`);
-		return { text: notes.length > 0 ? `${formatted.output}\n\n[${notes.join(". ")}]` : formatted.output, backend: "fff", total: totalMatched, page };
+		if (formatted.weak && formatted.shown > 0) notes.push(`"${query}" gave only weak fuzzy matches; showing ${formatted.shown} of ${filteredTotal}`);
+		else if (hiddenCount === 0 && rawItems.length >= FIND_LIMIT && filteredTotal > seen) notes.push(`${filteredTotal - seen} more; page=${page + 1}`);
+		return { text: notes.length > 0 ? `${formatted.output}\n\n[${notes.join(". ")}]` : formatted.output, backend: "fff", total: filteredTotal, page };
 	}
 
 	async function findRg(cwd: string, query: string, constraint: string | undefined, page: number, reason: string): Promise<Reply> {
-		const argv = ["--no-config", "--no-messages", "--no-require-git", ...wsFlags(cwd), "--files", "--sort", "path", "--glob", "!.git", ...(constraint === undefined ? [] : ["--glob", rgGlob(constraint)]), "--", "."];
+		if (closed || indexFsm.phase !== "active") throw new SearchError("search_closed", "search has been closed");
+		const argv = ["--no-config", "--no-messages", "--no-require-git", ...wsFlags(cwd), "--files", "--sort", "path", ...(constraint === undefined ? [] : ["--glob", rgGlob(constraint)]), "--glob", "!.git", "--glob", "!.git/**", "--", "."];
 		const words = query.toLowerCase().split(/\s+/u).filter((word) => word !== "");
 		const hits: string[] = [];
 		let run: { code: number | null; stderr: string };
+		stepSearch({ type: "spawn_rg" });
 		try {
 			run = await runRg(rg, argv, cwd, (line) => {
 				const path = shown(line);
@@ -211,6 +282,8 @@ export function createSearch(deps: SearchDeps): Search {
 			});
 		} catch (error) {
 			throw unavailable(reason, error);
+		} finally {
+			stepSearch({ type: "finish_rg" });
 		}
 		// 0 lists files, 1 lists none. Anything else is an rg failure, never "no files"; a partial listing with some unreadable paths still counts.
 		if (run.code !== 0 && run.code !== 1 && hits.length === 0) throw new SearchError("search_rg_failed", run.stderr.trim().split("\n")[0] || `ripgrep exited with code ${run.code}`);
@@ -226,6 +299,7 @@ export function createSearch(deps: SearchDeps): Search {
 		try {
 			return await findFff(cwd, query, constraint, page);
 		} catch (error) {
+			if (error instanceof SearchError) throw error;
 			reason = `${FFF_DOWN}${reasonOf(error)}`;
 		}
 		return findRg(cwd, query, constraint, page, reason);
@@ -237,6 +311,7 @@ export function createSearch(deps: SearchDeps): Search {
 
 	async function grepFff(cwd: string, a: GrepArgs): Promise<Reply> {
 		const h = await finderFor(cwd);
+		if (h === undefined) throw new SearchError("search_closed", "search has been closed");
 		const key = JSON.stringify([a.pattern, a.mode, a.constraint ?? "", a.context]);
 		const known = h.cursors.get(key) ?? [];
 		if (a.page > 1 && known[a.page - 2] === undefined) throw new SearchError("search_page_unavailable", `page ${a.page} needs page ${a.page - 1} first, with the same arguments`);
@@ -245,33 +320,41 @@ export function createSearch(deps: SearchDeps): Search {
 		const first = h.finder.grep(query, { ...options, mode: a.mode, cursor: a.page > 1 ? known[a.page - 2]! : null, beforeContext: a.context, afterContext: a.context });
 		if (!first.ok) throw new Error(first.error);
 		let result = first.value;
+		let items = result.items.filter((item) => allowed(item.relativePath, cwd)) as GrepLine[];
 		const notes: string[] = [];
-		if (result.items.length === 0 && result.nextCursor === null && a.page === 1 && a.mode === "plain") {
+		if (items.length === 0 && result.nextCursor === null && a.page === 1 && a.mode === "plain") {
 			const fuzzy = h.finder.grep(query, { ...options, mode: "fuzzy", cursor: null });
-			if (fuzzy.ok && fuzzy.value.items.length > 0) {
-				result = fuzzy.value;
-				notes.push("0 exact matches; these are fuzzy matches");
+			if (fuzzy.ok) {
+				const fuzzyAllowed = fuzzy.value.items.filter((item) => allowed(item.relativePath, cwd)) as GrepLine[];
+				if (fuzzyAllowed.length > 0) {
+					result = fuzzy.value;
+					items = fuzzyAllowed;
+					notes.push("0 exact matches; these are fuzzy matches");
+				}
 			}
 		}
 		if (result.regexFallbackError) notes.push(`Invalid regex: ${result.regexFallbackError}; matched as plain text`);
-		if (result.nextCursor !== null) {
+		const suppressed = items.length !== result.items.length;
+		if (result.nextCursor !== null && (!suppressed || items.length > 0)) {
 			known[a.page - 1] = result.nextCursor;
 			h.cursors.delete(key);
 			h.cursors.set(key, known);
 			if (h.cursors.size > CURSOR_KEYS) h.cursors.delete(h.cursors.keys().next().value as string);
 			notes.push(`more results; page=${a.page + 1}`);
 		}
-		const items = result.items.filter((item) => allowed(item.relativePath, cwd)) as GrepLine[];
 		const body = formatGrep(items);
-		return { text: notes.length > 0 ? `${body}\n\n[${notes.join(". ")}]` : body, backend: "fff", total: result.totalMatched, page: a.page };
+		const filteredTotal = suppressed ? items.length : result.totalMatched;
+		return { text: notes.length > 0 ? `${body}\n\n[${notes.join(". ")}]` : body, backend: "fff", total: filteredTotal, page: a.page };
 	}
 
 	type RgEvent = { path: string; line: number; text: string; match: boolean };
 
 	async function grepRg(cwd: string, a: GrepArgs, reason: string): Promise<Reply> {
+		if (closed || indexFsm.phase !== "active") throw new SearchError("search_closed", "search has been closed");
 		const argv = [
-			"--no-config", "--no-messages", "--no-require-git", ...wsFlags(cwd), "--json", "--smart-case", "--max-count", "200", "--max-filesize", "1M", "--glob", "!.git",
+			"--no-config", "--no-messages", "--no-require-git", ...wsFlags(cwd), "--json", "--smart-case", "--max-count", "200", "--max-filesize", "1M",
 			...(a.constraint === undefined ? [] : ["--glob", rgGlob(a.constraint)]),
+			"--glob", "!.git", "--glob", "!.git/**",
 			...(a.context > 0 ? ["-C", String(a.context)] : []),
 			...(a.mode === "regex" ? [] : ["--fixed-strings"]),
 			"-e", a.pattern, "--", ".",
@@ -281,6 +364,7 @@ export function createSearch(deps: SearchDeps): Search {
 		let matches = 0;
 		const want = a.page * GREP_LIMIT + 1;
 		let run: { code: number | null; stderr: string };
+		stepSearch({ type: "spawn_rg" });
 		try {
 			run = await runRg(rg, argv, cwd, (line) => {
 				let event: { type?: string; data?: { path?: { text?: string }; line_number?: number; lines?: { text?: string } } };
@@ -299,6 +383,8 @@ export function createSearch(deps: SearchDeps): Search {
 			});
 		} catch (error) {
 			throw unavailable(reason, error);
+		} finally {
+			stepSearch({ type: "finish_rg" });
 		}
 		if (run.code === 2 && events.length === 0 && run.stderr.trim() !== "") throw new SearchError(/regex|parse error/iu.test(run.stderr) ? "search_invalid_pattern" : "search_rg_failed", run.stderr.trim().split("\n")[0]!);
 		const all = events.filter((event) => event.match);

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { withDefaults, writeTextAtomic, type Settings } from "./config.ts";
 import { ctx, defineDoc, defineExtension, defineTask, isIdle, isLiveStatus, isTaskLive, parkedTasks, recentEntries, ROOT, type Context, type Conversation, type EntryRecord, type Extension, type HarnessType, type TaskRuntime } from "./durable.ts";
@@ -8,14 +8,15 @@ import { resolveModel, type AnyModel, type Message, type Models } from "./models
 import { redactSensitive } from "./redact.ts";
 import { EXCLUDED_STOP, kindLabel, mapEntry, type MapState } from "./chat/log.ts";
 import { isBusy, type Compactor } from "./chat/compactor.ts";
-import { isLoopbackUrl, usedProviders } from "./chat/outbound.ts";
+import { isThirdPartyRecipient } from "./chat/outbound.ts";
 import { REPORT_ONLY_NOTE } from "./chat/turn.ts";
-import { canonicalize, samePath } from "./paths.ts";
+import { canonicalize, isInside, samePath } from "./paths.ts";
 import { MemoryKind } from "./memory/akashic/store.ts";
 import { scanMemoryText } from "./memory/akashic/scanner.ts";
 import { rememberHeld } from "./memory/akashic/tools.ts";
 import type { MemoryHost } from "./memory/host.ts";
 import { clean, INDEX_BUDGET_BYTES, parseSkill, type Skills } from "./skills.ts";
+import { initialLearnPipelineState, nextUndoTargetHash, transitionLearnPipeline } from "./state/learn-fsm.ts";
 import { COMMANDS } from "./tui/commands.ts";
 
 // The learning loop (P27c, after Hermes). Every few user turns one background task sends the recent chat to the
@@ -47,7 +48,10 @@ const RETRY_TOKENS = 12_000;
 const MAX_BUSY = 5;
 const LEARNER = "piroboros:learner";
 const NAME = /^[a-z0-9][a-z0-9-]{0,63}$/u;
+const SAFE_HASH = /^[a-f0-9]{64}$/u;
 const WINDOWS_RESERVED = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/iu;
+const isSafeSkillName = (name: unknown): name is string => typeof name === "string" && NAME.test(name) && !WINDOWS_RESERVED.test(name);
+const isSafeHash = (hash: unknown): hash is string => hash === null || (typeof hash === "string" && SAFE_HASH.test(hash));
 const TAGS = "existing-skills|learned-skill|pending-proposals|rejected-names|learner-memories|conversation";
 
 export const LEARN_PROMPT = `You are the learning step of piroboros, a coding assistant that runs in a terminal. You read one slice of a finished conversation between the user and the assistant and decide whether anything in it is worth keeping for later conversations. You have no tools. You answer with one JSON object and nothing else.
@@ -154,6 +158,8 @@ export class Learner {
 	private harness: HarnessType | undefined;
 	private root: Conversation | undefined;
 	private scan: Scan | undefined;
+	private fsm = initialLearnPipelineState(MAX_BUSY);
+	private opChain: Promise<void> = Promise.resolve();
 	private readonly task: ReturnType<typeof makeTask>;
 
 	constructor(deps: LearnDeps) {
@@ -209,7 +215,7 @@ export class Learner {
 		if (ref === undefined) return { label: "not configured", reason: "learning.model is not set" };
 		const model = resolveModel(this.deps.models, ref);
 		if (model === undefined) return { label: "disabled", reason: `the learning model ${ref} is not available` };
-		const third = !usedProviders(settings).has(model.provider) && !isLoopbackUrl(model.baseUrl);
+		const third = isThirdPartyRecipient(settings, model, this.deps.models);
 		if (third && settings.learning?.allowThirdParty !== true) return { label: "disabled", reason: `the learning provider ${model.provider} is a third party (not main, not a conclave member, not local); set learning.allowThirdParty to true to send chat text there` };
 		return { label: "configured", strict: third };
 	}
@@ -218,13 +224,27 @@ export class Learner {
 
 	private ledger(): Row[] {
 		let text: string;
-		try { text = readFileSync(learnPaths(this.deps.home).ledger, "utf8"); } catch { return []; }
+		try {
+			const p = learnPaths(this.deps.home).ledger;
+			if (lstatSync(p).isSymbolicLink()) return [];
+			text = readFileSync(p, "utf8");
+		} catch { return []; }
 		const rows: Row[] = [];
 		for (const line of text.split("\n")) {
 			if (line.trim() === "") continue;
 			try {
 				const row = JSON.parse(line) as Row;
-				if (typeof row.name === "string" && typeof row.pass === "string" && typeof row.at === "number" && (row.after === null || typeof row.after === "string") && (row.before === null || typeof row.before === "string")) rows.push(row);
+				if (
+					isSafeSkillName(row.name) &&
+					typeof row.pass === "string" &&
+					typeof row.at === "number" &&
+					Number.isFinite(row.at) &&
+					(row.op === "create" || row.op === "patch" || row.op === "undo") &&
+					isSafeHash(row.before) &&
+					isSafeHash(row.after)
+				) {
+					rows.push(row);
+				}
 			} catch { /* a damaged line is dropped */ }
 		}
 		return rows;
@@ -253,17 +273,27 @@ export class Learner {
 	}
 
 	private history(hash: string | null): string | undefined {
-		if (hash === null) return undefined;
-		try { return readFileSync(join(learnPaths(this.deps.home).history, `${hash}.md`), "utf8"); } catch { return undefined; }
+		if (hash === null || !SAFE_HASH.test(hash)) return undefined;
+		try {
+			const histDir = canonicalize(learnPaths(this.deps.home).history);
+			const file = join(histDir, `${hash}.md`);
+			if (lstatSync(file).isSymbolicLink()) return undefined;
+			const bytes = readFileSync(file, "utf8");
+			return sha(bytes) === hash ? bytes : undefined;
+		} catch { return undefined; }
 	}
 
 	private skillFile(name: string): string {
+		if (!isSafeSkillName(name)) throw new Error(`unsafe skill name: ${name}`);
 		return join(this.deps.home, "skills", name, "SKILL.md");
 	}
 
 	private live(name: string): { text: string; hash: string } | undefined {
 		try {
-			const bytes = readFileSync(this.skillFile(name));
+			const file = this.skillFile(name);
+			const st = lstatSync(file);
+			if (st.isSymbolicLink() || !st.isFile() || st.size > BODY_MAX_BYTES * 4) return undefined;
+			const bytes = readFileSync(file);
 			return { text: bytes.toString("utf8"), hash: sha(bytes) };
 		} catch {
 			return undefined;
@@ -274,13 +304,25 @@ export class Learner {
 		const dir = learnPaths(this.deps.home).proposed;
 		let names: string[];
 		try { names = readdirSync(dir); } catch { return []; }
+		const canonDir = canonicalize(dir);
 		const out: Proposal[] = [];
 		for (const entry of names.sort()) {
-			if (entry.startsWith(".")) continue;
+			if (entry.startsWith(".") || entry.includes("..") || entry.includes("/") || entry.includes("\\")) continue;
 			try {
-				const meta = JSON.parse(readFileSync(join(dir, entry, "proposal.json"), "utf8")) as { pass: string; name: string; op: "create" | "patch"; base: string | null; description: string };
-				out.push({ dir: join(dir, entry), ...meta, text: readFileSync(join(dir, entry, "SKILL.md"), "utf8") });
-			} catch { /* a folder without both files is not a proposal */ }
+				const subDir = join(dir, entry);
+				if (lstatSync(subDir).isSymbolicLink()) continue;
+				const metaFile = join(subDir, "proposal.json");
+				const skillMdFile = join(subDir, "SKILL.md");
+				if (lstatSync(metaFile).isSymbolicLink() || lstatSync(skillMdFile).isSymbolicLink()) continue;
+				if (!isInside(canonDir, canonicalize(skillMdFile))) continue;
+				const meta = JSON.parse(readFileSync(metaFile, "utf8")) as { pass: string; name: string; op: "create" | "patch"; base: string | null; description: string };
+				if (!isSafeSkillName(meta.name) || (meta.op !== "create" && meta.op !== "patch") || !isSafeHash(meta.base) || typeof meta.description !== "string") continue;
+				const text = readFileSync(skillMdFile, "utf8");
+				const parsed = parseSkill(text);
+				if ("error" in parsed || parsed.name !== meta.name) continue;
+				if (scanMemoryText(text) !== undefined || redactSensitive(text) !== text) continue;
+				out.push({ dir: subDir, ...meta, text });
+			} catch { /* a folder without both valid files is not a proposal */ }
 		}
 		return out;
 	}
@@ -491,15 +533,17 @@ export class Learner {
 		skillOps.slice(MAX_SKILL_OPS).forEach(() => refused.push("skill: over the cap of 2 per pass"));
 		memoryOps.slice(MAX_MEMORIES).forEach(() => refused.push("memory: over the cap of 3 per pass"));
 		let pendingCount = pending.length;
+		const batchNames = new Set<string>();
 		for (const op of skillOps.slice(0, MAX_SKILL_OPS)) {
-			const verdict = this.judgeSkill(op, { tombstones: doc?.tombstones ?? [], owned, pending, pendingCount });
+			const verdict = this.judgeSkill(op, { tombstones: doc?.tombstones ?? [], owned, pending, pendingCount, batchNames });
 			if ("refused" in verdict) { refused.push(verdict.refused); if (verdict.tombstone !== undefined) tombstones.push(verdict.tombstone); continue; }
+			batchNames.add(verdict.name);
 			const folder = join(learnPaths(this.deps.home).proposed, `${pass}-${verdict.name}`);
 			if (!existsSync(folder)) {
-				mkdirSync(learnPaths(this.deps.home).proposed, { recursive: true });
+				mkdirSync(learnPaths(this.deps.home).proposed, { recursive: true, mode: 0o700 });
 				const tmp = join(learnPaths(this.deps.home).proposed, `.tmp-${pass}-${verdict.name}`);
 				rmSync(tmp, { recursive: true, force: true });
-				mkdirSync(tmp);
+				mkdirSync(tmp, { mode: 0o700 });
 				writeFileSync(join(tmp, "SKILL.md"), verdict.text, { encoding: "utf8", mode: 0o600 });
 				writeFileSync(join(tmp, "proposal.json"), JSON.stringify({ pass, name: verdict.name, op: verdict.op, base: verdict.base, description: verdict.description }), { encoding: "utf8", mode: 0o600 });
 				renameSync(tmp, folder);
@@ -515,7 +559,7 @@ export class Learner {
 		return { staged, refused, tombstones };
 	}
 
-	private judgeSkill(op: unknown, ctx2: { tombstones: readonly string[]; owned: ReadonlyMap<string, Row>; pending: readonly Proposal[]; pendingCount: number }): { refused: string; tombstone?: string } | { name: string; op: "create" | "patch"; base: string | null; description: string; text: string } {
+	private judgeSkill(op: unknown, ctx2: { tombstones: readonly string[]; owned: ReadonlyMap<string, Row>; pending: readonly Proposal[]; pendingCount: number; batchNames?: ReadonlySet<string> }): { refused: string; tombstone?: string } | { name: string; op: "create" | "patch"; base: string | null; description: string; text: string } {
 		const o = (typeof op === "object" && op !== null ? op : {}) as { op?: unknown; name?: unknown; base?: unknown; description?: unknown; body?: unknown };
 		const no = (reason: string, tombstone?: string) => ({ refused: `skill ${typeof o.name === "string" ? clean(o.name, 64) : "?"}: ${reason}`, ...(tombstone === undefined ? {} : { tombstone }) });
 		if (o.op !== "create" && o.op !== "patch") return no("op must be create or patch");
@@ -530,6 +574,7 @@ export class Learner {
 			if (redactSensitive(value) !== value) return no(`the ${label} holds something that looks like a secret`);
 		}
 		if (ctx2.tombstones.includes(name)) return no("the name was rejected or removed before");
+		if (ctx2.batchNames?.has(name)) return no("a skill with this name was already staged in this pass");
 		if (ctx2.pending.some((p) => p.name === name)) return no("a proposal with this name is already waiting");
 		if (ctx2.owned.size >= MAX_LEARNED && o.op === "create") return no(`the learner already owns ${MAX_LEARNED} skills`);
 		if (ctx2.pendingCount >= MAX_PENDING) return no(`${MAX_PENDING} proposals are already waiting`);
@@ -626,23 +671,36 @@ export class Learner {
 		return out.join("\n");
 	}
 
+	private serializeOp<T>(fn: () => Promise<T>): Promise<T> {
+		const run = this.opChain.then(fn, fn);
+		this.opChain = run.then(() => undefined, () => undefined);
+		return run;
+	}
+
+	stepFsm(event: Parameters<typeof transitionLearnPipeline>[1]): void {
+		const res = transitionLearnPipeline(this.fsm, event);
+		if (res.ok) this.fsm = res.state;
+	}
+
 	async now(): Promise<string> {
-		const state = this.state();
-		if (state.label !== "configured") return `not started: ${state.reason}`;
-		let doc = await this.h.snapshot(LearnDoc, ctx);
-		if (doc === undefined || !doc.permitted) {
-			await this.pass();
-			doc = await this.h.snapshot(LearnDoc, ctx);
-		}
-		if (doc === undefined) return "not started: the learner has no state yet";
-		const end = await this.chatEnd();
-		if (end <= doc.watermark) return `not started: nothing new since the learner became permitted (it reads only chat written after entry ${doc.permittedFrom})`;
-		try {
-			const id = await this.start(doc.watermark, end);
-			return `learning pass ${id} started over entries ${doc.watermark + 1} to ${end}`;
-		} catch (error) {
-			return `not started: ${error instanceof Error ? error.message : String(error)}`;
-		}
+		return this.serializeOp(async () => {
+			const state = this.state();
+			if (state.label !== "configured") return `not started: ${state.reason}`;
+			let doc = await this.h.snapshot(LearnDoc, ctx);
+			if (doc === undefined || !doc.permitted) {
+				await this.pass();
+				doc = await this.h.snapshot(LearnDoc, ctx);
+			}
+			if (doc === undefined) return "not started: the learner has no state yet";
+			const end = await this.chatEnd();
+			if (end <= doc.watermark) return `not started: nothing new since the learner became permitted (it reads only chat written after entry ${doc.permittedFrom})`;
+			try {
+				const id = await this.start(doc.watermark, end);
+				return `learning pass ${id} started over entries ${doc.watermark + 1} to ${end}`;
+			} catch (error) {
+				return `not started: ${error instanceof Error ? error.message : String(error)}`;
+			}
+		});
 	}
 
 	private async rescan(): Promise<string> {
@@ -693,7 +751,9 @@ export class Learner {
 	}
 
 	async undo(name: string, ask: (question: string) => Promise<boolean>): Promise<string> {
-		const row = this.owned().get(name);
+		if (!isSafeSkillName(name)) return `the learner has no skill named ${clean(name, 64)} to undo`;
+		const rows = this.ledger();
+		const row = this.owned(rows).get(name);
 		if (row === undefined) return `the learner has no skill named ${clean(name, 64)} to undo`;
 		const live = this.live(name);
 		if (live === undefined) {
@@ -702,19 +762,23 @@ export class Learner {
 			this.record([{ at: Date.now(), pass: row.pass, name, op: "undo", before: row.after, after: null }], {});
 			return `${name} is already gone; the name is not proposed again`;
 		}
-		if (live.hash !== row.after) return `not undone: ${name} changed since the learner wrote it`;
-		const earlier = this.history(row.before);
-		if (row.before !== null && earlier === undefined) return "not undone: the earlier text is no longer in the history";
+		const targetHash = nextUndoTargetHash(rows, name, live.hash);
+		if (targetHash === "mismatch") return `not undone: ${name} changed since the learner wrote it`;
+		const earlier = targetHash === null ? undefined : this.history(targetHash);
+		if (targetHash !== null && earlier === undefined) return "not undone: the earlier text is no longer in the history";
 		const shown = earlier === undefined ? `the skill ${name} is removed` : lineDiff(live.text, earlier);
 		if (!(await ask(`${shown}\nUndo the learner's change to ${name}?`))) return "not undone";
+		// Re-verify post-ask to eliminate TOCTOU races on disk.
+		const postLive = this.live(name);
+		if (postLive === undefined || postLive.hash !== live.hash) return `not undone: ${name} changed while waiting for confirmation`;
 		if (earlier === undefined) {
 			rmSync(this.skillFile(name), { force: true });
 			try { rmdirSync(join(this.deps.home, "skills", name)); } catch { /* the folder holds other files: it stays */ }
 			await this.tombstone([name]);
-			this.record([{ at: Date.now(), pass: row.pass, name, op: "undo", before: row.after, after: null }], {});
+			this.record([{ at: Date.now(), pass: row.pass, name, op: "undo", before: live.hash, after: null }], {});
 		} else {
 			writeTextAtomic(this.skillFile(name), earlier);
-			this.record([{ at: Date.now(), pass: row.pass, name, op: "undo", before: row.after, after: row.before }], {});
+			this.record([{ at: Date.now(), pass: row.pass, name, op: "undo", before: live.hash, after: targetHash! }], {});
 		}
 		return `${earlier === undefined ? "removed" : "restored the earlier text of"} ${name}${await this.rescan()}`;
 	}
@@ -886,17 +950,29 @@ function makeTask(learner: Learner) {
 				await learner.beforePhase("apply", pass);
 				const cp = task.state.checkpoint as Extract<Checkpoint, { phase: "apply" }>;
 				const input = task.input;
+				const usage = { input: cp.input, output: cp.output };
 				try {
+					const doc = await runtime.snapshot(LearnDoc, context);
+					if (!doc?.permitted || input.fromEntry < (doc?.permittedFrom ?? 0)) {
+						learner.removeTmp(pass);
+						learner.stepFsm({ type: "abort" });
+						return await end(runtime, context, input, { error: "consent revoked before applying learning output", usage, advance: false });
+					}
+					learner.stepFsm({ type: "enter_apply" });
 					learner.removeTmp(pass);
 					const done = await learner.apply(pass, cp.reply);
-					const usage = { input: cp.input, output: cp.output };
-					if (done.error !== undefined) return await end(runtime, context, input, { error: done.error, usage, advance: true });
+					if (done.error !== undefined) {
+						learner.stepFsm({ type: "finish", advanceWatermark: true, ok: false });
+						return await end(runtime, context, input, { error: done.error, usage, advance: true });
+					}
+					learner.stepFsm({ type: "finish", advanceWatermark: true, ok: true });
 					const note = done.staged > 0 ? `learning: ${done.staged} item${done.staged === 1 ? "" : "s"} staged from entries ${input.fromEntry + 1} to ${input.toEntry}; /learn lists them, memories wait for /akashic accept` : undefined;
 					await end(runtime, context, input, { staged: done.staged, refused: done.refused, tombstones: done.tombstones, usage, advance: true, ...(note === undefined ? {} : { note }) });
 				} catch (error) {
 					runtime.signal.throwIfAborted();
 					learner.removeTmp(pass);
-					await end(runtime, context, input, { error: learner.clean(error instanceof Error ? error.message : String(error)), usage: { input: cp.input, output: cp.output }, advance: true });
+					learner.stepFsm({ type: "finish", advanceWatermark: true, ok: false });
+					await end(runtime, context, input, { error: learner.clean(error instanceof Error ? error.message : String(error)), usage, advance: true });
 				}
 			},
 		},

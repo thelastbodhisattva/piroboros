@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { canonicalize, isInside } from "./paths.ts";
+import { writeTextAtomic } from "./config.ts";
+import { canonicalize, isInside, samePath } from "./paths.ts";
+import { initialUndoTransactionState, transitionUndoTransaction } from "./state/undo-fsm.ts";
 
 // Undo store for a Vesperia run (P13a). Before a write or edit by Vesperia, the guard saves the file's bytes under
 // ${home}/undo/<vesperia conversation id>/. One JSON and one .bin per path, named by the hash of the guard's folded
@@ -24,17 +26,21 @@ export interface UndoRecord {
 
 const sha = (data: Buffer | string): string => createHash("sha256").update(data).digest("hex");
 const nameOf = (key: string): string => sha(key);
+const foldKey = (p: string): string => (process.platform === "win32" || process.platform === "darwin" ? p.toLowerCase() : p);
 const root = (home: string): string => join(home, "undo");
 const dirOf = (home: string, run: number): string => join(root(home), String(run));
 
 /** Make the run's folder. The first time a new run appears, every other run's folder is deleted. Vesperia's start calls it, so a run that writes nothing still replaces the older folder. */
-export function ensureRun(home: string, run: number): string {
+export function ensureRun(home: string, run: number, cwd?: string): string {
 	const dir = dirOf(home, run);
 	if (!existsSync(dir)) {
 		try {
 			for (const other of readdirSync(root(home))) if (other !== String(run)) rmSync(join(root(home), other), { recursive: true, force: true });
 		} catch { /* no undo folder yet */ }
 		mkdirSync(dir, { recursive: true, mode: 0o700 });
+	}
+	if (cwd !== undefined && !existsSync(join(dir, "cwd.txt"))) {
+		try { writeFileSync(join(dir, "cwd.txt"), canonicalize(cwd), { flag: "wx", mode: 0o600 }); } catch { /* ignore */ }
 	}
 	return dir;
 }
@@ -88,7 +94,7 @@ export function recordPost(home: string, run: number, key: string, postHash: str
 	if (!existsSync(json)) return;
 	const record = JSON.parse(readFileSync(json, "utf8")) as UndoRecord;
 	record.postHash = postHash;
-	writeFileSync(json, JSON.stringify(record), { mode: 0o600 });
+	writeTextAtomic(json, JSON.stringify(record), 0o600);
 }
 
 /** Count one shell call of the run. An append is one step, so parallel calls do not lose counts. */
@@ -98,21 +104,47 @@ export function countBash(home: string, run: number): void {
 
 export interface RunFolder { run: number; records: UndoRecord[]; bash: number }
 
-/** The stored run, or undefined when there is none. */
-export function loadRun(home: string): RunFolder | undefined {
+const readBoundedFile = (path: string, cap = FILE_CAP * 2): Buffer | undefined => {
+	try {
+		const st = lstatSync(path);
+		if (st.isSymbolicLink() || !st.isFile() || st.size > cap) return undefined;
+		return readFileSync(path);
+	} catch {
+		return undefined;
+	}
+};
+
+/** The stored run, optionally scoped to `cwd`. Returns undefined when none matches. */
+export function loadRun(home: string, cwd?: string): RunFolder | undefined {
 	let runs: number[];
 	try { runs = readdirSync(root(home)).filter((name) => /^\d+$/u.test(name)).map(Number).sort((a, b) => b - a); } catch { return undefined; }
-	const run = runs[0];
-	if (run === undefined) return undefined;
-	const dir = dirOf(home, run);
-	const records: UndoRecord[] = [];
-	for (const name of readdirSync(dir)) {
-		if (!name.endsWith(".json")) continue;
-		try { records.push(JSON.parse(readFileSync(join(dir, name), "utf8")) as UndoRecord); } catch { /* a damaged record is not listed; the undo cannot trust it */ }
+	const canonCwd = cwd !== undefined ? canonicalize(cwd) : undefined;
+	for (const run of runs) {
+		const dir = dirOf(home, run);
+		if (canonCwd !== undefined) {
+			try {
+				const metaCwd = readFileSync(join(dir, "cwd.txt"), "utf8").trim();
+				if (metaCwd !== "" && !samePath(canonicalize(metaCwd), canonCwd)) continue;
+			} catch { /* fall back to record cwds */ }
+		}
+		const records: UndoRecord[] = [];
+		for (const name of readdirSync(dir)) {
+			if (!name.endsWith(".json")) continue;
+			try {
+				const rec = JSON.parse(readFileSync(join(dir, name), "utf8")) as UndoRecord;
+				if (typeof rec.path === "string" && typeof rec.cwd === "string") records.push(rec);
+			} catch { /* a damaged record is not listed; the undo cannot trust it */ }
+		}
+		if (canonCwd !== undefined && records.length > 0 && !records.some((r) => {
+			try { return samePath(canonicalize(r.cwd), canonCwd); } catch { return false; }
+		})) {
+			continue;
+		}
+		let bash = 0;
+		try { bash = statSync(join(dir, "bash.count")).size; } catch { /* none */ }
+		return { run, records, bash };
 	}
-	let bash = 0;
-	try { bash = statSync(join(dir, "bash.count")).size; } catch { /* none */ }
-	return { run, records, bash };
+	return undefined;
 }
 
 export type Verdict =
@@ -121,7 +153,8 @@ export type Verdict =
 export type Entry = { record: UndoRecord; verdict: Verdict };
 
 const hashOf = (path: string): string | undefined => {
-	try { return lstatSync(path).isFile() ? sha(readFileSync(path)) : undefined; } catch { return undefined; }
+	const bytes = readBoundedFile(path, FILE_CAP * 4);
+	return bytes === undefined ? undefined : sha(bytes);
 };
 
 /** What an undo would do with one record. Nothing stored is trusted: the path is checked again and the copy is hashed again. */
@@ -135,13 +168,17 @@ export function assess(home: string, run: number, record: UndoRecord, allowed: (
 	} catch { return { kind: "skip", reason: "the path could not be evaluated" }; }
 	if (!allowed(target, record.cwd)) return { kind: "skip", reason: "the path is protected" };
 	if (record.existed) {
-		const bin = join(dirOf(home, run), `${nameOf(process.platform === "win32" ? target.toLowerCase() : target)}.bin`);
-		let bytes: Buffer;
-		try { bytes = readFileSync(bin); } catch { return { kind: "skip", reason: "the saved copy is missing" }; }
+		const bin = join(dirOf(home, run), `${nameOf(foldKey(target))}.bin`);
+		const bytes = readBoundedFile(bin, FILE_CAP);
+		if (bytes === undefined) return { kind: "skip", reason: "the saved copy is missing or oversized" };
 		if (sha(bytes) !== record.preHash) return { kind: "skip", reason: "the saved copy is damaged" };
 	}
 	let current: string | undefined;
-	try { lstatSync(target); current = hashOf(target) ?? "?"; } catch { current = undefined; }
+	try {
+		const st = lstatSync(target);
+		if (st.isSymbolicLink()) return { kind: "skip", reason: "target became a symbolic link" };
+		current = hashOf(target) ?? "?";
+	} catch { current = undefined; }
 	if (record.existed) {
 		if (current === record.preHash) return { kind: "unchanged" };
 		return current !== undefined && current === record.postHash ? { kind: "restore" } : { kind: "changed" };
@@ -176,15 +213,40 @@ export function preview(entries: readonly Entry[], bash: number): string {
 
 /** Do the restores and deletions, each one assessed again just before it runs. Returns the report and whether anything was restored. */
 export function apply(home: string, folder: RunFolder, allowed: (path: string, cwd: string) => boolean): { text: string; restored: boolean } {
+	let fsm = initialUndoTransactionState();
+	fsm = transitionUndoTransaction(fsm, { type: "begin_preview", runId: folder.run, cwd: folder.records[0]?.cwd ?? "", blocked: false }).state;
+	fsm = transitionUndoTransaction(fsm, { type: "enter_confirm" }).state;
+	fsm = transitionUndoTransaction(fsm, { type: "confirm", approved: true, stillBlocked: false }).state;
 	const done: Entry[] = [];
 	const failed: string[] = [];
 	const dirs = new Set<string>();
+	let unresolvedCount = 0;
 	for (const { record } of plan(home, folder, allowed)) {
 		// Assessed again here, after the user confirmed, so a change in between is caught.
 		const verdict = assess(home, folder.run, record, allowed);
 		try {
-			if (verdict.kind === "restore") writeFileSync(record.path, readFileSync(join(dirOf(home, folder.run), `${nameOf(process.platform === "win32" ? record.path.toLowerCase() : record.path)}.bin`)));
-			else if (verdict.kind === "delete") { unlinkSync(record.path); dirs.add(dirname(record.path)); }
+			if (verdict.kind === "restore") {
+				const st = lstatSync(record.path);
+				if (st.isSymbolicLink() || !st.isFile()) throw new Error("target is a symbolic link or non-regular file");
+				const bin = join(dirOf(home, folder.run), `${nameOf(foldKey(record.path))}.bin`);
+				const bytes = readBoundedFile(bin, FILE_CAP);
+				if (bytes === undefined) throw new Error("saved backup missing");
+				const tmp = `${record.path}.piro-undo-${process.pid}`;
+				try {
+					writeFileSync(tmp, bytes, { mode: st.mode & 0o777 });
+					renameSync(tmp, record.path);
+				} catch (err) {
+					rmSync(tmp, { force: true });
+					throw err;
+				}
+			} else if (verdict.kind === "delete") {
+				const st = lstatSync(record.path);
+				if (st.isSymbolicLink()) throw new Error("target is a symbolic link");
+				unlinkSync(record.path);
+				dirs.add(dirname(record.path));
+			} else if (verdict.kind === "changed" || verdict.kind === "skip") {
+				unresolvedCount += 1;
+			}
 		} catch (error) {
 			failed.push(`${record.path} (${error instanceof Error ? error.message : String(error)})`);
 			continue;
@@ -192,7 +254,13 @@ export function apply(home: string, folder: RunFolder, allowed: (path: string, c
 		done.push({ record, verdict });
 	}
 	const left = [...dirs].filter((dir) => { try { return readdirSync(dir).length === 0; } catch { return false; } });
-	if (failed.length === 0) rmSync(dirOf(home, folder.run), { recursive: true, force: true });
+	fsm = transitionUndoTransaction(fsm, {
+		type: "finish_restore",
+		unresolvedCount,
+		failedCount: failed.length,
+		deleteDir: true,
+	}).state;
+	if (fsm.dirDeleted) rmSync(dirOf(home, folder.run), { recursive: true, force: true });
 	return {
 		restored: done.some((e) => e.verdict.kind === "restore" || e.verdict.kind === "delete"),
 		text: [

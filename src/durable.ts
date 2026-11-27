@@ -1,4 +1,5 @@
-import { existsSync, renameSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, renameSync, rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT, withCancel } from "@earendil-works/chord/context";
@@ -125,11 +126,12 @@ export async function openHarness(options: OpenOptions): Promise<HarnessType> {
 
 /** Copy a SQLite database through `<target>.tmp`, checked by quick_check, so a partial copy never has the final name. The caller rules out an existing target. */
 export function backupDatabase(source: string, target: string): void {
-	const tmp = `${target}.tmp`;
+	const tmp = `${target}.${process.pid}.${Math.random().toString(16).slice(2, 10)}.tmp`;
 	rmSync(tmp, { force: true });
 	try {
 		const db = new DatabaseSync(source);
 		try { db.prepare("VACUUM INTO ?").run(tmp); } finally { db.close(); }
+		if (process.platform !== "win32") chmodSync(tmp, 0o600);
 		const copy = new DatabaseSync(tmp, { readOnly: true });
 		try {
 			const rows = copy.prepare("PRAGMA quick_check").all() as { quick_check: string }[];

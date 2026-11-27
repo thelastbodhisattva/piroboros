@@ -1,5 +1,5 @@
-import { existsSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { existsSync, statSync } from "node:fs";
+import { delimiter, isAbsolute, join } from "node:path";
 import type { Context, ToolExecutionApi, ToolRegistration } from "./durable.ts";
 
 // The shell is bash on every platform. On Windows that is Git Bash. The WSL launchers (System32, Sysnative and the WindowsApps alias) are never used.
@@ -10,20 +10,22 @@ export const isWslLauncher = (path: string): boolean => /[\\/](?:system32|sysnat
 
 /** The bash executable to run commands with, or undefined when none is installed. */
 export function findBash(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string | undefined {
-	if (platform !== "win32") return existsSync("/bin/bash") ? "/bin/bash" : (env.PATH ?? "").split(delimiter).map((dir) => join(dir, "bash")).find((p) => existsSync(p));
+	const isRealFile = (p: string): boolean => { try { return existsSync(p) && statSync(p).isFile(); } catch { return false; } };
+	if (platform !== "win32") return existsSync("/bin/bash") ? "/bin/bash" : (env.PATH ?? "").split(delimiter).filter((dir) => isAbsolute(dir)).map((dir) => join(dir, "bash")).find(isRealFile);
 	const roots = [env.ProgramFiles, env["ProgramFiles(x86)"], env.LOCALAPPDATA && join(env.LOCALAPPDATA, "Programs")];
 	for (const root of roots) {
 		if (!root) continue;
 		for (const rel of [join("Git", "bin", "bash.exe"), join("Git", "usr", "bin", "bash.exe")]) {
 			const candidate = join(root, rel);
-			if (existsSync(candidate)) return candidate;
+			if (isRealFile(candidate)) return candidate;
 		}
 	}
-	return (env.PATH ?? env.Path ?? "").split(delimiter).filter(Boolean).map((dir) => join(dir, "bash.exe")).find((p) => !isWslLauncher(p) && existsSync(p));
+	return (env.PATH ?? env.Path ?? "").split(delimiter).filter((dir) => isAbsolute(dir)).map((dir) => join(dir, "bash.exe")).find((p) => !isWslLauncher(p) && isRealFile(p));
 }
 
 const SGR = /\u001b\[[0-9;:]*m/gu;
 const PARTIAL_ESCAPE = /\u001b(?:\[[0-9;:]*)?$/u;
+const MAX_ESCAPE_CARRY = 64;
 
 /**
  * Removes color codes (ESC [ ... m) from streamed text. A code split across two chunks is held back until it
@@ -37,7 +39,7 @@ export function sgrStripper(): { push(text: string, stream: string): string; flu
 			carry.delete(stream);
 			joined = joined.replace(SGR, "");
 			const partial = PARTIAL_ESCAPE.exec(joined);
-			if (partial !== null) {
+			if (partial !== null && partial[0].length <= MAX_ESCAPE_CARRY) {
 				carry.set(stream, partial[0]);
 				joined = joined.slice(0, partial.index);
 			}
@@ -93,23 +95,47 @@ const CLIP_NOTE = `Output beyond ${CLIP_HEAD + CLIP_TAIL} characters is cut to i
  * the end, and its spill file is switched off in ShellEnv. A failed command keeps its output and its error.
  */
 export function clipShellOutput<T extends ToolRegistration>(tool: T): T {
-	const decoder = new TextDecoder("utf-8");
 	return {
 		...tool,
 		description: tool.description.replace(/ Output is truncated.*?temp file\./u, ` ${CLIP_NOTE}`),
 		outputLimits: { maxBytes: 4 * (CLIP_HEAD + CLIP_TAIL), maxLines: CLIP_HEAD + CLIP_TAIL, retain: "tail" as const },
 		async execute(args: never, api: ToolExecutionApi, context: Context) {
+			const decoder = new TextDecoder("utf-8");
 			const clip = new HeadTail();
+			let flushed = false;
+			const flushDecoder = (): void => {
+				if (flushed) return;
+				flushed = true;
+				const tail = decoder.decode();
+				if (tail !== "") clip.push(tail);
+			};
 			// outputWindow is cleared so the environment never skips text the clip has not seen.
-			const inner = { ...api, outputWindow: undefined, output: (chunk: string | Uint8Array, skipped?: never) => { clip.push(typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true })); api.output(chunk, skipped); } };
+			const inner = {
+				...api,
+				outputWindow: undefined,
+				output: (chunk: string | Uint8Array, skipped?: never) => {
+					clip.push(typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true }));
+					api.output(chunk, skipped);
+				},
+			};
 			try {
 				const result = await tool.execute(args, inner as ToolExecutionApi, context);
+				flushDecoder();
 				const shown = clip.result();
-				return shown.omitted > 0 ? { ...result, output: [{ type: "text" as const, text: shown.text }] } : result;
+				if (shown.omitted <= 0) return result;
+				const so = result.structuredOutput as Record<string, unknown> | undefined;
+				return {
+					...result,
+					output: [{ type: "text" as const, text: shown.text }],
+					...(so !== undefined && typeof so.output === "string" ? { structuredOutput: { ...so, output: shown.text } } : {}),
+				};
 			} catch (error) {
+				flushDecoder();
 				const shown = clip.result();
 				if (shown.omitted <= 0 || context.abortSignal?.aborted) throw error;
 				return { output: [{ type: "text" as const, text: shown.text }], isError: true, diagnostics: [{ severity: "error" as const, message: error instanceof Error ? error.message : String(error) }] };
+			} finally {
+				flushDecoder();
 			}
 		},
 	} as T;

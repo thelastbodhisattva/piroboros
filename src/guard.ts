@@ -1,15 +1,17 @@
 import { createHash } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync, statSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { allowEntryProblem, piAgentDir } from "./config.ts";
 import {
 	AgentDoc, createEditTool, createReadTool, createWriteTool, createBashTool, ctx, defineExtension, hook, isTaskLive, ROOT, ToolTask, wrapTool,
-	type BashPrepare, type Extension, type HarnessType, type HookApi, type ToolRegistration,
+	type BashPrepare, type Context, type Extension, type HarnessType, type HookApi, type ToolRegistration,
 } from "./durable.ts";
-import { canonicalize, isInside, PathRefused, samePath, segments } from "./paths.ts";
+import { canonicalize, canonicalizeAsync, isInside, PathRefused, samePath, segments } from "./paths.ts";
 import { clipShellOutput } from "./shell.ts";
 import { capture, captureLost, countBash, recordPost } from "./undo.ts";
+import { canonicalizeBranchKey, isReadOnlyTool, SPAWN_TOOLS, type AgentTreeController } from "./state/agent-tree-fsm.ts";
+import { verifySkillReadHash } from "./state/skill-trust-fsm.ts";
 
 // guard: the extension that mediates every file tool and every shell call, in every conversation.
 // It is selected first in every conversation, so its wraps and hooks apply before anything else.
@@ -75,8 +77,16 @@ export interface GuardDeps {
 	pipeline?(): Promise<PipelineState | undefined>;
 	/** True while the root's turn was started by Conclave reports alone (F3). A throw blocks, like any unreadable state. */
 	reportOnly?(): Promise<boolean>;
+	/** Shared AgentTree controller enforcing runtime capability firewall (read-only scouts/verifiers) & single-writer leases. */
+	agentTree?: AgentTreeController;
+	/** Resolve the physical workspace/branch write-lease key for a conversation cwd. */
+	branchKeyFor?(cwd: string | undefined): string | undefined;
 	/** One-line notice to the user (the runtime's notice channel); used when the undo store fails. */
 	warn?(message: string): void;
+	/** Verify a loaded project skill file has not changed since approved discovery (H3). */
+	verifySkillRead?(canonicalPath: string): { ok: true } | { ok: false; reason: string };
+	/** Approved skill descriptors for automatic SHA-256 read verification when `verifySkillRead` is omitted. */
+	skills?(): ReadonlyArray<{ file: string; hash: string }>;
 }
 
 const WRITE_TOOLS = new Set(["write", "edit"]);
@@ -95,12 +105,30 @@ const ENV_FIXED = { NO_COLOR: "1", TERM: "dumb" } as const;
 
 const ENV_BASENAME = [/^\.env$/iu, /^\.env\.local$/iu, /^\.env\..+\.local$/iu];
 
-export function denyRoots(config: GuardConfig): string[] {
+export function denyRoots(
+	config: GuardConfig,
+	realMemo?: Map<string, string>,
+	statMemo?: Map<string, Stats | null>,
+	canonMemo?: Map<string, string>,
+): string[] {
 	const profile = config.profile ?? homedir();
 	const pi = join(profile, ".pi");
 	// A PI_CODING_AGENT_DIR outside <profile>/.pi holds the same credentials, so it is a deny root too.
 	const agent = piAgentDir(profile);
-	return [config.home, pi, join(profile, ".ssh"), join(profile, ".claude"), ...(isInside(resolve(pi), agent) ? [] : [agent]), ...config.deny];
+	const resolvedPi = resolve(pi);
+	const resolvedAgent = resolve(agent);
+	let piContainsAgent = samePath(resolvedPi, resolvedAgent);
+	if (!piContainsAgent) {
+		try {
+			piContainsAgent = isInside(
+				canonicalize(pi, undefined, realMemo, statMemo, canonMemo),
+				canonicalize(agent, undefined, realMemo, statMemo, canonMemo),
+			);
+		} catch {
+			piContainsAgent = isInside(resolvedPi, resolvedAgent);
+		}
+	}
+	return [config.home, pi, join(profile, ".ssh"), join(profile, ".claude"), ...(piContainsAgent ? [] : [agent]), ...config.deny];
 }
 
 // A verb counts when no word character or hyphen touches it on either side, so `skill`, `killer` and `kill-port` pass
@@ -129,8 +157,8 @@ const WORD_BREAK = /[\s'"`;|&<>()]/u;
 export function shellPathRefusal(command: unknown, cwd: string | undefined, config: GuardConfig): string | undefined {
 	if (typeof command !== "string") return undefined;
 	const hint = "; use the file tools for files inside the allowed folder (this check is a tripwire, not confinement)";
-	const win = process.platform === "win32";
-	const text = (win ? command.toLowerCase() : command).replaceAll("\\", "/");
+	const caseFold = process.platform === "win32" || process.platform === "darwin";
+	const text = (caseFold ? command.toLowerCase() : command).replaceAll("\\", "/");
 	const folders = allowedFolders(config);
 	const profile = config.profile ?? homedir();
 	for (const root of denyRoots(config)) {
@@ -138,9 +166,9 @@ export function shellPathRefusal(command: unknown, cwd: string | undefined, conf
 		const fwd = abs.replaceAll("\\", "/");
 		const drive = /^([a-z]):/iu.exec(fwd)?.[1];
 		const home = isInside(profile, abs) ? relative(profile, abs).replaceAll("\\", "/") : undefined;
-		const forms = [fwd, ...(drive ? [`/${drive}${fwd.slice(2)}`, `/mnt/${drive}${fwd.slice(2)}`] : []), ...(home ? ["~/", "$HOME/", "${HOME}/", "%USERPROFILE%/", "$env:USERPROFILE/"].map((p) => p + home) : [])];
+		const forms = [fwd, ...(drive ? [`/${drive}${fwd.slice(2)}`, `/mnt/${drive}${fwd.slice(2)}`] : []), ...(home !== undefined ? ["~/", "$HOME/", "${HOME}/", "%USERPROFILE%/", "$env:USERPROFILE/"].map((p) => (home === "" ? p.slice(0, -1) : p + home)) : [])];
 		for (const form of forms) {
-			const needle = win ? form.toLowerCase() : form;
+			const needle = caseFold ? form.toLowerCase() : form;
 			for (let at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, at + 1)) {
 				const end = at + needle.length;
 				if (/[\w.-]/u.test(text[end] ?? "")) continue; // `~/.pine` is not `~/.pi`
@@ -170,10 +198,17 @@ export interface PathVerdict {
 const SECRET_BASENAME = [...ENV_BASENAME, /\.(?:pem|key|p12|pfx|kdbx)$/iu, /^id_(?:rsa|dsa|ed25519|ecdsa)/iu, /\.sqlite/iu, /^(?:auth\.json|\.netrc|\.npmrc)$/iu];
 
 /** True when a read of `target` (canonical) falls under the home exception: inside the real <home>/skills, and not a secret name. */
-function homeSkillsRead(target: string, base: string, config: GuardConfig): boolean {
+function homeSkillsRead(
+	target: string,
+	base: string,
+	config: GuardConfig,
+	realMemo?: Map<string, string>,
+	statMemo?: Map<string, Stats | null>,
+	canonMemo?: Map<string, string>,
+): boolean {
 	// The canonical skills folder must be exactly <home>/skills: a link or junction that points it elsewhere opens nothing.
-	const skills = canonicalize(join(config.home, "skills"));
-	return samePath(skills, join(canonicalize(config.home), "skills")) && isInside(skills, target) && !SECRET_BASENAME.some((pattern) => pattern.test(base));
+	const skills = canonicalize(join(config.home, "skills"), undefined, realMemo, statMemo, canonMemo);
+	return samePath(skills, join(canonicalize(config.home, undefined, realMemo, statMemo, canonMemo), "skills")) && isInside(skills, target) && !SECRET_BASENAME.some((pattern) => pattern.test(base));
 }
 
 // Names refused inside an allowed folder: the secret names above plus whole-basename credential files (source files such as tokenizer.ts stay open).
@@ -214,32 +249,65 @@ export function checkAllowEntries(config: GuardConfig): void {
 	allowedFolders(config);
 }
 
+const isGitSegment = (part: string): boolean => part.replace(/[. ]+$/u, "").toLowerCase() === ".git";
+
+async function homeSkillsReadAsync(
+	target: string,
+	base: string,
+	config: GuardConfig,
+	realMemo?: Map<string, Promise<string>>,
+	statMemo?: Map<string, Promise<Stats | null>>,
+	canonMemo?: Map<string, Promise<string>>,
+): Promise<boolean> {
+	const [skills, homeReal] = await Promise.all([
+		canonicalizeAsync(join(config.home, "skills"), undefined, realMemo, statMemo, canonMemo),
+		canonicalizeAsync(config.home, undefined, realMemo, statMemo, canonMemo),
+	]);
+	return samePath(skills, join(homeReal, "skills")) && isInside(skills, target) && !SECRET_BASENAME.some((pattern) => pattern.test(base));
+}
+
 // Names refused inside an allowed folder `entry`, or undefined.
 function allowedNameRefusal(entry: string, target: string, base: string, write: boolean): string | undefined {
 	const below = segments(relative(entry, target));
 	if (WIDE_SECRET.some((pattern) => pattern.test(base))) return "that file name looks like a credential file";
-	if (below.some((part) => SECRET_DIRS.has(part))) return "that folder holds credentials";
-	if (write && below.includes(".git")) return "the .git folder is not writable by tools";
+	if (below.some((part) => SECRET_DIRS.has(part.toLowerCase()))) return "that folder holds credentials";
+	if (write && below.some(isGitSegment)) return "the .git folder is not writable by tools";
 	return undefined;
 }
 
-function evaluate(path: unknown, cwd: string | undefined, config: GuardConfig, read: boolean, write = false): PathVerdict {
+function evaluate(
+	path: unknown,
+	cwd: string | undefined,
+	config: GuardConfig,
+	read: boolean,
+	write = false,
+	innerDenyRoots?: string[],
+	targetAlreadyCanonical = false,
+): PathVerdict {
 	try {
 		if (typeof path !== "string") return { allowed: false, reason: "the path argument is missing or not text" };
-		const target = canonicalize(path, cwd);
-		const base = target.split(/[\\/]/u).pop() ?? "";
+		const realMemo = new Map<string, string>();
+		const statMemo = new Map<string, Stats | null>();
+		const canonMemo = new Map<string, string>();
+		const target = targetAlreadyCanonical ? path : canonicalize(path, cwd, realMemo, statMemo, canonMemo);
+		const lastSep = Math.max(target.lastIndexOf("/"), target.lastIndexOf("\\"));
+		const base = lastSep < 0 ? target : target.slice(lastSep + 1);
 		if (ENV_BASENAME.some((pattern) => pattern.test(base))) return { allowed: false, reason: "environment files (.env) are not accessible to tools" };
+		if (write && segments(target).some(isGitSegment)) return { allowed: false, reason: "the .git folder is not writable by tools" };
 		const folders = allowedFolders(config);
-		for (const [at, root] of denyRoots(config).entries()) {
+		for (const [at, root] of denyRoots(config, realMemo, statMemo, canonMemo).entries()) {
 			let canonicalRoot: string;
 			try {
-				canonicalRoot = canonicalize(root);
+				canonicalRoot = canonicalize(root, undefined, realMemo, statMemo, canonMemo);
 			} catch {
 				return { allowed: false, reason: "a protected location could not be evaluated" };
 			}
+			if (innerDenyRoots !== undefined && isInside(target, canonicalRoot)) {
+				innerDenyRoots.push(canonicalRoot);
+			}
 			if (!isInside(canonicalRoot, target)) continue;
 			// The exception is for the home root only (the first deny root), per root: every other deny root still refuses a path inside it.
-			if (read && at === 0 && homeSkillsRead(target, base, config)) continue;
+			if (read && at === 0 && homeSkillsRead(target, base, config, realMemo, statMemo, canonMemo)) continue;
 			// An allowed folder lifts the one root it sits in; any other root that holds the target, or sits inside the folder, still refuses.
 			const folder = folders.find((f) => f.at === at && isInside(f.entry, target));
 			if (folder === undefined) return { allowed: false, reason: "that location holds credentials or application data and is protected" };
@@ -262,6 +330,97 @@ export function checkRead(path: unknown, cwd: string | undefined, config: GuardC
 	return evaluate(path, cwd, config, true);
 }
 
+/**
+ * Single-pass directory-root `checkRead` that also collects any canonical deny roots contained inside `path`,
+ * avoiding a duplicate `denyRoots()` + `canonicalize()` pass on every `LayerStore.scanProject()` call.
+ */
+export function checkReadWithInnerDenyRoots(
+	path: unknown,
+	cwd: string | undefined,
+	config: GuardConfig,
+	opts?: { targetAlreadyCanonical?: boolean },
+): { verdict: PathVerdict; innerDenyRoots: string[] } {
+	const innerDenyRoots: string[] = [];
+	const verdict = evaluate(path, cwd, config, true, false, innerDenyRoots, opts?.targetAlreadyCanonical === true);
+	return { verdict, innerDenyRoots: verdict.allowed ? innerDenyRoots : [] };
+}
+
+/**
+ * Async parallel equivalent of `checkReadWithInnerDenyRoots()` that resolves deny roots concurrently via `fsp.realpath`.
+ */
+export async function checkReadWithInnerDenyRootsAsync(
+	path: unknown,
+	cwd: string | undefined,
+	config: GuardConfig,
+	opts?: { targetAlreadyCanonical?: boolean },
+): Promise<{ verdict: PathVerdict; innerDenyRoots: string[] }> {
+	const innerDenyRoots: string[] = [];
+	try {
+		if (typeof path !== "string") return { verdict: { allowed: false, reason: "the path argument is missing or not text" }, innerDenyRoots: [] };
+		const realMemo = new Map<string, Promise<string>>();
+		const statMemo = new Map<string, Promise<Stats | null>>();
+		const canonMemo = new Map<string, Promise<string>>();
+		const profile = config.profile ?? homedir();
+		const pi = join(profile, ".pi");
+		const agent = piAgentDir(profile);
+		const resolvedPi = resolve(pi);
+		const resolvedAgent = resolve(agent);
+		const samePiAgent = samePath(resolvedPi, resolvedAgent);
+		const rawCandidates = [config.home, pi, join(profile, ".ssh"), join(profile, ".claude"), ...(samePiAgent ? [] : [agent]), ...config.deny];
+		const [target, resolvedCandidates] = await Promise.all([
+			opts?.targetAlreadyCanonical === true ? Promise.resolve(path) : canonicalizeAsync(path, cwd, realMemo, statMemo, canonMemo),
+			Promise.all(
+				rawCandidates.map((root) =>
+					canonicalizeAsync(root, undefined, realMemo, statMemo, canonMemo).then(
+						(value) => ({ ok: true as const, value }),
+						() => ({ ok: false as const }),
+					),
+				),
+			),
+		]);
+		const lastSep = Math.max(target.lastIndexOf("/"), target.lastIndexOf("\\"));
+		const base = lastSep < 0 ? target : target.slice(lastSep + 1);
+		if (ENV_BASENAME.some((pattern) => pattern.test(base))) {
+			return { verdict: { allowed: false, reason: "environment files (.env) are not accessible to tools" }, innerDenyRoots: [] };
+		}
+		const folders = allowedFolders(config);
+		let piContainsAgent = samePiAgent;
+		if (!piContainsAgent) {
+			const piEntry = resolvedCandidates[1]!;
+			const agentEntry = resolvedCandidates[4]!;
+			piContainsAgent = piEntry.ok && agentEntry.ok ? isInside(piEntry.value, agentEntry.value) : isInside(resolvedPi, resolvedAgent);
+		}
+		const resolvedRoots =
+			!samePiAgent && piContainsAgent
+				? [...resolvedCandidates.slice(0, 4), ...resolvedCandidates.slice(5)]
+				: resolvedCandidates;
+		for (let at = 0; at < resolvedRoots.length; at += 1) {
+			const entry = resolvedRoots[at]!;
+			if (!entry.ok) {
+				return { verdict: { allowed: false, reason: "a protected location could not be evaluated" }, innerDenyRoots: [] };
+			}
+			const canonicalRoot = entry.value;
+			if (isInside(target, canonicalRoot)) {
+				innerDenyRoots.push(canonicalRoot);
+			}
+			if (!isInside(canonicalRoot, target)) continue;
+			if (at === 0 && (await homeSkillsReadAsync(target, base, config, realMemo, statMemo, canonMemo))) continue;
+			const folder = folders.find((f) => f.at === at && isInside(f.entry, target));
+			if (folder === undefined) {
+				return { verdict: { allowed: false, reason: "that location holds credentials or application data and is protected" }, innerDenyRoots: [] };
+			}
+			const refusal = allowedNameRefusal(folder.entry, target, base, false);
+			if (refusal !== undefined) return { verdict: { allowed: false, reason: refusal }, innerDenyRoots: [] };
+		}
+		return { verdict: { allowed: true }, innerDenyRoots };
+	} catch (error) {
+		return {
+			verdict: { allowed: false, reason: error instanceof PathRefused ? `path refused: ${error.message}` : "the path could not be evaluated" },
+			innerDenyRoots: [],
+		};
+	}
+}
+
 /** The environment a shell child receives: the allowlist only, nothing inherited. */
 export function shellEnv(config: GuardConfig, source: NodeJS.ProcessEnv = process.env): Record<string, string> {
 	const names = [...ENV_ALLOW, ...(process.platform === "win32" ? ENV_ALLOW_WINDOWS : []), ...config.shellEnvAllow];
@@ -273,7 +432,29 @@ export function shellEnv(config: GuardConfig, source: NodeJS.ProcessEnv = proces
 	return { ...env, ...ENV_FIXED };
 }
 
-const hashFile = (path: string): string => createHash("sha256").update(readFileSync(path)).digest("hex");
+export const GUARD_HASH_MAX_BYTES = 32 * 1024 * 1024;
+const HASH_TOO_LARGE = "too-large";
+
+const hashFile = (path: string): string => {
+	const fd = openSync(path, "r");
+	try {
+		const st = fstatSync(fd);
+		if (!st.isFile() || st.size > GUARD_HASH_MAX_BYTES) return HASH_TOO_LARGE;
+		const hasher = createHash("sha256");
+		const buf = Buffer.allocUnsafe(Math.min(65_536, Math.max(1, st.size)));
+		let total = 0;
+		for (;;) {
+			const n = readSync(fd, buf, 0, buf.length, null);
+			if (n === 0) break;
+			total += n;
+			if (total > GUARD_HASH_MAX_BYTES) return HASH_TOO_LARGE;
+			hasher.update(buf.subarray(0, n));
+		}
+		return hasher.digest("hex");
+	} finally {
+		closeSync(fd);
+	}
+};
 
 export interface Guard {
 	extension: Extension;
@@ -305,14 +486,17 @@ export function createGuard(deps: GuardDeps): Guard {
 	const seen = new Map<number, Map<string, string>>();
 	// hash taken before a read runs, recorded only if the read succeeds, so a change during the read is caught later
 	const pending = new Map<string, { id: number; key: string; hash: string }>();
+	// call.id -> immutable PolicyContext captured during beforeTool so afterTool uses the exact same decision snapshot
+	const callPolicies = new Map<string, { cwd?: string; canonicalPath?: string; inPlace: boolean; vesperia: boolean }>();
 	const keyOf = (path: unknown, cwd: string | undefined): string => {
 		const key = canonicalize(String(path), cwd);
-		return process.platform === "win32" ? key.toLowerCase() : key;
+		return process.platform === "win32" || process.platform === "darwin" ? key.toLowerCase() : key;
 	};
 	const hashIfFile = (path: string): string | undefined => {
 		try { return statSync(path).isFile() ? hashFile(path) : undefined; } catch { return undefined; }
 	};
 	const remember = (id: number, key: string, hash: string): void => {
+		if (hash === HASH_TOO_LARGE) return;
 		const map = seen.get(id) ?? new Map<string, string>();
 		seen.delete(id);
 		seen.set(id, map); // most recently used last
@@ -329,7 +513,9 @@ export function createGuard(deps: GuardDeps): Guard {
 		if (!isFile) return undefined;
 		const known = seen.get(id)?.get(keyOf(path, cwd));
 		if (known === undefined) return "that file exists and has not been read in this conversation; read it first";
-		return hashIfFile(target) === known ? undefined : "that file changed since it was read; read it again";
+		const current = hashIfFile(target);
+		if (current === HASH_TOO_LARGE) return "that file exceeds the 32 MiB write-verification cap";
+		return current === known ? undefined : "that file changed since it was read; read it again";
 	};
 
 	/** True when the recorded Vesperia child is this conversation. An unreadable record means no. */
@@ -380,80 +566,183 @@ export function createGuard(deps: GuardDeps): Guard {
 		if (ceiling !== undefined) execution.env.GIT_CEILING_DIRECTORIES = ceiling;
 	};
 
-	const beforeTool = async (call: { name: string; id?: string; arguments: unknown }, api: HookApi) => {
+	const beforeTool = async (call: { name: string; id?: string; arguments: unknown }, api: HookApi, context?: Context) => {
 		const config = deps.config();
 		const args = (call.arguments ?? {}) as Record<string, unknown>;
 		const id = api.conversationId as number;
+		const snapCtx = context ?? ctx;
+		const signal = snapCtx.abortSignal;
+		signal?.throwIfAborted();
 		let cwd: string | undefined;
+		let canonicalPath: string | undefined;
+		// Depth <= 1 defense-in-depth: child conversations can NEVER invoke subagent spawn tools.
+		if (id !== (ROOT as number) && SPAWN_TOOLS.has(call.name)) {
+			return { block: `blocked by guard: MaxDepthBounded: child conversation ${id} may not invoke spawn tool '${call.name}'` };
+		}
+		// Fail-closed Runtime Capability Firewall & Symlink-Proof Single-Writer lease enforcement
+		// (enforces read-only allow-list at dispatch without stripping write tools from forked-prefix scouts' LLM `tools` schema).
+		if (deps.agentTree !== undefined) {
+			const agentId = id === (ROOT as number) ? "root" : deps.agentTree.agentIdForConversation(id);
+			if (agentId === undefined) {
+				if (id !== (ROOT as number) && !isReadOnlyTool(call.name)) {
+					return { block: `blocked by guard: child conversation ${id} is unbound and cannot run mutating tool '${call.name}'` };
+				}
+			} else {
+				const nonReadOnly = !isReadOnlyTool(call.name);
+				if (nonReadOnly && cwd === undefined) {
+					try { cwd = (await api.snapshot(AgentDoc, api.conversationId, snapCtx))?.cwd; } catch (err) {
+						if (signal?.aborted) throw err;
+						cwd = undefined;
+					}
+					signal?.throwIfAborted();
+				}
+				let rawBranch: string | undefined;
+				if (nonReadOnly) {
+					if (PATH_TOOLS.has(call.name) && typeof args.path === "string" && args.path.trim() !== "") {
+						try {
+							canonicalPath = canonicalize(args.path, cwd);
+						} catch (error) {
+							return { block: `blocked by guard: ${error instanceof PathRefused ? error.message : "the path could not be evaluated"}` };
+						}
+						rawBranch = canonicalPath;
+					} else {
+						rawBranch = deps.branchKeyFor?.(cwd) ?? cwd;
+					}
+				}
+				const branchKey = rawBranch !== undefined && rawBranch !== "" ? canonicalizeBranchKey(rawBranch, cwd) : undefined;
+				const cap = deps.agentTree.checkToolDispatch(agentId, call.name, branchKey === undefined ? undefined : { branchKey });
+				if (!cap.allowed) return { block: `blocked by guard: ${cap.reason}` };
+			}
+		}
 		if (PATH_TOOLS.has(call.name)) {
-			try { cwd = (await api.snapshot(AgentDoc, api.conversationId, ctx))?.cwd; } catch { cwd = undefined; }
+			if (cwd === undefined) {
+				try { cwd = (await api.snapshot(AgentDoc, api.conversationId, snapCtx))?.cwd; } catch (err) {
+					if (signal?.aborted) throw err;
+					cwd = undefined;
+				}
+				signal?.throwIfAborted();
+			}
 			const verdict = call.name === "read" ? checkRead(args.path, cwd, config) : checkPath(args.path, cwd, config, WRITE_TOOLS.has(call.name));
 			if (!verdict.allowed) return { block: `blocked by guard: ${verdict.reason}` };
+			if (canonicalPath === undefined) {
+				try {
+					canonicalPath = canonicalize(String(args.path), cwd);
+				} catch (error) {
+					return { block: `blocked by guard: ${error instanceof PathRefused ? error.message : "the path could not be evaluated"}` };
+				}
+			}
+			if (call.name === "read") {
+				if (deps.verifySkillRead !== undefined) {
+					const skillCheck = deps.verifySkillRead(canonicalPath);
+					if (!skillCheck.ok) return { block: `blocked by guard: ${skillCheck.reason}` };
+				} else if (deps.skills !== undefined) {
+					const skillRes = verifySkillReadHash(deps.skills(), canonicalPath, hashIfFile(canonicalPath));
+					if (!skillRes.allowed) return { block: `blocked by guard: ${skillRes.reason}` };
+				}
+			}
 			if (id !== (ROOT as number)) {
-				const inside = contained(args.path, cwd);
+				const inside = contained(canonicalPath, cwd);
 				if (!inside.allowed) return { block: `blocked by guard: ${inside.reason}` };
 			}
 		}
-		if (WRITE_TOOLS.has(call.name) || SHELL_TOOLS.has(call.name)) {
+		if (WRITE_TOOLS.has(call.name) || SHELL_TOOLS.has(call.name) || call.name === "codemode") {
 			const denied = await writerDenied(id);
 			if (denied !== undefined) return { block: `blocked by guard: ${denied}` };
 		}
 		if (SHELL_TOOLS.has(call.name) && killsProcess(args.command)) return { block: "blocked by guard: process-kill commands are not allowed from the agent" };
 		if (SHELL_TOOLS.has(call.name)) {
-			try { cwd = (await api.snapshot(AgentDoc, api.conversationId, ctx))?.cwd; } catch { cwd = undefined; }
+			if (cwd === undefined) {
+				try { cwd = (await api.snapshot(AgentDoc, api.conversationId, snapCtx))?.cwd; } catch (err) {
+					if (signal?.aborted) throw err;
+					cwd = undefined;
+				}
+				signal?.throwIfAborted();
+			}
 			const refusal = shellPathRefusal(args.command, cwd, config);
 			if (refusal !== undefined) return { block: `blocked by guard: ${refusal}` };
 		}
 		if (WRITE_TOOLS.has(call.name)) {
-			const refusal = readFirst(id, args.path, cwd);
+			const refusal = readFirst(id, canonicalPath ?? args.path, cwd);
 			if (refusal !== undefined) return { block: `blocked by guard: ${refusal}` };
 		}
 		// Every block check has passed. In place, a Vesperia write or edit saves the pre-image first (a Workspace run has the CAS instead); a storage error never stops the call.
 		const inPlace = !deps.workspace?.has(id);
-		if (WRITE_TOOLS.has(call.name) && cwd !== undefined && inPlace && (await isVesperia(id))) {
-			const key = keyOf(args.path, cwd);
-			const path = canonicalize(String(args.path), cwd);
+		const vesperia = (WRITE_TOOLS.has(call.name) || SHELL_TOOLS.has(call.name)) ? await isVesperia(id) : false;
+		if (call.id !== undefined) {
+			callPolicies.set(call.id, { cwd, canonicalPath, inPlace, vesperia });
+			trim(callPolicies, MAX_PENDING);
+		}
+		if (WRITE_TOOLS.has(call.name) && cwd !== undefined && inPlace && vesperia) {
+			const path = canonicalPath ?? canonicalize(String(args.path), cwd);
+			const key = keyOf(path, cwd);
 			try { capture(config.home, id, key, path, cwd); } catch (error) {
 				// Fail open: the write goes ahead. Try to list the file as not restorable; if that fails too, warn.
 				try { captureLost(config.home, id, key, path, cwd, error); } catch { deps.warn?.(`undo: could not save a copy of ${path}; /conclave undo will not list it`); }
 			}
 		}
 		// countBash failing stays silent: a missing count only understates the bash calls in the undo preview.
-		if (SHELL_TOOLS.has(call.name) && inPlace && (await isVesperia(id))) {
+		if (SHELL_TOOLS.has(call.name) && inPlace && vesperia) {
 			try { countBash(config.home, id); } catch { /* fail open */ }
 		}
-		if (call.name === "read" && call.id !== undefined) {
-			const hash = hashIfFile(canonicalize(String(args.path), cwd));
-			if (hash !== undefined) { pending.set(call.id, { id, key: keyOf(args.path, cwd), hash }); trim(pending, MAX_PENDING); }
+		if (call.name === "read" && call.id !== undefined && canonicalPath !== undefined) {
+			const hash = hashIfFile(canonicalPath);
+			if (hash !== undefined && hash !== HASH_TOO_LARGE) {
+				pending.set(call.id, { id, key: keyOf(canonicalPath, cwd), hash });
+				trim(pending, MAX_PENDING);
+			}
 		}
 		if (SHELL_TOOLS.has(call.name)) {
 			const cap = Math.max(1, Math.ceil(config.shellTimeoutMs / 1000));
 			const asked = typeof args.timeout === "number" && Number.isFinite(args.timeout) && args.timeout > 0 ? args.timeout : cap;
 			return { arguments: { ...args, timeout: Math.min(asked, cap) } as never };
 		}
+		if (PATH_TOOLS.has(call.name) && canonicalPath !== undefined && args.path !== canonicalPath) {
+			return { arguments: { ...args, path: canonicalPath } as never };
+		}
 		return undefined;
 	};
 
 	const afterTool = async (call: { name: string; id?: string; arguments: unknown }, result: { isError?: boolean }, api: HookApi) => {
 		const entry = call.id === undefined ? undefined : pending.get(call.id);
-		if (call.id !== undefined) pending.delete(call.id);
+		const snap = call.id === undefined ? undefined : callPolicies.get(call.id);
+		if (call.id !== undefined) {
+			pending.delete(call.id);
+			callPolicies.delete(call.id);
+		}
 		// A failing bash command may have written files, so the Workspace checkpoint runs before the error return.
 		const id = api.conversationId as number;
-		if (deps.workspace?.has(id) && (WRITE_TOOLS.has(call.name) || SHELL_TOOLS.has(call.name))) {
-			let cwd: string | undefined;
-			try { cwd = (await api.snapshot(AgentDoc, api.conversationId, ctx))?.cwd; } catch { cwd = undefined; }
-			await deps.workspace.after(id, call.name, ((call.arguments ?? {}) as Record<string, unknown>).path, cwd);
+		const inPlace = snap !== undefined ? snap.inPlace : !deps.workspace?.has(id);
+		if (!inPlace && (WRITE_TOOLS.has(call.name) || SHELL_TOOLS.has(call.name))) {
+			let cwd = snap?.cwd;
+			if (cwd === undefined) {
+				try { cwd = (await api.snapshot(AgentDoc, api.conversationId, ctx))?.cwd; } catch { cwd = undefined; }
+			}
+			await deps.workspace!.after(id, call.name, ((call.arguments ?? {}) as Record<string, unknown>).path, cwd);
 		}
 		if (result.isError) return undefined;
 		if (entry !== undefined) remember(entry.id, entry.key, entry.hash);
 		if (WRITE_TOOLS.has(call.name)) {
 			const args = (call.arguments ?? {}) as Record<string, unknown>;
-			let cwd: string | undefined;
-			try { cwd = (await api.snapshot(AgentDoc, api.conversationId, ctx))?.cwd; } catch { cwd = undefined; }
-			const hash = hashIfFile(canonicalize(String(args.path), cwd));
-			if (hash !== undefined) {
-				remember(api.conversationId as number, keyOf(args.path, cwd), hash);
-				if (!deps.workspace?.has(id) && (await isVesperia(id))) try { recordPost(deps.config().home, api.conversationId as number, keyOf(args.path, cwd), hash); } catch { deps.warn?.("undo: could not record the final state of a written file; /conclave undo may skip it"); }
+			let cwd = snap?.cwd;
+			if (cwd === undefined) {
+				try { cwd = (await api.snapshot(AgentDoc, api.conversationId, ctx))?.cwd; } catch { cwd = undefined; }
+			}
+			let targetPath = snap?.canonicalPath;
+			let pathKey: string | undefined;
+			try {
+				targetPath = targetPath ?? canonicalize(String(args.path), cwd);
+				pathKey = keyOf(targetPath, cwd);
+			} catch {
+				targetPath = undefined;
+				pathKey = undefined;
+			}
+			if (targetPath !== undefined && pathKey !== undefined) {
+				const hash = hashIfFile(targetPath);
+				if (hash !== undefined && hash !== HASH_TOO_LARGE) {
+					remember(api.conversationId as number, pathKey, hash);
+					const vesperia = snap !== undefined ? snap.vesperia : await isVesperia(id);
+					if (inPlace && vesperia) try { recordPost(deps.config().home, api.conversationId as number, pathKey, hash); } catch { deps.warn?.("undo: could not record the final state of a written file; /conclave undo may skip it"); }
+				}
 			}
 		}
 		return undefined;

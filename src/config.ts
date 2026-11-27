@@ -1,8 +1,9 @@
 import { randomUUID, createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, parse, resolve } from "node:path";
 import { canonicalize, isInside, samePath, segments } from "./paths.ts";
+import { initialConfigIntegrityState, transitionConfigIntegrity } from "./state/config-integrity-fsm.ts";
 
 // Home directory, config files, settings schema and config integrity. Every filesystem path piroboros
 // owns is derived from the validated home returned by resolveHome().
@@ -86,7 +87,8 @@ export function assertNotRealHomeInTests(home: string, env: NodeJS.ProcessEnv = 
 export function ensureHome(home: string, env: NodeJS.ProcessEnv = process.env): void {
 	assertNotRealHomeInTests(home, env);
 	try {
-		mkdirSync(home, { recursive: true });
+		mkdirSync(home, { recursive: true, mode: 0o700 });
+		if (process.platform !== "win32") chmodSync(home, 0o700);
 		if (!statSync(home).isDirectory()) throw new Error("not a directory");
 	} catch (error) {
 		throw new ConfigError("home_unwritable", `PIROBOROS_HOME is not usable: ${(error as Error).message}`);
@@ -113,20 +115,29 @@ export function writeJsonFile(path: string, value: unknown, mode = 0o600): void 
 
 export function writeTextAtomic(path: string, text: string, mode = 0o600): void {
 	const tmp = `${path}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-	writeFileSync(tmp, text, { encoding: "utf8", mode });
-	let lastError: unknown;
-	for (let attempt = 0; attempt < 10; attempt += 1) {
-		try {
-			renameSync(tmp, path);
-			return;
-		} catch (error) {
-			lastError = error;
-			if ((error as NodeJS.ErrnoException).code !== "EPERM" && (error as NodeJS.ErrnoException).code !== "EBUSY") break;
-			const until = Date.now() + 20 * (attempt + 1);
-			while (Date.now() < until) { /* short synchronous backoff; the file is small */ }
+	try {
+		writeFileSync(tmp, text, { encoding: "utf8", mode });
+		let lastError: unknown;
+		for (let attempt = 0; attempt < 10; attempt += 1) {
+			try {
+				renameSync(tmp, path);
+				return;
+			} catch (error) {
+				lastError = error;
+				const errCode = (error as NodeJS.ErrnoException).code;
+				if (errCode !== "EPERM" && errCode !== "EBUSY" && errCode !== "EACCES") break;
+				if (process.platform === "win32" && attempt === 0) {
+					try { if (lstatSync(path).isFile()) chmodSync(path, 0o666); } catch { /* ignore */ }
+				}
+				const until = Date.now() + 20 * (attempt + 1);
+				while (Date.now() < until) { /* short synchronous backoff; the file is small */ }
+			}
 		}
+		throw lastError;
+	} catch (error) {
+		try { rmSync(tmp, { force: true }); } catch { /* ignore cleanup failure */ }
+		throw error;
 	}
-	throw lastError;
 }
 
 /* --- device id ------------------------------------------------------------------------------------------ */
@@ -185,6 +196,8 @@ export interface Settings {
 	telemetry?: boolean;
 	/** Web access for the Vaelia seat only (P8a). Off unless enabled is true. */
 	web?: { enabled?: boolean; maxFetches?: number; maxSearches?: number; search?: { provider?: "tinyfish" | "exa" }; allowHosts?: string[]; queryHosts?: string[] };
+	/** Independent Piroboros Codemode sandbox tool. On by default; toggle with /codemode on|off or --no-codemode. */
+	codemode?: { enabled?: boolean; timeoutMs?: number; memoryLimitMb?: number; maxToolCalls?: number };
 }
 
 export const SETTINGS_DEFAULTS = {
@@ -200,6 +213,7 @@ export const SETTINGS_DEFAULTS = {
 	telemetry: true,
 	workspace: { enabled: true, nested: "ask", confine: "auto", network: true },
 	web: { enabled: false, maxFetches: 10, maxSearches: 5 },
+	codemode: { enabled: true, timeoutMs: 60_000, memoryLimitMb: 64, maxToolCalls: 128 },
 } as const;
 
 /** A host name for web.allowHosts and web.queryHosts: lower case DNS labels, no scheme, port, path or wildcard. */
@@ -230,6 +244,21 @@ export function splitModelRef(ref: string): { provider: string; modelId: string 
 export function validateSettings(value: unknown): Settings {
 	const issues: string[] = [];
 	if (!isObj(value)) throw new SettingsError(["the file must hold a JSON object"]);
+	const scanUnsafe = (obj: unknown, at: string): void => {
+		if (!obj || typeof obj !== "object") return;
+		if (Array.isArray(obj)) {
+			obj.forEach((v, idx) => scanUnsafe(v, `${at}[${idx}]`));
+			return;
+		}
+		for (const key of Object.keys(obj as Record<string, unknown>)) {
+			if (key === "__proto__" || key === "constructor" || key === "prototype") {
+				issues.push(`${at === "" ? key : `${at}.${key}`}: forbidden key`);
+				continue;
+			}
+			scanUnsafe((obj as Record<string, unknown>)[key], at === "" ? key : `${at}.${key}`);
+		}
+	};
+	scanUnsafe(value, "");
 	const known = (obj: Obj, allowed: readonly string[], path: string): void => {
 		for (const key of Object.keys(obj)) if (!allowed.includes(key)) issues.push(`${path ? `${path}.` : ""}${key}: unknown key`);
 	};
@@ -241,7 +270,7 @@ export function validateSettings(value: unknown): Settings {
 			if (v !== undefined && (typeof v !== "number" || !Number.isInteger(v) || v < min || v > max)) issues.push(`${path}: must be an integer from ${min}${max === Number.MAX_SAFE_INTEGER ? " up" : ` to ${max}`}`);
 		},
 	};
-	known(value, ["main", "thinking", "compactor", "learning", "conclave", "gateTimeoutMs", "cacheRetention", "shellEnvAllow", "shellTimeoutMs", "guard", "workspace", "tui", "planning", "telemetry", "web"], "");
+	known(value, ["main", "thinking", "compactor", "learning", "conclave", "gateTimeoutMs", "cacheRetention", "shellEnvAllow", "shellTimeoutMs", "guard", "workspace", "tui", "planning", "telemetry", "web", "codemode"], "");
 	check.ref(value.main, "main");
 	check.level(value.thinking, "thinking");
 	if (value.compactor !== undefined) {
@@ -362,6 +391,16 @@ export function validateSettings(value: unknown): Settings {
 			if (value.tui.thinkingSteps !== undefined && !(THINKING_STEP_MODES as readonly unknown[]).includes(value.tui.thinkingSteps)) issues.push(`tui.thinkingSteps: must be one of ${THINKING_STEP_MODES.join(", ")}`);
 		}
 	}
+	if (value.codemode !== undefined) {
+		if (!isObj(value.codemode)) issues.push("codemode: must be an object");
+		else {
+			known(value.codemode, ["enabled", "timeoutMs", "memoryLimitMb", "maxToolCalls"], "codemode");
+			check.bool(value.codemode.enabled, "codemode.enabled");
+			check.int(value.codemode.timeoutMs, "codemode.timeoutMs", 1_000, 300_000);
+			check.int(value.codemode.memoryLimitMb, "codemode.memoryLimitMb", 16, 256);
+			check.int(value.codemode.maxToolCalls, "codemode.maxToolCalls", 1, 500);
+		}
+	}
 	if (issues.length > 0) throw new SettingsError(issues);
 	return value as Settings;
 }
@@ -392,6 +431,7 @@ export function withDefaults(settings: Settings) {
 			queryHosts: settings.web?.queryHosts ?? ([] as string[]),
 		},
 		thinkingSteps: settings.tui?.thinkingSteps ?? SETTINGS_DEFAULTS.tui.thinkingSteps,
+		codemode: { ...SETTINGS_DEFAULTS.codemode, ...settings.codemode },
 	};
 }
 
@@ -406,10 +446,12 @@ export function readSettings(home: string): Settings {
 	return raw === undefined ? {} : validateSettings(raw);
 }
 
+const UNSAFE_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 function mergeDeep(base: Obj, patch: Obj): Obj {
 	const out: Obj = { ...base };
 	for (const [key, value] of Object.entries(patch)) {
-		if (value === undefined) continue;
+		if (value === undefined || UNSAFE_OBJ_KEYS.has(key)) continue;
 		out[key] = isObj(value) && isObj(out[key]) ? mergeDeep(out[key] as Obj, value) : value;
 	}
 	return out;
@@ -476,9 +518,13 @@ function checkAllow(settings: Settings, before: Settings | undefined, profile: s
 	return settings;
 }
 
-/** Merges only the patched keys through the checked write. */
-export function mergeSettings(home: string, patch: Settings, profile: string = profileDir()): Settings {
-	return checkedWrite(home, (current) => mergeDeep(current, patch as Obj), profile);
+/** Merges patch (and optional dotted-path unsets) atomically in one checked write. */
+export function mergeSettings(home: string, patch: Settings, profile: string = profileDir(), unsetPaths: readonly string[] = []): Settings {
+	return checkedWrite(home, (current) => {
+		let next = mergeDeep(current, patch as Obj);
+		for (const path of unsetPaths) next = unsetPath(next, path.split("."));
+		return next;
+	}, profile);
 }
 
 function unsetPath(obj: Obj, parts: string[]): Obj {
@@ -566,16 +612,27 @@ function securityKeys(settings: unknown): Record<string, unknown> {
 		"web.search.provider": isObj(settings.web) && isObj(settings.web.search) ? settings.web.search.provider : undefined,
 		"web.allowHosts": isObj(settings.web) ? settings.web.allowHosts : undefined,
 		"web.queryHosts": isObj(settings.web) ? settings.web.queryHosts : undefined,
+		"codemode.enabled": isObj(settings.codemode) ? settings.codemode.enabled : undefined,
+		"codemode.timeoutMs": isObj(settings.codemode) ? settings.codemode.timeoutMs : undefined,
+		"codemode.memoryLimitMb": isObj(settings.codemode) ? settings.codemode.memoryLimitMb : undefined,
+		"codemode.maxToolCalls": isObj(settings.codemode) ? settings.codemode.maxToolCalls : undefined,
 	};
 }
 
-function readIntegrity(home: string): Partial<Record<IntegrityFile, IntegrityRecord>> {
+function readIntegrityRaw(home: string): { present: boolean; corrupt: boolean; record: Partial<Record<IntegrityFile, IntegrityRecord>> } {
+	const path = homePaths(home).integrity;
+	if (!existsSync(path)) return { present: false, corrupt: false, record: {} };
 	try {
-		const raw = readJsonFile(homePaths(home).integrity);
-		return isObj(raw) ? (raw as Partial<Record<IntegrityFile, IntegrityRecord>>) : {};
+		const raw = readJsonFile(path);
+		if (!isObj(raw)) return { present: true, corrupt: true, record: {} };
+		return { present: true, corrupt: false, record: raw as Partial<Record<IntegrityFile, IntegrityRecord>> };
 	} catch {
-		return {};
+		return { present: true, corrupt: true, record: {} };
 	}
+}
+
+export function readIntegrity(home: string): Partial<Record<IntegrityFile, IntegrityRecord>> {
+	return readIntegrityRaw(home).record;
 }
 
 function recordOf(name: IntegrityFile, text: string): IntegrityRecord {
@@ -676,6 +733,10 @@ export const SETTING_FIELDS: readonly SettingField[] = [
 	field("web.search.provider", "enum", "run", { values: ["tinyfish", "exa"] }),
 	field("web.allowHosts", "list", "now", { entry: "host" }),
 	field("web.queryHosts", "list", "now", { entry: "host" }),
+	field("codemode.enabled", "bool", "now"),
+	field("codemode.timeoutMs", "int", "now", { min: 1_000, max: 300_000 }),
+	field("codemode.memoryLimitMb", "int", "now", { min: 16, max: 256 }),
+	field("codemode.maxToolCalls", "int", "now", { min: 1, max: 500 }),
 ];
 
 /** The default of a key, or undefined when it has none (the key then means "not set"). */
@@ -711,17 +772,26 @@ export interface IntegrityReport {
  * treated as unrecorded, not tampered: it is recorded by the caller after the first successful load.
  */
 export function checkIntegrity(home: string): IntegrityReport {
-	const record = readIntegrity(home);
+	const { present: manifestPresent, corrupt: manifestCorrupt, record } = readIntegrityRaw(home);
 	const changes: IntegrityChange[] = [];
+	const existing = FILES.filter((name) => existsSync(fileFor(home, name)));
+	if (manifestCorrupt) {
+		changes.push({ file: "settings", lines: ["config-integrity.json is corrupt or unreadable (fail closed)"] });
+	}
 	for (const name of FILES) {
 		const entry = record[name];
 		const path = fileFor(home, name);
-		if (entry === undefined) continue;
-		const present = existsSync(path);
-		const text = present ? readFileSync(path, "utf8") : "";
-		if (present && sha(text) === entry.sha256) continue;
+		const filePresent = existsSync(path);
+		if (entry === undefined) {
+			if (!manifestPresent && filePresent) {
+				changes.push({ file: name, lines: ["config-integrity.json is missing while config file exists (fail closed)"] });
+			}
+			continue;
+		}
+		const text = filePresent ? readFileSync(path, "utf8") : "";
+		if (filePresent && sha(text) === entry.sha256) continue;
 		const lines: string[] = [];
-		if (!present) lines.push("file was removed");
+		if (!filePresent) lines.push("file was removed");
 		else if (name === "settings") {
 			let now: Record<string, unknown> = {};
 			try { now = securityKeys(JSON.parse(text.replace(/^\u{FEFF}/u, ""))); } catch { lines.push("file no longer parses as JSON"); }
@@ -730,12 +800,30 @@ export function checkIntegrity(home: string): IntegrityReport {
 		} else lines.push("content changed");
 		changes.push({ file: name, lines });
 	}
-	return { tampered: changes.length > 0, changes };
+	const fsmRes = transitionConfigIntegrity(initialConfigIntegrityState(), {
+		type: "startup_verify",
+		manifestPresent,
+		manifestCorrupt,
+		existingFileCount: existing.length,
+		mismatches: changes.length,
+	});
+	return { tampered: !fsmRes.ok || changes.length > 0, changes };
 }
 
 /** The changes as text, one block per file. */
 export function describeIntegrity(report: IntegrityReport): string {
 	return report.changes.map((change) => `${change.file}:\n${change.lines.map((line) => `  ${line}`).join("\n")}`).join("\n");
+}
+
+export function hashIntegrityFiles(home: string): string {
+	const h = createHash("sha256");
+	for (const name of FILES) {
+		const path = fileFor(home, name);
+		h.update(`${name}:`);
+		if (existsSync(path)) h.update(readFileSync(path, "utf8"));
+		h.update("\0");
+	}
+	return h.digest("hex");
 }
 
 /**
@@ -752,11 +840,11 @@ export function reloadChanges(home: string): IntegrityReport {
 	return { tampered: report.changes.length > 0, changes: report.changes };
 }
 
-/** Record files that exist but have no record yet (first run, or a hand-written settings.json). */
+/** Record files on first-ever startup only when no integrity manifest exists yet; once initialized, newly appearing files require user confirmation. */
 export function recordUnrecorded(home: string): void {
-	const record = readIntegrity(home);
-	const missing = FILES.filter((name) => record[name] === undefined && existsSync(fileFor(home, name)));
-	if (missing.length > 0) recordIntegrity(home, missing);
+	if (existsSync(homePaths(home).integrity)) return;
+	const existing = FILES.filter((name) => existsSync(fileFor(home, name)));
+	if (existing.length > 0) recordIntegrity(home, existing);
 }
 
 /**

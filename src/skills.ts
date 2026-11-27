@@ -1,9 +1,16 @@
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { checkIntegrity, homePaths, readJsonFile, recordIntegrity, writeJsonFile } from "./config.ts";
+import { checkIntegrity, homePaths, readIntegrity, readJsonFile, recordIntegrity, writeJsonFile } from "./config.ts";
 import { defineExtension, section, type Extension } from "./durable.ts";
-import { canonicalize } from "./paths.ts";
+import { canonicalize, isInside } from "./paths.ts";
+import {
+	initialSkillTrustState,
+	skillTrustKey,
+	transitionSkillTrust,
+	type SkillTrustEntry,
+	type SkillTrustState,
+} from "./state/skill-trust-fsm.ts";
 
 // Skills (SKILL.md folders) for the root chat. The index in the prompt lists name, description and folder; the model
 // reads a skill's SKILL.md with the read tool when it needs it. Discovery reads <home>/skills, the profile's agents
@@ -120,24 +127,42 @@ export function parseSkill(text: string): { name: string; description: string } 
 
 /* --- trust ------------------------------------------------------------------------------------------------- */
 
-type Trust = Record<string, { sha256: string; trusted: boolean }>;
+type Trust = Record<string, { sha256: string; trusted: boolean; cwd?: string }>;
 
-/** The recorded answers. A missing, corrupt, wrong-version or hand-edited file counts as empty, which means ask again. */
-function readTrust(home: string): Trust {
+/**
+ * Loads recorded skill trust answers via the SkillTrust FSM.
+ * Fails closed when `skills-trust.json` exists without a valid verified `"skills-trust"` record
+ * in `config-integrity.json` or fails integrity/schema checks.
+ */
+function readTrustState(home: string): SkillTrustState {
+	const trustPath = homePaths(home).skillsTrust;
+	if (!existsSync(trustPath)) {
+		return transitionSkillTrust(initialSkillTrustState(), { type: "load_store", integrityValid: true, entries: {} }).state;
+	}
 	try {
-		if (checkIntegrity(home).changes.some((change) => change.file === "skills-trust")) return {};
-		const raw = readJsonFile(homePaths(home).skillsTrust);
-		if (!isObj(raw) || raw.version !== 1 || !isObj(raw.entries)) return {};
-		const out: Trust = {};
-		for (const [key, entry] of Object.entries(raw.entries)) if (isObj(entry) && typeof entry.sha256 === "string" && typeof entry.trusted === "boolean") out[key] = { sha256: entry.sha256, trusted: entry.trusted };
-		return out;
+		const recorded = readIntegrity(home)["skills-trust"];
+		if (recorded === undefined || checkIntegrity(home).changes.some((change) => change.file === "skills-trust")) {
+			return transitionSkillTrust(initialSkillTrustState(), { type: "load_store", integrityValid: false, entries: {} }).state;
+		}
+		const raw = readJsonFile(trustPath);
+		if (!isObj(raw) || raw.version !== 1 || !isObj(raw.entries)) {
+			return transitionSkillTrust(initialSkillTrustState(), { type: "load_store", integrityValid: false, entries: {} }).state;
+		}
+		const entries: Record<string, SkillTrustEntry> = {};
+		for (const [key, entry] of Object.entries(raw.entries)) {
+			if (!isObj(entry) || typeof entry.sha256 !== "string" || typeof entry.trusted !== "boolean") continue;
+			const file = typeof entry.file === "string" ? entry.file : key;
+			const entryCwd = typeof entry.cwd === "string" ? entry.cwd : "";
+			entries[key] = { cwd: entryCwd, file, sha256: entry.sha256, trusted: entry.trusted };
+		}
+		return transitionSkillTrust(initialSkillTrustState(), { type: "load_store", integrityValid: true, entries }).state;
 	} catch {
-		return {};
+		return transitionSkillTrust(initialSkillTrustState(), { type: "load_store", integrityValid: false, entries: {} }).state;
 	}
 }
 
-function writeTrust(home: string, trust: Trust): void {
-	writeJsonFile(homePaths(home).skillsTrust, { version: 1, entries: trust });
+function writeTrust(home: string, entries: Record<string, SkillTrustEntry>): void {
+	writeJsonFile(homePaths(home).skillsTrust, { version: 1, entries });
 	recordIntegrity(home, ["skills-trust"]);
 }
 
@@ -151,11 +176,16 @@ export interface DiscoverOptions {
 	/** True when the file guard lets the read tool open this canonical path. */
 	allow(path: string): boolean;
 	trust: Trust;
+	trustState?: SkillTrustState;
 }
 
 /** Scans the skills folders. Precedence is the order of the folders: home, agents, then the project. A bad skill is skipped with a reason and never throws. */
 export function discover(o: DiscoverOptions): Scan {
 	const scan: Scan = { skills: [], shadowed: [], issues: [], pending: [], declined: [], overflow: [] };
+	if (o.trustState && !o.trustState.integrityValid) {
+		scan.issues.push({ path: homePaths(o.home).skillsTrust, reason: "skills-trust.json failed integrity verification" });
+	}
+	const canonCwd = canonicalize(o.cwd);
 	const places: Array<[string, SkillOrigin]> = [
 		[join(o.home, "skills"), "home"],
 		...(o.profile === undefined ? [] : [[join(o.profile, ".agents", "skills"), "agents"] as [string, SkillOrigin]]),
@@ -178,6 +208,10 @@ export function discover(o: DiscoverOptions): Scan {
 			try {
 				try { if (!statSync(join(place, entry)).isDirectory()) continue; } catch { issue(shownFile, "the entry could not be read"); continue; }
 				const file = canonicalize(shownFile);
+				if (origin === "project" && !isInside(canonCwd, file)) {
+					issue(shownFile, "project skill resolves outside working directory");
+					continue;
+				}
 				if (seen.has(keyOf(file))) continue;
 				seen.add(keyOf(file));
 				// The guard's own test comes before any read, so a SKILL.md linked into a protected place is never opened.
@@ -204,7 +238,14 @@ export function discover(o: DiscoverOptions): Scan {
 		const winner = loaded.get(skill.name);
 		if (winner !== undefined) { scan.shadowed.push({ name: skill.name, file: skill.file, by: winner.file }); continue; }
 		if (skill.origin === "project") {
-			const answer = o.trust[keyOf(skill.file)];
+			if (o.trustState && !o.trustState.integrityValid) {
+				scan.pending.push(skill);
+				continue;
+			}
+			const scopedKey = skillTrustKey(o.cwd, skill.file);
+			const scopedEntry = o.trustState?.entries[scopedKey] ?? o.trust[scopedKey];
+			const fallbackEntry = o.trust[keyOf(skill.file)];
+			const answer = scopedEntry ?? (fallbackEntry && (!fallbackEntry.cwd || fallbackEntry.cwd === canonCwd) ? fallbackEntry : undefined);
 			if (answer?.sha256 !== skill.hash) { scan.pending.push(skill); continue; }
 			if (!answer.trusted) { scan.declined.push(skill); continue; }
 		}
@@ -264,9 +305,11 @@ export interface SkillsDeps {
 }
 
 export function createSkills(deps: SkillsDeps) {
+	let trustState = readTrustState(deps.home);
 	const run = (): Scan => {
 		try {
-			return discover({ ...deps, trust: readTrust(deps.home) });
+			trustState = readTrustState(deps.home);
+			return discover({ ...deps, trust: trustState.entries, trustState });
 		} catch (error) {
 			return { skills: [], shadowed: [], issues: [{ path: deps.home, reason: `skills could not be scanned: ${error instanceof Error ? error.message : String(error)}` }], pending: [], declined: [], overflow: [] };
 		}
@@ -282,9 +325,16 @@ export function createSkills(deps: SkillsDeps) {
 	/** Records one answer for every skill in `found`, then rescans. Returns the line to show. */
 	const answer = (found: readonly Skill[], yes: boolean): string => {
 		try {
-			const trust = readTrust(deps.home);
-			for (const skill of found) trust[keyOf(skill.file)] = { sha256: skill.hash, trusted: yes };
-			writeTrust(deps.home, trust);
+			trustState = readTrustState(deps.home);
+			if (!trustState.integrityValid) {
+				return "project skills not changed: skills-trust.json failed integrity verification; refusing to overwrite tampered trust store";
+			}
+			for (const skill of found) {
+				const res = transitionSkillTrust(trustState, { type: "record_answer", cwd: deps.cwd, file: skill.file, sha256: skill.hash, trusted: yes });
+				if (!res.ok) return `project skills not changed: ${res.reason ?? "refused"}`;
+				trustState = res.state;
+			}
+			writeTrust(deps.home, trustState.entries);
 		} catch (error) {
 			return `project skills not changed: the answer could not be recorded (${error instanceof Error ? error.message : String(error)})`;
 		}
@@ -299,6 +349,10 @@ export function createSkills(deps: SkillsDeps) {
 		text: (): string | undefined => text,
 		/** One question for every new or changed project skill. Undefined when there is nothing to ask. */
 		async review(ask: (question: string) => Promise<boolean>): Promise<string | undefined> {
+			trustState = readTrustState(deps.home);
+			if (!trustState.integrityValid) {
+				return "project skills not changed: skills-trust.json failed integrity verification; refusing to load or overwrite";
+			}
 			const found = scan.pending;
 			if (found.length === 0) return undefined;
 			const list = found.map((skill) => `  ${skill.name}  ${shown(skill.file)}`).join("\n");
