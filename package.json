@@ -39,15 +39,23 @@
     "models.json.example"
   ],
   "engines": {
-    "node": ">=26.5.0"
+    "node": ">=22.19.0"
   },
   "scripts": {
-    "start": "node bin/piroboros.mjs",
+    "dev": "node bin/web.mjs",
+    "start": "node bin/web.mjs",
+    "cli": "node bin/piroboros.mjs",
     "setup": "node bin/piroboros.mjs setup",
+    "lint": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json",
     "build": "tsc -p tsconfig.build.json",
     "prepack": "node -e \"const p=require('./package.json');const f=Object.entries({...p.dependencies,...p.overrides}).filter(([,v])=>String(v).startsWith('file:'));if(f.length){console.error('refusing to pack: file: dependencies: '+f.map(([k])=>k).join(', '));process.exit(1)}\" && node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json && node -e \"require('fs').statSync('dist/main.js')\"",
-    "tune:compactor": "node src/tune/tune.ts"
+    "tune:compactor": "node src/tune/tune.ts",
+    "test": "node --test src/codemode/codemode.test.ts src/state/state-machines.test.ts src/state/phase2-fsm.test.ts src/state/phase3-fsm.test.ts src/audit-layer1.test.ts src/audit-layer2.test.ts src/audit-layer3.test.ts src/audit-layer4.test.ts src/audit-layer5.test.ts src/audit-layer6.test.ts src/tui/appearance.test.ts src/tui/chat-search.test.ts src/tui/framed-rows.test.ts src/tui/highlight.test.ts src/tui/history.test.ts src/web-perf.test.ts src/ws/layers.test.ts src/ws/layers-integrity.test.ts src/memory/vault-integrity.test.ts src/ws/storage-consistency.test.ts src/conclave/wave3-wiring.test.ts src/chat/optchat-audit.test.ts src/conclave/agent-tree.test.ts src/paths-guard.test.ts src/ws/confinement-security.test.ts src/security-text.test.ts src/web-server.test.ts src/web-ui.test.ts src/shell-search.test.ts",
+    "test:fsm": "node --test src/state/state-machines.test.ts src/state/phase2-fsm.test.ts src/state/phase3-fsm.test.ts",
+    "verify:tla": "bash scripts/verify-tla.sh",
+    "smoke:live": "node scripts/smoke-live-cache.ts",
+    "bench": "node --expose-gc benchmarks/bench.ts"
   },
   "dependencies": {
     "@earendil-works/chord": "1.4.0",
@@ -55,6 +63,7 @@
     "@earendil-works/pi-durable": "1.4.0",
     "@ff-labs/fff-node": "0.11.0",
     "ink": "8.0.0",
+    "picocolors": "^1.1.1",
     "react": "19.3.0",
     "string-width": "8.3.0",
     "typebox": "1.3.27"
