@@ -13,6 +13,8 @@ import type { DockerConf } from "./docker.ts";
 export interface WslRun { code: number | null; out: Buffer; err: string; timedOut: boolean }
 export interface WslDeps {
 	systemRoot: string;
+	/** Optional test hook to prepare the `selftest/w.exe` folder without touching a real Windows disk. */
+	ensureSelftest?(selftestDir: string): void;
 	/** One wsl.exe call; `args` is everything after the program. A command passes `stdin` and `onData` (then `out` stays empty). Probes replace it. */
 	run(args: string[], o?: { stdin?: string; timeoutMs?: number; signal?: AbortSignal; onData?: (chunk: Buffer, stream: "stdout" | "stderr") => void }): Promise<WslRun>;
 }
@@ -140,7 +142,12 @@ export async function wslPick(s: { network: boolean; distro?: string }, d: Confi
 	if (win32.isAbsolute(ws) && !/^[A-Za-z]:[\\/]/u.test(ws)) throw new Error(`${ws} is not on a local Windows drive`);
 	const hash = win32.basename(win32.dirname(ws));
 	const selftest = win32.join(d.wsRoot, hash, "selftest");
-	if (!existsSync(win32.join(selftest, "w.exe"))) { mkdirSync(selftest, { recursive: true }); copyFileSync(win32.join(w.systemRoot, "System32", "whoami.exe"), win32.join(selftest, "w.exe")); }
+	if (w.ensureSelftest !== undefined) {
+		w.ensureSelftest(selftest);
+	} else if (!existsSync(win32.join(selftest, "w.exe"))) {
+		mkdirSync(selftest, { recursive: true });
+		copyFileSync(win32.join(w.systemRoot, "System32", "whoami.exe"), win32.join(selftest, "w.exe"));
+	}
 	const system32 = win32.join(w.systemRoot, "System32");
 	const wins = [...new Set([ws, d.wsRoot, d.piroHome, ...d.deny, selftest, system32, ...(p.project === "" ? [] : [p.project])])];
 	const wslRaw = await call(w, who, "translating paths", WSLPATH, wins.map((x) => win32.resolve(x)));

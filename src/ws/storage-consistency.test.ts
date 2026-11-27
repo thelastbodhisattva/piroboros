@@ -343,6 +343,9 @@ test("F-27: Workspaces detects live_caseless on empty/digit-only projects, catch
 				if (failEaccesPath !== undefined && String(p) === failEaccesPath) {
 					throw Object.assign(new Error(`EACCES: cannot open '${p}'`), { code: "EACCES" });
 				}
+				if (failConflictReadPath !== undefined && String(p) === failConflictReadPath) {
+					throw Object.assign(new Error(`EIO: read error on '${p}'`), { code: "EIO" });
+				}
 				return realFs.open(p, flags, mode);
 			},
 			readFile: (async (p: Parameters<Fs["readFile"]>[0], ...rest: unknown[]) => {

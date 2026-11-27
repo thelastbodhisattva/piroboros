@@ -207,92 +207,83 @@ test("F-07: bwrapArgs refuses project and sibling wsRoot PATH entries; wslPick b
 	assert.equal(built.args.includes("/var/wsroot/other-ws/bin"), false, "bwrapArgs must not --ro-bind sibling wsRoot/other-ws/bin");
 
 	// 2. wslPick must NOT pass allowed: () => true (if a Linux PATH symlink targets /mnt/c/Users/test/.ssh or /mnt/c/proj/bin, it must be refused)
-	const root = mkdtempSync(join(tmpdir(), "piro-wsl-f07-"));
-	try {
-		const home = join(root, "home");
-		const wsRoot = join(root, "wsroot");
-		const ws = join(wsRoot, "h", "1");
-		const proj = join(root, "proj");
-		mkdirSync(home, { recursive: true });
-		mkdirSync(ws, { recursive: true });
-		mkdirSync(proj, { recursive: true });
-		mkdirSync(join(wsRoot, "h", "selftest"), { recursive: true });
-		writeFileSync(join(wsRoot, "h", "selftest", "w.exe"), "", "utf8");
+	const home = "C:\\piro-wsl-f07\\home";
+	const wsRoot = "C:\\piro-wsl-f07\\wsroot";
+	const ws = "C:\\piro-wsl-f07\\wsroot\\h\\1";
+	const proj = "C:\\piro-wsl-f07\\proj";
 
-		let observedBwrapArgs: string[] = [];
-		const wslDepsMock: ConfineDeps = {
-			platform: "win32",
-			home,
-			piroHome: join(home, ".piroboros"),
-			wsRoot,
-			deny: [join(home, ".ssh")],
-			allowed: () => true,
-			real: (p) => p,
-			read: () => undefined,
-			which: () => undefined,
-			run: async () => ({ code: 0, out: "" }),
-			wsl: {
-				systemRoot: "C:\\Windows",
-				run: async (args) => {
-					const joined = args.join("\n");
-					if (joined.includes("WSL_DISTRO_NAME")) {
-						return {
-							code: 0,
-							out: Buffer.from("Ubuntu\n1000\n1000\nalice\n/home/alice\n6.6.87-WSL2\n1\nnat\nC: /mnt/c 9p rw\n"),
-							err: "",
-							timedOut: false,
-						};
-					}
-					if (joined.includes("wslpath -a -u")) {
-						const winArgs = args.slice(args.indexOf("sh", args.indexOf("-c")) + 1);
-						return {
-							code: 0,
-							out: Buffer.from(winArgs.map((p) => `/mnt/${p[0]!.toLowerCase()}${p.slice(2).replaceAll("\\", "/")}`).join("\n") + "\n"),
-							err: "",
-							timedOut: false,
-						};
-					}
-					if (joined.includes('printf "\\001S"')) {
-						return {
-							code: 0,
-							out: Buffer.from("\x01S/opt/sneaky-link:/home/alice/.ssh/bin:/usr/bin\0C.UTF-8\0/etc/resolv.conf\x01E"),
-							err: "",
-							timedOut: false,
-						};
-					}
-					if (joined.includes("realpath -e")) {
-						const paths = args.slice(args.indexOf("sh", args.indexOf("-c")) + 1);
-						const mapped = paths.map((p) =>
-							p === "/opt/sneaky-link"
-								? `/mnt/${proj[0]!.toLowerCase()}${proj.slice(2).replaceAll("\\", "/")}/bin`
-								: p,
-						);
-						return { code: 0, out: Buffer.from(mapped.join("\n") + "\n"), err: "", timedOut: false };
-					}
-					if (joined.includes("/usr/bin/bwrap")) {
-						observedBwrapArgs = args;
-						return { code: 0, out: Buffer.from("node v22.0.0\n"), err: "", timedOut: false };
-					}
-					return { code: 0, out: Buffer.from(""), err: "", timedOut: false };
-				},
+	let observedBwrapArgs: string[] = [];
+	const wslDepsMock: ConfineDeps = {
+		platform: "win32",
+		home,
+		piroHome: "C:\\piro-wsl-f07\\home\\.piroboros",
+		wsRoot,
+		deny: ["C:\\piro-wsl-f07\\home\\.ssh"],
+		allowed: () => true,
+		real: (p) => p,
+		read: () => undefined,
+		which: () => undefined,
+		run: async () => ({ code: 0, out: "" }),
+		wsl: {
+			systemRoot: "C:\\Windows",
+			ensureSelftest: () => undefined,
+			run: async (args) => {
+				const joined = args.join("\n");
+				if (joined.includes("WSL_DISTRO_NAME")) {
+					return {
+						code: 0,
+						out: Buffer.from("Ubuntu\n1000\n1000\nalice\n/home/alice\n6.6.87-WSL2\n1\nnat\nC: /mnt/c 9p rw\n"),
+						err: "",
+						timedOut: false,
+					};
+				}
+				if (joined.includes("wslpath -a -u")) {
+					const winArgs = args.slice(args.indexOf("sh", args.indexOf("-c")) + 1);
+					return {
+						code: 0,
+						out: Buffer.from(winArgs.map((p) => `/mnt/${p[0]!.toLowerCase()}${p.slice(2).replaceAll("\\", "/")}`).join("\n") + "\n"),
+						err: "",
+						timedOut: false,
+					};
+				}
+				if (joined.includes('printf "\\001S"')) {
+					return {
+						code: 0,
+						out: Buffer.from("\x01S/opt/sneaky-link:/home/alice/.ssh/bin:/usr/bin\0C.UTF-8\0/etc/resolv.conf\x01E"),
+						err: "",
+						timedOut: false,
+					};
+				}
+				if (joined.includes("realpath -e")) {
+					const paths = args.slice(args.indexOf("sh", args.indexOf("-c")) + 1);
+					const mapped = paths.map((p) =>
+						p === "/opt/sneaky-link"
+							? `/mnt/${proj[0]!.toLowerCase()}${proj.slice(2).replaceAll("\\", "/")}/bin`
+							: p,
+					);
+					return { code: 0, out: Buffer.from(mapped.join("\n") + "\n"), err: "", timedOut: false };
+				}
+				if (joined.includes("/usr/bin/bwrap")) {
+					observedBwrapArgs = args;
+					return { code: 0, out: Buffer.from("node v22.0.0\n"), err: "", timedOut: false };
+				}
+				return { code: 0, out: Buffer.from(""), err: "", timedOut: false };
 			},
-		};
-		const picked = await wslPick({ network: false }, wslDepsMock, ws, { places: [], project: proj, files: 0 });
-		assert.equal(
-			observedBwrapArgs.includes("/home/alice/.ssh/bin") ||
-				picked.confine.wsl!.argv.includes("/home/alice/.ssh/bin"),
-			false,
-			"wslPick must not bind ~/.ssh/bin",
-		);
-		const projBinPosix = `/mnt/${proj[0]!.toLowerCase()}${proj.slice(2).replaceAll("\\", "/")}/bin`;
-		assert.equal(
-			observedBwrapArgs.includes(projBinPosix) || picked.confine.wsl!.argv.includes(projBinPosix),
-			false,
-			"wslPick must not bind symlinked project/bin on /mnt",
-		);
-	} finally {
-		rmSync(root, { recursive: true, force: true });
-	}
+		},
+	};
+	const picked = await wslPick({ network: false }, wslDepsMock, ws, { places: [], project: proj, files: 0 });
+	assert.equal(
+		observedBwrapArgs.includes("/home/alice/.ssh/bin") ||
+			picked.confine.wsl!.argv.includes("/home/alice/.ssh/bin"),
+		false,
+		"wslPick must not bind ~/.ssh/bin",
+	);
+	const projBinPosix = `/mnt/${proj[0]!.toLowerCase()}${proj.slice(2).replaceAll("\\", "/")}/bin`;
+	assert.equal(
+		observedBwrapArgs.includes(projBinPosix) || picked.confine.wsl!.argv.includes(projBinPosix),
+		false,
+		"wslPick must not bind symlinked project/bin on /mnt",
+	);
 
 	// 3. ConfinedShellEnv must fail closed when options.cwd escapes a confined workspace OR upgrade drops confinement
 	const wsEnvRoot = mkdtempSync(join(tmpdir(), "piro-shell-f07-"));

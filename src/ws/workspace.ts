@@ -680,7 +680,9 @@ export class Workspaces {
 		try {
 			fh = await this.fs.open(abs, flags as never);
 		} catch (error) {
-			if (code(error) === "ELOOP") throw new WsRefusal(`${rel} is a symlink inside Workspace`);
+			const errCode = code(error);
+			if (errCode === "ELOOP") throw new WsRefusal(`${rel} is a symlink inside Workspace`);
+			if (errCode !== "EINVAL" && errCode !== "ENOSYS" && errCode !== "ENOTSUP") throw error;
 			fh = await this.fs.open(abs, "r");
 		}
 		try {
@@ -1040,11 +1042,19 @@ export class Workspaces {
 			let over: Buffer | undefined;
 			const c = old.get(p);
 			if (c !== undefined && (c.kind === "content" || c.kind === "add/add") && c.theirs !== null) {
-				const mine = ours === undefined ? undefined : await this.wsReadSafe(row.folder, p).catch(() => undefined);
+				let mine: Buffer | undefined;
+				let mineReadFailed = false;
+				if (ours !== undefined) {
+					try {
+						mine = await this.wsReadSafe(row.folder, p);
+					} catch {
+						mineReadFailed = true;
+					}
+				}
 				const stored = c.ours === null ? undefined : this.cas.get(c.ours);
 				const recorded = this.cas.get(c.theirs);
 				if (mine !== undefined && stored !== undefined && hasBlock(mine.toString("utf8"), row.id)) over = stored;
-				else if (recorded !== undefined) { b = { path: p, hash: c.theirs, object: c.theirs, size: recorded.length, kind: "file" }; rebased.add(p); }
+				else if (!mineReadFailed && recorded !== undefined) { b = { path: p, hash: c.theirs, object: c.theirs, size: recorded.length, kind: "file" }; rebased.add(p); }
 			}
 			todo.push({ path: p, ours, base: b, ...(over === undefined ? {} : { over }) });
 		}
