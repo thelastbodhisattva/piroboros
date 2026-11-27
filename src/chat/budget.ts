@@ -19,21 +19,38 @@ export const STAGE_TRIM = 0.6;
 export const STAGE_ELIDE = 0.85;
 /** Tokens kept free for the answer's framing, as in the context rule. */
 export const RESERVE_TOKENS = 2_000;
+/** Conservative character weight per image block (matching pi-ai's ESTIMATED_IMAGE_CHARS). */
+export const IMAGE_WEIGHT_CHARS = 4_800;
 
-export const trimStub = (chars: number): string => `[output trimmed: ${chars} chars; re-run the tool if needed]`;
-export const elideStub = (chars: number): string => `[output elided to fit context: ${chars} chars; re-run the tool or zoom the latest echo lines]`;
+export const trimStub = (chars: number, images = 0): string =>
+	images > 0
+		? `[output trimmed: ${chars} chars, ${images} image${images === 1 ? "" : "s"}; re-run the tool if needed]`
+		: `[output trimmed: ${chars} chars; re-run the tool if needed]`;
+export const elideStub = (chars: number, images = 0): string =>
+	images > 0
+		? `[output elided to fit context: ${chars} chars, ${images} image${images === 1 ? "" : "s"}; re-run the tool or zoom the latest echo lines]`
+		: `[output elided to fit context: ${chars} chars; re-run the tool or zoom the latest echo lines]`;
 
+const imageCount = (message: ToolResultMessage): number => message.content.reduce((sum, block) => sum + (block.type === "image" ? 1 : 0), 0);
 const textChars = (message: ToolResultMessage): number => message.content.reduce((sum, block) => sum + (block.type === "text" ? block.text.length : 0), 0);
+const contentWeightChars = (message: ToolResultMessage): number =>
+	message.content.reduce((sum, block) => sum + (block.type === "text" ? block.text.length : IMAGE_WEIGHT_CHARS), 0);
 const withText = (message: ToolResultMessage, text: string): ToolResultMessage => ({ ...message, content: [{ type: "text", text }] });
-const isStub = (message: ToolResultMessage): boolean => message.content.length === 1 && message.content[0]!.type === "text" && /^\[output (?:trimmed|elided)/u.test(message.content[0]!.text);
+const isStub = (message: ToolResultMessage): boolean =>
+	message.content.length === 1 &&
+	message.content[0]!.type === "text" &&
+	(
+		/^\[output trimmed: \d+ chars(?:, \d+ images?)?; re-run the tool if needed\]$/u.test(message.content[0]!.text) ||
+		/^\[output elided to fit context: \d+ chars(?:, \d+ images?)?; re-run the tool or zoom the latest echo lines\]$/u.test(message.content[0]!.text)
+	);
 
 /** `limit` is the request's token limit: contextWindow - maxTokens - 2,000. */
-export function applyBudget(messages: readonly Message[], limit: number): readonly Message[] {
+export function applyBudget(messages: readonly Message[], limit: number, extraFixedTokens = 0): readonly Message[] {
 	const first = messages.findIndex((message) => message.role === "user");
 	if (first < 0) return messages;
-	let fixed = 0;
+	let fixed = Math.max(0, extraFixedTokens);
 	for (let k = 0; k <= first; k += 1) fixed += estimateTokens(messages[k]!);
-	const room = limit - fixed;
+	const room = Math.max(0, limit - fixed);
 	let used = 0;
 	// round number of each tool result: the index of the assistant message with tool calls that it answers
 	const roundOf = new Map<number, number>();
@@ -57,16 +74,19 @@ export function applyBudget(messages: readonly Message[], limit: number): readon
 	for (const k of results) {
 		const message = out[k] as ToolResultMessage;
 		if (roundOf.get(k)! > rounds - KEEP_ROUNDS || isStub(message)) continue;
-		if (textChars(message) >= BULKY_CHARS) replace(k, trimStub(textChars(message)));
+		const weight = contentWeightChars(message);
+		if (weight >= BULKY_CHARS) replace(k, trimStub(textChars(message), imageCount(message)));
 	}
 	if (used > STAGE_ELIDE * room) {
 		for (const k of results) {
 			if (used <= STAGE_TRIM * room) break;
 			const message = out[k] as ToolResultMessage;
 			if (roundOf.get(k) === rounds) continue;
-			const chars = textChars(message);
-			if (isStub(message) || chars <= elideStub(chars).length) continue;
-			replace(k, elideStub(chars));
+			const weight = contentWeightChars(message);
+			const imgs = imageCount(message);
+			const stub = elideStub(textChars(message), imgs);
+			if (isStub(message) || (imgs === 0 && weight <= stub.length)) continue;
+			replace(k, stub);
 		}
 	}
 	return out;
@@ -77,7 +97,12 @@ export const budgetHook = hook(GenerationTask, {
 		const ref = (await api.snapshot(AgentDoc, api.conversationId, ctx))?.model;
 		const model = ref === undefined ? undefined : api.models.getModel(ref.provider, ref.modelId);
 		if (model === undefined) return undefined;
-		const messages = applyBudget(request.messages, model.contextWindow - model.maxTokens - RESERVE_TOKENS);
+		const sysChars = (request as { systemPrompt?: unknown }).systemPrompt;
+		const sysLen = typeof sysChars === "string" ? sysChars.length : 0;
+		const toolsRaw = (request as { tools?: unknown }).tools;
+		const toolsLen = Array.isArray(toolsRaw) && toolsRaw.length > 0 ? JSON.stringify(toolsRaw).length : 0;
+		const extraFixed = Math.ceil((sysLen + toolsLen) / 4);
+		const messages = applyBudget(request.messages, model.contextWindow - model.maxTokens - RESERVE_TOKENS, extraFixed);
 		return messages === request.messages ? undefined : { messages };
 	},
 });

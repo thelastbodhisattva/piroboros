@@ -40,7 +40,8 @@ export const lineFirst = (line: Line): number => line[1] * 2 ** line[0];
 export const lineSize = (line: Line): number => 2 ** line[0];
 
 /** The line as the model reads it, newline included. */
-export const lineText = (line: Line): string => `${lineFirst(line)}+${lineSize(line)}|${(line[2] ?? PLACEHOLDER).replace(/\n/gu, " ")}\n`;
+export const lineText = (line: Line): string =>
+	`${lineFirst(line)}+${lineSize(line)}|${(line[2] ?? PLACEHOLDER).replace(/\n/gu, " ").replace(/<(?=\s*\/?\s*(?:chat|turn|plan|input)\b)/giu, "&lt;")}\n`;
 export const lineBytes = (line: Line): number => Buffer.byteLength(lineText(line));
 export const utf8Bytes = (text: string): number => Buffer.byteLength(text);
 

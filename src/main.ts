@@ -51,6 +51,7 @@ export const USAGE = [
 	"  setup                   guided setup",
 	"  --print <message>       send one message, print the answer, and exit",
 	"      --model <p/m>       use this model for this run only",
+	"      --no-codemode       disable the codemode sandbox tool for this run",
 	"  --backup <file>         write a copy of the chat database",
 	"  --help                  show this text",
 	"",
@@ -58,7 +59,7 @@ export const USAGE = [
 	"            4 login required, 5 config files changed outside piroboros, 6 the model failed the turn",
 ].join("\n");
 
-function parse(argv: readonly string[]): { command: "tui" | "setup" | "print" | "backup" | "help"; message?: string; model?: string; file?: string; error?: string } {
+function parse(argv: readonly string[]): { command: "tui" | "setup" | "print" | "backup" | "help"; message?: string; model?: string; noCodemode?: boolean; file?: string; error?: string } {
 	const args = [...argv];
 	let model: string | undefined;
 	const at = args.indexOf("--model");
@@ -66,10 +67,16 @@ function parse(argv: readonly string[]): { command: "tui" | "setup" | "print" | 
 		model = args[at + 1];
 		args.splice(at, 2);
 	}
-	if (args.length === 0) return { command: "tui", model };
+	let noCodemode = false;
+	const noCmAt = args.indexOf("--no-codemode");
+	if (noCmAt >= 0) {
+		noCodemode = true;
+		args.splice(noCmAt, 1);
+	}
+	if (args.length === 0) return { command: "tui", model, ...(noCodemode ? { noCodemode } : {}) };
 	if (args[0] === "--help" || args[0] === "-h") return { command: "help" };
 	if (args[0] === "setup") return { command: "setup" };
-	if (args[0] === "--print") return args[1] === undefined ? { command: "help", error: "--print needs a message" } : { command: "print", message: args.slice(1).join(" "), model };
+	if (args[0] === "--print") return args[1] === undefined ? { command: "help", error: "--print needs a message" } : { command: "print", message: args.slice(1).join(" "), model, ...(noCodemode ? { noCodemode } : {}) };
 	if (args[0] === "--backup") return args[1] === undefined ? { command: "help", error: "--backup needs a file path" } : { command: "backup", file: args[1] };
 	return { command: "help", error: `unknown argument: ${args[0]}` };
 }
@@ -215,7 +222,7 @@ export async function main(argv: readonly string[], deps: MainDeps = {}): Promis
 			if (!isModelRef(ref)) { err('piroboros: the model must be written as "provider/model"\n'); return EXIT.requirement; }
 			if (resolveModel(models, ref) === undefined) { err(`piroboros: unknown model ${ref}\n`); return EXIT.requirement; }
 			if (!(await hasAuth(models, splitModelRef(ref).provider))) { err("piroboros: login required: piroboros setup or /login <id>\n"); return EXIT.login; }
-			const rt = await openRuntime({ home, models, customProviders: custom, cwd: deps.cwd, profile: deps.profile, env, main: ref, storage: deps.storage, onReport: (m) => err(`piroboros: ${m}\n`) });
+			const rt = await openRuntime({ home, models, customProviders: custom, cwd: deps.cwd, profile: deps.profile, env, main: ref, ...(parsed.noCodemode ? { noCodemode: true } : {}), storage: deps.storage, onReport: (m) => err(`piroboros: ${m}\n`) });
 			// No terminal to ask: project skills that were never answered stay out, and nothing is recorded.
 			const unanswered = rt.skills.state().pending.length;
 			if (unanswered > 0) err(`piroboros: ${unanswered} project skills not loaded (no terminal to ask)\n`);
@@ -263,7 +270,7 @@ export async function main(argv: readonly string[], deps: MainDeps = {}): Promis
 			if (result.status === "cancelled") return EXIT.failure;
 		}
 		const bus = createStatusBus();
-		const rt = await openRuntime({ home, models, customProviders: custom, cwd: deps.cwd, profile: deps.profile, env, ...(parsed.model === undefined ? {} : { main: parsed.model }), onStatus: (s) => bus.set(s), onRestore: (text) => bus.restore(text), onReport: (m) => bus.set({ kind: "error", message: m }) });
+		const rt = await openRuntime({ home, models, customProviders: custom, cwd: deps.cwd, profile: deps.profile, env, ...(parsed.model === undefined ? {} : { main: parsed.model }), ...(parsed.noCodemode ? { noCodemode: true } : {}), onStatus: (s) => bus.set(s), onRestore: (text) => bus.restore(text), onReport: (m) => bus.set({ kind: "error", message: m }) });
 		let resetTheme: (() => void) | undefined;
 		try {
 			const banners: string[] = [];

@@ -1,9 +1,27 @@
 import { ctx, defineDoc, type HarnessType, type Tx } from "../durable.ts";
+import { SegmentedLruCache } from "../web-perf.ts";
 import { NodeDoc, nodeKey } from "./log.ts";
 import { advanceTo, cloneView, emptyView, VIEW_MAX, VIEW_TARGET, type CompactorLabel, type Line, type Nodes, type ViewState } from "./view.ts";
 
 // View and turn-state documents, and the glue between the pure view rules and the store. Nodes are read by
 // snapshot outside a commit and never probed with tx.doc, which would create an absent node.
+
+/** Max built NodeDoc texts cached per harness instance (~4,096 × <=512B ≈ <=2 MiB worst-case). */
+export const NODE_TEXT_CACHE_MAX = 4_096;
+const harnessNodeTextCaches = new WeakMap<object, SegmentedLruCache<string, string>>();
+
+/** Return the bounded per-harness SLRU cache of strictly immutable built NodeDoc texts. */
+export function getNodeTextCache(harness: object): SegmentedLruCache<string, string> {
+	let cache = harnessNodeTextCaches.get(harness);
+	if (cache === undefined) {
+		cache = new SegmentedLruCache<string, string>(NODE_TEXT_CACHE_MAX, {
+			name: "chat.nodeTextCache",
+			file: "src/chat/tree.ts",
+		});
+		harnessNodeTextCaches.set(harness, cache);
+	}
+	return cache;
+}
 
 type ViewValue = { lines: Line[]; bytes: number; T: number; shrinking: boolean; batchSeq: number };
 
@@ -57,9 +75,13 @@ export const toViewState = (doc: Readonly<ViewState> | undefined): ViewState => 
  * Compute the view after advancing to `T` messages. The pure rules call `get` synchronously, so nodes are loaded
  * in rounds: a run that asks for a node it does not have records the key, the keys are read by snapshot, and the
  * run repeats until it asks for nothing new. Only the last run, which saw every node it needed, is returned.
+ * Built NodeDoc texts are immutable once written, so they are reused via the bounded per-harness SLRU cache;
+ * absent/unbuilt nodes are tracked only per-call and never cached across calls.
  */
-export async function planAdvance(harness: Pick<HarnessType, "snapshot">, current: Readonly<ViewState> | undefined, T: number, max = VIEW_MAX, target = VIEW_TARGET, extra?: (view: ViewState, nodes: Nodes) => void, unbuilt?: (level: number, index: number) => boolean): Promise<ViewState> {
-	const cache = new Map<string, string | null>();
+export async function planAdvance(harness: Pick<HarnessType, "snapshot">, current: Readonly<ViewState> | undefined, T: number, max = VIEW_MAX, target = VIEW_TARGET, extra?: (view: ViewState, nodes: Nodes) => void, unbuilt?: (level: number, index: number) => boolean, signal?: AbortSignal): Promise<ViewState> {
+	const sharedBuilt = getNodeTextCache(harness);
+	const localBuilt = new Map<string, string>();
+	const absentInCall = new Set<string>();
 	const missing = new Set<string>();
 	const nodes: Nodes = {
 		get(level, index) {
@@ -67,18 +89,35 @@ export async function planAdvance(harness: Pick<HarnessType, "snapshot">, curren
 			// so every pass would pay a lookup for each of them.
 			if (unbuilt?.(level, index) === true) return undefined;
 			const key = nodeKey(level, index);
-			const hit = cache.get(key);
+			if (absentInCall.has(key)) return undefined;
+			const localHit = localBuilt.get(key);
+			if (localHit !== undefined) return localHit;
+			const hit = sharedBuilt.get(key);
 			if (hit === undefined) missing.add(key);
-			return hit ?? undefined;
+			else localBuilt.set(key, hit);
+			return hit;
 		},
 	};
-	for (;;) {
+	const maxRounds = Math.max(10_000, Math.max(0, T) * 8);
+	for (let round = 0; ; round += 1) {
+		signal?.throwIfAborted();
+		if (round > maxRounds) {
+			throw new Error(`planAdvance aborted after ${maxRounds} rounds without convergence (T=${T})`);
+		}
 		missing.clear();
 		const next = toViewState(current);
 		advanceTo(next, T, nodes, max, target);
 		extra?.(next, nodes);
 		if (missing.size === 0) return next;
-		for (const key of missing) cache.set(key, (await harness.snapshot(NodeDoc, key, ctx))?.text ?? null);
+		for (const key of missing) {
+			signal?.throwIfAborted();
+			const text = (await harness.snapshot(NodeDoc, key, ctx))?.text;
+			if (text === undefined) absentInCall.add(key);
+			else {
+				localBuilt.set(key, text);
+				sharedBuilt.set(key, text);
+			}
+		}
 	}
 }
 

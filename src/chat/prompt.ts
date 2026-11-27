@@ -96,18 +96,21 @@ told the line is too long, shorten it. Non-ASCII characters cost 2-4 bytes.`;
 /** The length the model is shown for a line: 400 dashes, since models cannot count bytes. The hard limit is 512. */
 export const RULER = "-".repeat(400);
 
+export const neutralizeXmlTags = (text: string): string =>
+	text.replace(/<(?=\s*\/?\s*(?:input|chat|turn|plan)\b)/giu, "&lt;");
+
 export const compactMessageTask = (id: number, kind: string, text: string): string =>
-	`Compaction: compress message ${id} into one line of at most 400 bytes\n(about 55 words), the length of this ruler:\n${RULER}\n<input>\n${kind}: ${text}\n</input>`;
+	`Compaction: compress message ${id} into one line of at most 400 bytes\n(about 55 words), the length of this ruler:\n${RULER}\n<input>\n${neutralizeXmlTags(kind)}: ${neutralizeXmlTags(text)}\n</input>`;
 
 export const compactMergeTask = (a: string, b: string, id: number, end: number, lineA: string, lineB: string): string =>
-	`Compaction: merge lines ${a} and ${b}, adjacent, into one line of at most\n400 bytes (about 55 words), the length of this ruler:\n${RULER}\n<chat> may hold their messages, ${id} to ${end}, in more detail: take details\nof them from there too.\n<input>\n${lineA}\n${lineB}\n</input>\n${MERGE_CORRECTION}`;
+	`Compaction: merge lines ${a} and ${b}, adjacent, into one line of at most\n400 bytes (about 55 words), the length of this ruler:\n${RULER}\n<chat> may hold their messages, ${id} to ${end}, in more detail: take details\nof them from there too.\n<input>\n${neutralizeXmlTags(lineA)}\n${neutralizeXmlTags(lineB)}\n</input>\n${MERGE_CORRECTION}`;
 
 /** Kept by the P12 tuning run (src/tune): corrections survived merges 58% of the time with it, 4% without, on held-out chats. */
 export const MERGE_CORRECTION = "When the later line corrects or retracts the earlier one, write it as: was X, now Y (replaced).";
 
 /** Sent in the same conversation when a reply is over the limit; `cut` is the first 512 bytes of that reply. */
 export const tooLongRetry = (bytes: number, cut: string): string =>
-	`Too long: your line is ${bytes} bytes, over the 512-byte limit. Write\nthe whole line again for the same <input>, cutting just enough of the\nleast valuable items to fit before this cut:\n${cut}| ← LIMIT`;
+	`Too long: your line is ${bytes} bytes, over the 512-byte limit. Write\nthe whole line again for the same <input>, cutting just enough of the\nleast valuable items to fit before this cut:\n${neutralizeXmlTags(cut)}| ← LIMIT`;
 
 /**
  * Static text for every conversation that selects `viewtools` (D11, D12). The root also carries the full

@@ -92,9 +92,13 @@ export type Queue = {
 	usage: { calls: number; input: number; output: number; cacheRead: number; cacheWrite: number };
 	/** The last failure, already scrubbed and cut short. */
 	lastError: string | null;
+	/** Per-node failure count across retry waves (bounded by MAX_NODE_FAILURES; deleted on completion or tombstone). */
+	failCounts?: Record<string, number>;
+	/** Count of poison-pill nodes settled via deterministic tombstone fallback after MAX_NODE_FAILURES. */
+	tombstoned?: number;
 };
 
-export const emptyQueue = (): Queue => ({ leaves: [], merges: [], running: [], failed: [], completed: [], seenT: 0, cviewBatch: 0, built: 0, retries: 0, busy: 0, streak: 0, usage: { calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, lastError: null });
+export const emptyQueue = (): Queue => ({ leaves: [], merges: [], running: [], failed: [], completed: [], seenT: 0, cviewBatch: 0, built: 0, retries: 0, busy: 0, streak: 0, usage: { calls: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, lastError: null, failCounts: {}, tombstoned: 0 });
 
 export const QueueDoc = defineDoc<Queue>({
 	scope: "session",
@@ -107,7 +111,9 @@ export const QueueDoc = defineDoc<Queue>({
 
 /** The text cut to at most `max` UTF-8 bytes, never inside a character. */
 export function clipBytes(text: string, max: number): string {
+	if (max <= 0) return "";
 	if (utf8Bytes(text) <= max) return text;
+	if (max <= 3) return Buffer.from(text).subarray(0, max).toString("utf8").replace(/\uFFFD+$/u, "");
 	return Buffer.from(text).subarray(0, max - 3).toString("utf8").replace(/�+$/u, "") + "...";
 }
 
@@ -159,6 +165,9 @@ export interface Mapped {
 	kind: Kind;
 	text: string;
 }
+
+/** F3: added after the reports of a turn that holds no user item, so the model knows the guard's rule before it calls a tool. */
+export const REPORT_ONLY_NOTE = "[piroboros] This turn holds only member reports, so writes and commands are blocked until the user replies. Summarize the reports for the user and say what they can do next: /conclave approve hands a reviewed plan to Vesperia, and any reply from the user lifts the block.";
 
 export const EXCLUDED_STOP = new Set(["aborted", "error", "deferred"]);
 const normalize = (text: string): string => text.replace(/\r\n?/gu, "\n");
@@ -229,7 +238,9 @@ export function mapEntry(entry: EntryRecord, state: MapState, onAlarm?: (text: s
 			for (const block of blocks()) {
 				if (block.type === "text") {
 					if ((block.text ?? "") === "") { k += 1; continue; }
-					push(entry.kind === "pi.user" ? (state.marker?.[k] as Kind | undefined) ?? "user" : "user", block.text ?? "");
+					const rawKind = entry.kind === "pi.user" ? (state.marker?.[k] as Kind | undefined) ?? "user" : "user";
+					const mappedKind: Kind = entry.kind === "pi.user" && block.text === REPORT_ONLY_NOTE ? "note" : rawKind;
+					push(mappedKind, block.text ?? "");
 					k += 1;
 				} else {
 					const text = blockText(block);

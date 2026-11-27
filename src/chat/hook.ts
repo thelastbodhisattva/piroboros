@@ -19,9 +19,15 @@ export function formatDate(ms: number): string {
 	return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())} UTC${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
 }
 
-export const turnBlock = (turn: Pick<TurnState, "at" | "cwd">): string => `<turn>${formatDate(turn.at)}; cwd: ${turn.cwd}</turn>`;
+export const turnBlock = (turn: Pick<TurnState, "at" | "cwd">): string =>
+	`<turn>${formatDate(turn.at)}; cwd: ${turn.cwd.replace(/<(?=\s*\/?\s*(?:turn|chat|plan|input)\b)/giu, "&lt;")}</turn>`;
 
-/** Insert the view and the per-turn block into the first user message. Undefined when there is no user message. */
+/**
+ * Insert the view and the per-turn block into the first user message. Undefined when there is no user message.
+ * To keep the prompt prefix byte-immutable across multi-step tool turns when `plan` changes mid-turn,
+ * `<plan>` is appended after the immutable turn prefix (at the tail of `messages` during multi-step turns,
+ * or after `own` on the initial message) rather than mutating `messages[0]` before prior tool rounds.
+ */
 export function insertView(messages: readonly Message[], lines: readonly Line[], turn: TurnState | undefined, plan: readonly PlanItem[] = []): readonly Message[] | undefined {
 	const at = messages.findIndex((message) => message.role === "user");
 	if (at < 0) return undefined;
@@ -29,9 +35,25 @@ export function insertView(messages: readonly Message[], lines: readonly Line[],
 	const rendered = renderLines(lines, turn?.windowStart ?? 0, turn?.compactor ?? "configured");
 	const text = (value: string): TextContent => ({ type: "text", text: value });
 	const own = typeof first.content === "string" ? [text(first.content)] : first.content;
-	const content = [...viewBlocks(rendered).map(text), ...(turn === undefined ? [] : [text(turnBlock(turn))]), ...(plan.length === 0 ? [] : [text(planBlock(plan))]), ...own];
+	const multiStep = messages.length > at + 1;
+	const content = [
+		...viewBlocks(rendered).map(text),
+		...(turn === undefined ? [] : [text(turnBlock(turn))]),
+		...own,
+		...(!multiStep && plan.length > 0 ? [text(planBlock(plan))] : []),
+	];
 	const out = messages.slice();
 	out[at] = { ...first, content };
+	if (multiStep && plan.length > 0) {
+		const planText = text(planBlock(plan));
+		const last = out[out.length - 1];
+		if (last !== undefined && last.role === "user") {
+			const lastContent = typeof last.content === "string" ? [text(last.content)] : last.content;
+			out[out.length - 1] = { ...last, content: [...lastContent, planText] } as Message;
+		} else {
+			out.push({ role: "user", content: [planText], timestamp: turn?.at ?? first.timestamp ?? 0 } as Message);
+		}
+	}
 	return out;
 }
 

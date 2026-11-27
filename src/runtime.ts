@@ -1,10 +1,12 @@
 import { readFileSync } from "node:fs";
 import { FileCredentialStore } from "./auth.ts";
 import { createBase } from "./base.ts";
+import { createCodemodeExtension, type CodemodeController } from "./codemode/index.ts";
 import {
-	checkIntegrity, compactorStatus, describeIntegrity, ensureHome, getDeviceId, homePaths, isModelRef, profileDir, mergeSettings, readSettings, recordIntegrity, recordUnrecorded, reloadChanges, splitModelRef, unsetSettings, withDefaults,
+	checkIntegrity, compactorStatus, describeIntegrity, ensureHome, getDeviceId, hashIntegrityFiles, homePaths, isModelRef, profileDir, mergeSettings, readSettings, recordIntegrity, recordUnrecorded, reloadChanges, splitModelRef, unsetSettings, withDefaults,
 	type HomePaths, type IntegrityReport, type Settings, type SettingsChange,
 } from "./config.ts";
+import { initialConfigIntegrityState, transitionConfigIntegrity } from "./state/config-integrity-fsm.ts";
 import type { SetupEnv } from "./setup.ts";
 import { configure, createRegistry, ctx, defineExtension, onSessionFailed, openHarness, parkedTasks, ROOT, SessionFailed, type Conversation, type Extension, type HarnessType, type ReportInfo, type Storage, type ToolExecutionApi } from "./durable.ts";
 import { openTelemetry, type Telemetry } from "./telemetry.ts";
@@ -17,6 +19,7 @@ import { createSearch, type Search, type SearchDeps } from "./search.ts";
 import { ConfinedShellEnv } from "./ws/confine.ts";
 import { findBash } from "./shell.ts";
 import { Workspaces, type WsOptions } from "./ws/workspace.ts";
+import { LayerStore } from "./ws/layers.ts";
 import { isInside, canonicalize } from "./paths.ts";
 import { join } from "node:path";
 import { createSkills, type Skills } from "./skills.ts";
@@ -33,6 +36,9 @@ import { Conclave, ConclaveDoc, MemberWatch, feedWatch, type ConclaveDeps } from
 import { createWeb, createWebSearch, searchKey, type SearchProvider, type WebDeps } from "./web.ts";
 import { ThinkingState } from "./tui/thinking/state.ts";
 import type { ThinkingStepsMode } from "./tui/thinking/types.ts";
+import { AgentTreeController, canonicalizeBranchKey } from "./state/agent-tree-fsm.ts";
+import { SingleFlightPrefixGate } from "./chat/prefix-gate.ts";
+import { bindZoomAgentTree } from "./chat/tools.ts";
 
 // Composition root: the credential store, models, guard, harness, root conversation and turn loop.
 
@@ -54,6 +60,8 @@ export interface RuntimeOptions {
 	profile?: string;
 	/** Use this model for this run only; nothing is written. */
 	main?: string;
+	/** Disable the codemode tool for this run only (--no-codemode). */
+	noCodemode?: boolean;
 	/** Start the turn loop (default true). Restart tests open without it. */
 	autostart?: boolean;
 	pipeline?: () => Promise<PipelineState | undefined>;
@@ -94,10 +102,16 @@ export interface Runtime {
 	guard: Guard;
 	/** Vesperia's Workspaces and their store. */
 	workspaces: Workspaces;
+	/** Lightweight LayerFS-inspired checkpoints, branches, diffs, rewind and 3-way merge. */
+	layers: LayerStore;
 	/** /conclave: start, approve, cancel, status. */
 	conclave: Conclave;
+	/** Single-Writer Hierarchical Agent Tree FSM controller (depth, fan-out, leases, abort & zoom traces). */
+	agentTree: AgentTreeController;
 	/** find and grep; the fff index is destroyed by close(). */
 	search: Search;
+	/** Independent Piroboros Codemode sandbox & tool controller. */
+	codemode: CodemodeController;
 	/** The skills index, the project trust question and /reload's rescan. */
 	skills: Skills;
 	/** The akashic store, the vault mirror and the briefing sources. Closed by close(). */
@@ -167,10 +181,13 @@ export async function openRuntime(options: RuntimeOptions): Promise<Runtime> {
 		write: (value) => { applySettings(value === "clear" ? { unset: "tui.thinkingSteps" } : { set: { tui: { thinkingSteps: value } } }); },
 	});
 	const PLANNING_NOTE = "planning applies at the next start, because the tool list stays fixed while piroboros runs";
+	let settingsEpoch = 0;
+	let configFsm = initialConfigIntegrityState();
 	// Throws on a refused or invalid write. `planningOn` and `loop` are set by the time a chat command calls this.
 	const applySettings = (change: SettingsChange): string | undefined => {
 		const profile = options.profile ?? profileDir();
 		settings = "unset" in change ? unsetSettings(options.home, change.unset, profile) : mergeSettings(options.home, change.set, profile);
+		settingsEpoch += 1;
 		// A new global thinking-steps value replaces the session choice, so it shows at once.
 		if ("unset" in change ? change.unset === "tui.thinkingSteps" : change.set.tui?.thinkingSteps !== undefined) thinking.clearSession();
 		loop.wake();
@@ -203,132 +220,171 @@ export async function openRuntime(options: RuntimeOptions): Promise<Runtime> {
 		home: options.home, guard: guardConfig, notice, ...options.workspace,
 		settings: () => { const w = withDefaults(settings).workspace; return { enabled: w.enabled, nested: w.nested, confine: w.confine, network: w.network, wslDistro: w.wsl?.distro, dockerImage: w.docker?.image }; },
 	});
-	// F7: liveness comes from the pipeline task through the harness (isTaskLive). F3: the turn's origin is read from the turn state.
-	const guard = createGuard({
-		config: guardConfig,
-		workspace: { has: (c) => workspaces.has(c), after: (c, t, p, cwd) => workspaces.after(c, t, p, cwd), ceiling: (cwd) => workspaces.ceilingFor(cwd) },
-		pipeline: options.pipeline ?? (() => conclave.pipelineState()),
-		reportOnly: async () => (await harness.snapshot(TurnStateDoc, ctx))?.reportOnly === true,
-		warn: (message) => options.onStatus?.({ kind: "notice", message }),
+	const layers = new LayerStore({ cas: workspaces.cas, guard: guardConfig, workspaces });
+	const agentTree = new AgentTreeController({
+		traceFile: options.persistent === false ? undefined : join(options.home, "agent-traces.json"),
 	});
-	checkAllowEntries(guardConfig());
-	const search = createSearch({ home: options.home, guard: guardConfig, inWorkspace: (cwd) => { try { return isInside(join(workspaces.wsRoot, workspaces.hash), canonicalize(cwd)); } catch { return false; } }, ...(options.search ?? {}) });
-	const base: Extension = createBase([...guard.tools(), ...search.tools]);
-	// Skills are scanned once here and again on /reload. A skill file is opened only if the guard would let the read tool open it.
-	// Under node --test without an explicit profile the real profile is never scanned (tests must not read the user's own skills).
-	const skillsProfile = options.profile ?? (process.env.NODE_TEST_CONTEXT !== undefined || process.env.PIROBOROS_TEST === "1" ? undefined : profileDir());
-	const skills = createSkills({ home: options.home, profile: skillsProfile, cwd, allow: (path) => checkRead(path, cwd, guardConfig()).allowed });
-	// Memory: the store and vault under ${home}/akashic, briefing traces under ${home}/mnemosia. The tools tell the
-	// callers apart through the Conclave doc (a member's role) and the turn state (a report-only turn, F3).
-	const memory = new MemoryHost({ home: options.home, warn: (message) => options.onStatus?.({ kind: "notice", message }), runner: options.vaultRunner });
-	const caller = async (api: ToolExecutionApi) => {
-		const conversation = api.conversationId as number;
-		const members = (await api.snapshot(ConclaveDoc, ctx))?.runs ?? {};
-		const role = Object.entries(members).find(([, id]) => id === conversation)?.[0] ?? "root";
-		// Vesperia's records wait for /akashic accept, like writes made in a report-only turn.
-		const reportOnly = role === "vesperia" || (conversation === (ROOT as number) && (await api.snapshot(TurnStateDoc, ctx))?.reportOnly === true);
-		// A cwd (or explicit project) inside a Workspace folder is the live project it copies.
-		const there = (await api.agent(ctx)).cwd ?? cwd;
-		return { role, cwd: workspaces.projectOf(there) ?? there, reportOnly, project: (path: string) => workspaces.projectOf(path) ?? path };
-	};
-	const mnemosia = createMnemosiaTools(memory.foundations, caller);
-	// Tools only, no hooks and no sections, so where it sits changes the order of the tool list and nothing else.
-	const memoryExtension: Extension = defineExtension({ name: "memory", tools: [createAkashicTool(memory, caller), mnemosia.brief, mnemosia.feedback] });
-	// H3: the hook names the reason and asks for the stop; the abort runs unawaited, because it waits for the
-	// round that is still finishing. The turn loop takes the reason when the aborted run settles.
-	let stopReason: string | undefined;
-	// A Conclave member that gets stuck is aborted the same way; the pipeline finds the stop in the member's entries and posts FAILED (stuck).
-	const stopRun = (id: number, message: string): void => {
-		if (id === (ROOT as number)) stopReason = message;
-		void harness.conversation(id as never, ctx).then((conversation) => conversation?.abort(ctx)).catch((error: unknown) => { if (id === (ROOT as number)) stopReason = undefined; report(reportMessage(error)); });
-	};
-	const stuck = createStuck(stopRun);
-	const readInstructions = (): string | undefined => {
-		try {
-			const text = readFileSync(paths.instructions, "utf8").replace(/^\u{FEFF}/u, "").trim();
-			return text === "" ? undefined : text;
-		} catch {
-			return undefined;
-		}
-	};
-	const compactor = new Compactor({ settings: effective, models, authPath: paths.auth, env: options.env ?? process.env, instructions: readInstructions, ...(options.compactorBackoffMs === undefined ? {} : { backoffMs: options.compactorBackoffMs }), ...(options.compactorTimeoutMs === undefined ? {} : { requestTimeoutMs: options.compactorTimeoutMs }) });
-	// The learner reads the chat and the skills, and writes memories as QUARANTINED; its task lives in the registry only.
-	const learner = new Learner({ home: options.home, cwd, settings: effective, models, compactor, memory, skills, notice: (message) => options.onStatus?.({ kind: "notice", message }), ...options.learn });
-	const registry = createRegistry();
-	// web_fetch lives in its own extension, which the root never selects. The tool also checks the caller's seat and web.enabled itself.
-	const webKey = (provider: SearchProvider): string | undefined => searchKey(provider, paths.auth, options.env ?? process.env);
-	// The URLs a Vaelia run may open at the start: the task and the reports posted before her seat (the chat view is not used).
-	const webSeed = async (api: ToolExecutionApi): Promise<string[]> => {
-		const doc = await api.snapshot(ConclaveDoc, ctx);
-		return doc === undefined ? [] : [doc.task, ...doc.review.reports.map((report) => report.text)];
-	};
-	const webDeps: WebDeps = { caller, seed: webSeed, settings: () => withDefaults(settings).web, scrub: () => compactor.scrubFor(true), searchKey: webKey, ...options.web };
-	const webExtension: Extension = defineExtension({
-		name: "web",
-		tools: [createWeb(webDeps), createWebSearch(webDeps)],
-	});
-	const conclave = new Conclave({
-		settings: effective,
-		models,
-		registry,
-		cwd,
-		...options.conclave,
-		scrub: () => compactor.scrubFor(false),
-		webKey,
-		onNotice: (message) => options.onStatus?.({ kind: "notice", message }),
-		onVesperia: (run) => { ensureRun(options.home, run); },
-		workspaces,
-	});
-	// The compactor and conclave extensions carry only their tasks, which any conversation's tasks resolve by name.
-	for (const extension of [guard.extension, base, viewtools, planning, memoryExtension, webExtension, stuck, chat, skills.extension, budget, compactor.extension, learner.extension, conclave.extension]) registry.install(extension);
-	// D12: the root selects the chat extensions explicitly, and the budget extension is last everywhere. The plan
-	// tool is part of the selection unless settings.planning is false; that is read at start, so the tool list
-	// stays the same for the life of the process. The memory extension follows the other tool extensions: it has
-	// no hooks and no sections, so its place only orders the tool list, and stuck, chat and budget keep theirs.
-	// The skills section is the last static section: after chat, before budget. It renders nothing without skills.
-	const planningOn = withDefaults(settings).planning;
-	const rootExtensions = [guard.extension, base, viewtools, ...(planningOn ? [planning] : []), memoryExtension, stuck, chat, skills.extension, budget];
-
-	// Merge records a crash left are rolled back or finished before the scheduler can replay any run (the home lock is held).
-	for (const line of await workspaces.recover().catch((error: unknown) => [`workspace recovery: ${reportMessage(error)}`])) notice(line);
-	// A failure to open the store turns telemetry off, visibly; the run goes on without it.
+	const prefixGate = new SingleFlightPrefixGate({ name: "conclave.prefixWarmGate" });
+	const unbindZoom = bindZoomAgentTree(agentTree);
 	let telemetry: Telemetry | undefined;
-	if (withDefaults(settings).telemetry) {
-		try { telemetry = await openTelemetry(paths.telemetry); } catch (error) { report(`telemetry off: ${reportMessage(error)}`); }
-	}
-	const harness = await openHarness({
-		path: options.persistent === false ? undefined : paths.chat,
-		storage: options.storage,
-		telemetry: telemetry?.recorder,
-		models,
-		identity: { attribution: null },
-		registry,
-		settings: {
-			extensions: [guard.extension, base, viewtools, budget], steeringMode: "all", followUpMode: "all", compaction: { enabled: false, backgroundTokens: 0 },
-			// A getter: pi-durable reads it at every request, so /reload applies a changed cacheRetention at the next turn.
-			get stream() { return { cacheRetention: withDefaults(effective()).cacheRetention }; },
-		},
-		env: (cwd) => new ConfinedShellEnv({ cwd: cwd ?? process.cwd(), shellPath: findBash() }, (c) => workspaces.shellFor(c)),
-		onReport: (error, info) => { if (info.type !== "task_parked") report(reportMessage(error, info)); },
-	}).catch(async (error: unknown) => {
-		await telemetry?.close().catch(() => undefined);
-		memory.close();
-		throw error;
-	});
-	// The session starts closing the moment storage throws, before the failing call's error reaches its caller.
-	harness.subscribeClose(() => { failed = true; });
-	onSessionFailed(harness, fail);
-	guard.bindHarness(harness);
-	compactor.bind(harness);
-	conclave.bind(harness);
-
-	const agent = (() => {
-		const main = effective().main !== undefined && isModelRef(effective().main as string) ? splitModelRef(effective().main as string) : undefined;
-		return { extensions: rootExtensions, cwd, ...(main ? { model: { provider: main.provider, modelId: main.modelId } } : {}) };
-	})();
-	let root: Conversation;
+	let memory: MemoryHost | undefined;
+	let harness: HarnessType | undefined;
+	let guard!: ReturnType<typeof createGuard>;
+	let search!: ReturnType<typeof createSearch>;
+	let compactor!: Compactor;
+	let learner!: Learner;
+	let conclave!: Conclave;
+	let planningOn = true;
+	let rootExtensions!: Extension[];
+	let root!: Conversation;
+	let mnemosia!: ReturnType<typeof createMnemosiaTools>;
+	let codemode!: ReturnType<typeof createCodemodeExtension>;
+	let skills!: ReturnType<typeof createSkills>;
+	let thinking_ref: unknown;
+	void thinking_ref;
+	let stopReason: string | undefined;
+	let stopRun!: (id: number, message: string) => void;
+	let stuck!: ReturnType<typeof createStuck>;
+	let readInstructions!: () => string | undefined;
 	try {
-		await checkMappingVersion(harness, [guard.extension, base, viewtools, planning, memoryExtension, stuck, chat, skills.extension, budget].map((e) => e.name)); // a stored index from another mapping is never remapped
+		// F7: liveness comes from the pipeline task through the harness (isTaskLive). F3: the turn's origin is read from the turn state.
+		guard = createGuard({
+			config: guardConfig,
+			workspace: { has: (c) => workspaces.has(c), after: (c, t, p, cwd) => workspaces.after(c, t, p, cwd), ceiling: (cwd) => workspaces.ceilingFor(cwd) },
+			pipeline: options.pipeline ?? (() => conclave.pipelineState()),
+			reportOnly: async () => (await harness!.snapshot(TurnStateDoc, ctx))?.reportOnly === true,
+			agentTree,
+			branchKeyFor: (dir) => canonicalizeBranchKey(dir ?? cwd, cwd),
+			skills: () => skills?.state().skills ?? [],
+			warn: (message) => options.onStatus?.({ kind: "notice", message }),
+		});
+		checkAllowEntries(guardConfig());
+		search = createSearch({ home: options.home, guard: guardConfig, inWorkspace: (cwd) => { try { return isInside(join(workspaces.wsRoot, workspaces.hash), canonicalize(cwd)); } catch { return false; } }, ...(options.search ?? {}) });
+		const guardTools = guard.tools();
+		const base: Extension = createBase([...guardTools, ...search.tools]);
+		// Skills are scanned once here and again on /reload. A skill file is opened only if the guard would let the read tool open it.
+		// Under node --test without an explicit profile the real profile is never scanned (tests must not read the user's own skills).
+		const skillsProfile = options.profile ?? (process.env.NODE_TEST_CONTEXT !== undefined || process.env.PIROBOROS_TEST === "1" ? undefined : profileDir());
+		skills = createSkills({ home: options.home, profile: skillsProfile, cwd, allow: (path) => checkRead(path, cwd, guardConfig()).allowed });
+		// Memory: the store and vault under ${home}/akashic, briefing traces under ${home}/mnemosia. The tools tell the
+		// callers apart through the Conclave doc (a member's role) and the turn state (a report-only turn, F3).
+		const memHost = new MemoryHost({ home: options.home, warn: (message) => options.onStatus?.({ kind: "notice", message }), runner: options.vaultRunner });
+		memory = memHost;
+		const caller = async (api: ToolExecutionApi) => {
+			const conversation = api.conversationId as number;
+			const members = (await api.snapshot(ConclaveDoc, ctx))?.runs ?? {};
+			const role = Object.entries(members).find(([, id]) => id === conversation)?.[0] ?? "root";
+			// Vesperia's records wait for /akashic accept, like writes made in a report-only turn.
+			const reportOnly = role === "vesperia" || (conversation === (ROOT as number) && (await api.snapshot(TurnStateDoc, ctx))?.reportOnly === true);
+			// A cwd (or explicit project) inside a Workspace folder is the live project it copies.
+			const there = (await api.agent(ctx)).cwd ?? cwd;
+			return { role, cwd: workspaces.projectOf(there) ?? there, reportOnly, project: (path: string) => workspaces.projectOf(path) ?? path };
+		};
+		mnemosia = createMnemosiaTools(memHost.foundations, caller);
+		const memoryTools = [createAkashicTool(memHost, caller), mnemosia.brief, mnemosia.feedback];
+		// Tools only, no hooks and no sections, so where it sits changes the order of the tool list and nothing else.
+		const memoryExtension: Extension = defineExtension({ name: "memory", tools: memoryTools });
+		codemode = createCodemodeExtension({
+			config: () => {
+				const c = withDefaults(settings).codemode;
+				return { ...c, enabled: options.noCodemode === true ? false : c.enabled };
+			},
+			tools: [...guardTools, ...search.tools, ...(viewtools.tools ?? []), ...memoryTools],
+		});
+		// H3: the hook names the reason and asks for the stop; the abort runs unawaited, because it waits for the
+		// round that is still finishing. The turn loop takes the reason when the aborted run settles.
+		// A Conclave member that gets stuck is aborted the same way; the pipeline finds the stop in the member's entries and posts FAILED (stuck).
+		stopRun = (id: number, message: string): void => {
+			if (id === (ROOT as number)) {
+				stopReason = message;
+				// NoOrphanSubagents: root abort deterministically cancels all active subagents & releases write leases.
+				agentTree.abortRoot(message);
+			}
+			void harness!.conversation(id as never, ctx).then((conversation) => conversation?.abort(ctx)).catch((error: unknown) => { if (id === (ROOT as number)) stopReason = undefined; report(reportMessage(error)); });
+		};
+		stuck = createStuck(stopRun);
+		readInstructions = (): string | undefined => {
+			try {
+				const text = readFileSync(paths.instructions, "utf8").replace(/^\u{FEFF}/u, "").trim();
+				return text === "" ? undefined : text;
+			} catch {
+				return undefined;
+			}
+		};
+		compactor = new Compactor({ settings: effective, models, authPath: paths.auth, env: options.env ?? process.env, instructions: readInstructions, ...(options.compactorBackoffMs === undefined ? {} : { backoffMs: options.compactorBackoffMs }), ...(options.compactorTimeoutMs === undefined ? {} : { requestTimeoutMs: options.compactorTimeoutMs }) });
+		// The learner reads the chat and the skills, and writes memories as QUARANTINED; its task lives in the registry only.
+		learner = new Learner({ home: options.home, cwd, settings: effective, models, compactor, memory: memHost, skills, notice: (message) => options.onStatus?.({ kind: "notice", message }), ...options.learn });
+		const registry = createRegistry();
+		// web_fetch lives in its own extension, which the root never selects. The tool also checks the caller's seat and web.enabled itself.
+		const webKey = (provider: SearchProvider): string | undefined => searchKey(provider, paths.auth, options.env ?? process.env);
+		// The URLs a Vaelia run may open at the start: the task and the reports posted before her seat (the chat view is not used).
+		const webSeed = async (api: ToolExecutionApi): Promise<string[]> => {
+			const doc = await api.snapshot(ConclaveDoc, ctx);
+			return doc === undefined ? [] : [doc.task, ...doc.review.reports.map((report) => report.text)];
+		};
+		const webDeps: WebDeps = { caller, seed: webSeed, settings: () => withDefaults(settings).web, scrub: () => compactor.scrubFor(true), searchKey: webKey, ...options.web };
+		const webExtension: Extension = defineExtension({
+			name: "web",
+			tools: [createWeb(webDeps), createWebSearch(webDeps)],
+		});
+		conclave = new Conclave({
+			settings: effective,
+			models,
+			registry,
+			cwd,
+			...options.conclave,
+			scrub: () => compactor.scrubFor(false),
+			webKey,
+			onNotice: (message) => options.onStatus?.({ kind: "notice", message }),
+			onVesperia: (run) => { ensureRun(options.home, run, cwd); },
+			workspaces,
+			layers,
+			agentTree,
+			prefixGate,
+		});
+		// The compactor and conclave extensions carry only their tasks, which any conversation's tasks resolve by name.
+		for (const extension of [guard.extension, base, viewtools, planning, memoryExtension, codemode.extension, webExtension, stuck, chat, skills.extension, budget, compactor.extension, learner.extension, conclave.extension]) registry.install(extension);
+		// D12: the root selects the chat extensions explicitly, and the budget extension is last everywhere. The plan
+		// tool is part of the selection unless settings.planning is false; that is read at start, so the tool list
+		// stays the same for the life of the process. The memory extension follows the other tool extensions: it has
+		// no hooks and no sections, so its place only orders the tool list, and stuck, chat and budget keep theirs.
+		// The skills section is the last static section: after chat, before budget. It renders nothing without skills.
+		planningOn = withDefaults(settings).planning;
+		rootExtensions = [guard.extension, base, viewtools, ...(planningOn ? [planning] : []), memoryExtension, codemode.extension, stuck, chat, skills.extension, budget];
+
+		// Merge records a crash left are rolled back or finished before the scheduler can replay any run (the home lock is held).
+		for (const line of await workspaces.recover().catch((error: unknown) => [`workspace recovery: ${reportMessage(error)}`])) notice(line);
+		// A failure to open the store turns telemetry off, visibly; the run goes on without it.
+		if (withDefaults(settings).telemetry) {
+			try { telemetry = await openTelemetry(paths.telemetry); } catch (error) { report(`telemetry off: ${reportMessage(error)}`); }
+		}
+		harness = await openHarness({
+			path: options.persistent === false ? undefined : paths.chat,
+			storage: options.storage,
+			telemetry: telemetry?.recorder,
+			models,
+			identity: { attribution: null },
+			registry,
+			settings: {
+				extensions: [guard.extension, base, viewtools, budget], steeringMode: "all", followUpMode: "all", compaction: { enabled: false, backgroundTokens: 0 },
+				// A getter: pi-durable reads it at every request, so /reload applies a changed cacheRetention at the next turn.
+				get stream() { return { cacheRetention: withDefaults(effective()).cacheRetention }; },
+			},
+			env: (cwd) => new ConfinedShellEnv({ cwd: cwd ?? process.cwd(), shellPath: findBash() }, (c) => workspaces.shellFor(c)),
+			onReport: (error, info) => { if (info.type !== "task_parked") report(reportMessage(error, info)); },
+		});
+		// The session starts closing the moment storage throws, before the failing call's error reaches its caller.
+		harness.subscribeClose(() => { failed = true; });
+		onSessionFailed(harness, fail);
+		guard.bindHarness(harness);
+		compactor.bind(harness);
+		conclave.bind(harness);
+
+		const agent = (() => {
+			const main = effective().main !== undefined && isModelRef(effective().main as string) ? splitModelRef(effective().main as string) : undefined;
+			return { extensions: rootExtensions, cwd, ...(main ? { model: { provider: main.provider, modelId: main.modelId } } : {}) };
+		})();
+		await checkMappingVersion(harness, [guard.extension, base, viewtools, planning, memoryExtension, codemode.extension, stuck, chat, skills.extension, budget].map((e) => e.name)); // a stored index from another mapping is never remapped
 		root = await harness.root(ctx, { agent });
 		// Every stored selection must list guard first. The root is repaired; anything else is refused. Any other
 		// difference between the stored root selection and the code's is migrated by the first turn commit (turn.ts).
@@ -338,9 +394,12 @@ export async function openRuntime(options: RuntimeOptions): Promise<Runtime> {
 		}
 		if (offenders.length > 0) await root.configure({ extensions: rootExtensions }, ctx);
 	} catch (error) {
-		await harness.close(ctx);
+		if (harness !== undefined) await harness.close(ctx).catch(() => undefined);
 		await telemetry?.close().catch(() => undefined);
-		memory.close();
+		await memory?.close().catch(() => undefined);
+		try { workspaces.close(); } catch { /* ignore cleanup error */ }
+		try { agentTree.abortRoot("startup failed"); } catch { /* ignore cleanup error */ }
+		unbindZoom();
 		throw error;
 	}
 	learner.bind(harness, root);
@@ -350,11 +409,20 @@ export async function openRuntime(options: RuntimeOptions): Promise<Runtime> {
 	const rootWatch = new MemberWatch({ maxTurns: Infinity, idleTimeoutMs: idleMs }, () => stopRun(ROOT as number, idleStopText(idleMs)));
 	let idleTimer: NodeJS.Timeout | undefined;
 	const unwatch = feedWatch(harness, ROOT as number, rootWatch, (running) => {
-		if (!running) { clearInterval(idleTimer); idleTimer = undefined; stuck.endRun(); } else if (idleTimer === undefined) {
-			rootWatch.reason = undefined; // one watch serves every run
-			rootWatch.activity(); // the tool state was just set from this same change
-			idleTimer = setInterval(() => rootWatch.tick(), Math.max(10, Math.min(250, idleMs / 4)));
-			idleTimer.unref();
+		if (!running) {
+			clearInterval(idleTimer);
+			idleTimer = undefined;
+			stuck.endRun();
+			agentTree.endInteractiveRootTurn();
+		} else {
+			const rootModel = effective().main ?? "default";
+			agentTree.startInteractiveRootTurn(`root:${rootModel}:${canonicalizeBranchKey(cwd, cwd)}`);
+			if (idleTimer === undefined) {
+				rootWatch.reason = undefined; // one watch serves every run
+				rootWatch.activity(); // the tool state was just set from this same change
+				idleTimer = setInterval(() => rootWatch.tick(), Math.max(10, Math.min(250, idleMs / 4)));
+				idleTimer.unref();
+			}
 		}
 	});
 	// pi-durable resumes a live pipeline by itself. Say so, and forget one that ended while piroboros was closed.
@@ -401,8 +469,11 @@ export async function openRuntime(options: RuntimeOptions): Promise<Runtime> {
 		learner,
 		guard,
 		workspaces,
+		layers,
 		conclave,
+		agentTree,
 		search,
+		codemode,
 		skills,
 		memory,
 		memoryStatus: () => memory.status(),
@@ -413,20 +484,45 @@ export async function openRuntime(options: RuntimeOptions): Promise<Runtime> {
 		acceptIntegrity: () => recordIntegrity(options.home),
 		async reload(confirm) {
 			try {
-				// Both files are validated before either is applied. A file that no longer matches the hash piroboros
-				// recorded is shown to the user first; the new hash is recorded only after they confirm (F5).
+				const startEpoch = settingsEpoch;
+				const preSnapshotHash = hashIntegrityFiles(options.home);
 				const next = readSettings(options.home);
 				const checked = options.customProviders?.check();
 				if (checked?.ok === false) return { ok: false, error: checked.error };
 				const changes = reloadChanges(options.home);
+				configFsm = transitionConfigIntegrity(configFsm, {
+					type: "begin_reload",
+					snapshotHash: preSnapshotHash,
+					tampered: changes.tampered,
+				}).state;
+				let approved = true;
 				if (changes.tampered) {
 					const summary = describeIntegrity(changes);
-					if (!confirm || !(await confirm(summary))) return { ok: false, declined: true, error: `config files changed outside piroboros, so nothing was reloaded:\n${summary}` };
+					approved = Boolean(confirm && (await confirm(summary)));
+					if (!approved) {
+						configFsm = transitionConfigIntegrity(configFsm, {
+							type: "complete_reload",
+							approved: false,
+							postConfirmSnapshotHash: preSnapshotHash,
+						}).state;
+						return { ok: false, declined: true, error: `config files changed outside piroboros, so nothing was reloaded:\n${summary}` };
+					}
+				}
+				const postSnapshotHash = hashIntegrityFiles(options.home);
+				const fsmDone = transitionConfigIntegrity(configFsm, {
+					type: "complete_reload",
+					approved,
+					postConfirmSnapshotHash: postSnapshotHash,
+				});
+				configFsm = fsmDone.state;
+				if (!fsmDone.ok || settingsEpoch !== startEpoch) {
+					return { ok: false, error: fsmDone.reason ?? "config or settings changed while reloading; run /reload again" };
 				}
 				const custom = options.customProviders?.reload();
 				if (custom?.ok === false) return { ok: false, error: custom.error };
 				if (withDefaults(next).thinkingSteps !== withDefaults(settings).thinkingSteps) thinking.clearSession();
 				settings = next;
+				settingsEpoch += 1;
 				if (changes.tampered) recordIntegrity(options.home);
 				loop.wake();
 				learnLoop.wake();
@@ -467,6 +563,7 @@ export async function openRuntime(options: RuntimeOptions): Promise<Runtime> {
 				try { await run(); } catch (error) { errors.push(error); }
 			};
 			await step(() => { unwatch(); clearInterval(idleTimer); idleTimer = undefined; });
+			await step(async () => { agentTree.abortRoot("runtime closing"); await agentTree.drainCleanups(); unbindZoom(); });
 			await step(() => loop.stop());
 			await step(() => compact.stop());
 			await step(() => learnLoop.stop());

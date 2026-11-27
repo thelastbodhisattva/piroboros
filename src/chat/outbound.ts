@@ -1,10 +1,11 @@
+import { registerCache } from "../cache-telemetry.ts";
 import { readJsonFile, splitModelRef, type Settings } from "../config.ts";
-import type { AnyModel } from "../models.ts";
+import { resolveModel, type AnyModel, type Models } from "../models.ts";
 
 // What may leave the machine for the compactor (F9, D19): which credential values to scrub, whether the recipient is
 // local, and whether it counts as a third party. Everything here is re-evaluated on every compactor request.
 
-const CREDENTIAL_ENV_NAME = /(?:_API_KEY|_TOKEN|_SECRET)$/iu;
+const CREDENTIAL_ENV_NAME = /(?:_API_KEY|_TOKEN|_SECRET|_PASSWORD|_PASSWD|_ACCESS_KEY|_PRIVATE_KEY)$/iu;
 
 /** String values of auth.json plus the values of `*_API_KEY`, `*_TOKEN` and `*_SECRET` variables, 8 or more characters each. */
 export function collectLiterals(authPath: string, env: NodeJS.ProcessEnv): string[] {
@@ -55,8 +56,11 @@ const MEMO_CHUNK_MAX = 1_024;
 export type ScrubMemo = { fresh: Map<string, string>; stale: Map<string, string> };
 export const newScrubMemo = (): ScrubMemo => ({ fresh: new Map(), stale: new Map() });
 
-/** A line that may continue into its neighbour: a rule can cross a newline only through `\s`, after a label, `:`, `=`, `Bearer`, `is`, `was` or `are`, or over blank lines. */
-const endsOpen = (line: string): boolean => { const t = line.trimEnd(); return t === "" || /(?:[:=]|\bbearer|\b(?:is|was|are))$/iu.test(t.slice(-12)); };
+/** A line that may continue into its neighbour: a rule can cross a newline only through `\s`, after a label, `:`, `=`, auth scheme, or over blank lines. */
+const endsOpen = (line: string): boolean => {
+	const t = line.trimEnd();
+	return t === "" || /(?:[:=]|\b(?:bearer|basic|token|digest|aws4-hmac-sha256|is|was|are)|api[-_]?key)$/iu.test(t.slice(-32));
+};
 const startsOpen = (line: string): boolean => { const s = line.trimStart(); return s === "" || s[0] === ":" || s[0] === "="; };
 
 /**
@@ -65,18 +69,35 @@ const startsOpen = (line: string): boolean => { const s = line.trimStart(); retu
  * that names a private key (a block, which spans lines) or a literal that holds a newline is scrubbed whole. The caller owns `memo`
  * and must use one memo per (literals, strict) pair. `memo` never holds more than MEMO_MAX chunks of MEMO_CHUNK_MAX characters.
  */
+const scrubMemoMetrics = registerCache({
+	name: "chat.scrubMemo",
+	file: "src/chat/outbound.ts",
+	policy: "2-Gen Map (2x1024)",
+	maxCap: MEMO_MAX,
+});
+
 export function scrubLines(text: string, scrub: (text: string) => string, memo: ScrubMemo, literals: readonly string[]): string {
 	if (/private key/iu.test(text) || literals.some((literal) => literal.includes("\n"))) return scrub(text);
 	const one = (chunk: string): string => {
 		if (chunk.length > MEMO_CHUNK_MAX) return scrub(chunk);
-		const out = memo.fresh.get(chunk) ?? memo.stale.get(chunk) ?? scrub(chunk);
-		if (!memo.fresh.has(chunk)) {
-			memo.fresh.set(chunk, out);
-			// Two generations instead of an LRU: no deletes (a Map that deletes oldest-first slows down), and a line in use survives a swap.
-			if (memo.fresh.size >= MEMO_MAX / 2) {
-				memo.stale = memo.fresh;
-				memo.fresh = new Map();
-			}
+		let out = memo.fresh.get(chunk);
+		if (out !== undefined) {
+			scrubMemoMetrics.hit();
+			return out;
+		}
+		out = memo.stale.get(chunk);
+		if (out !== undefined) {
+			scrubMemoMetrics.hit();
+		} else {
+			scrubMemoMetrics.miss();
+			out = scrub(chunk);
+		}
+		memo.fresh.set(chunk, out);
+		// Two generations instead of an LRU: no deletes (a Map that deletes oldest-first slows down), and a line in use survives a swap.
+		if (memo.fresh.size >= MEMO_MAX / 2) {
+			if (memo.stale.size > 0) scrubMemoMetrics.evict();
+			memo.stale = memo.fresh;
+			memo.fresh = new Map();
 		}
 		return out;
 	};
@@ -101,13 +122,68 @@ export function scrubLines(text: string, scrub: (text: string) => string, memo: 
 
 export type Outbound = { ok: true; strict: boolean } | { ok: false; reason: string };
 
+const KNOWN_PROVIDER_ORIGINS: Record<string, readonly string[]> = {
+	openai: ["https://api.openai.com"],
+	anthropic: ["https://api.anthropic.com"],
+	google: ["https://generativelanguage.googleapis.com"],
+	xai: ["https://api.x.ai"],
+	groq: ["https://api.groq.com"],
+	mistral: ["https://api.mistral.ai"],
+	openrouter: ["https://openrouter.ai"],
+	deepseek: ["https://api.deepseek.com"],
+	cerebras: ["https://api.cerebras.ai"],
+};
+
+function urlOrigin(value: string | undefined): string | undefined {
+	if (typeof value !== "string" || value.trim() === "") return undefined;
+	try {
+		return new URL(value).origin.toLowerCase();
+	} catch {
+		return undefined;
+	}
+}
+
+export function isThirdPartyRecipient(
+	settings: Settings,
+	model: Pick<AnyModel, "provider" | "baseUrl">,
+	models?: Models,
+): boolean {
+	if (isLoopbackUrl(model.baseUrl)) return false;
+	if (!usedProviders(settings).has(model.provider)) return true;
+	const targetOrigin = urlOrigin(model.baseUrl);
+	if (model.baseUrl !== undefined && model.baseUrl.trim() !== "") {
+		if (targetOrigin === undefined) return true;
+		const refs = [
+			settings.main,
+			settings.conclave?.defaultModel,
+			...Object.values(settings.conclave?.members ?? {}).map((member) => member.model),
+		];
+		if (models !== undefined) {
+			const trustedOrigins = new Set<string>();
+			for (const ref of refs) {
+				if (typeof ref !== "string" || !ref.includes("/")) continue;
+				if (splitModelRef(ref).provider !== model.provider) continue;
+				const resolved = resolveModel(models, ref);
+				const resolvedOrigin = urlOrigin(resolved?.baseUrl);
+				if (resolvedOrigin !== undefined) trustedOrigins.add(resolvedOrigin);
+			}
+			if (trustedOrigins.size > 0) return !trustedOrigins.has(targetOrigin);
+		}
+		const known = KNOWN_PROVIDER_ORIGINS[model.provider.toLowerCase()];
+		if (known !== undefined) return !known.includes(targetOrigin);
+		// Custom provider without model registry confirmation of matching origin: treat non-loopback custom baseUrl conservatively
+		return true;
+	}
+	return false;
+}
+
 /**
- * May the compactor send to this model? A third party is a provider no other role uses, at a non-loopback address.
- * It needs `compactor.allowThirdParty`. `strict` tells the scrub the recipient is a third party.
+ * May the compactor send to this model? A third party is a provider (or custom non-loopback endpoint origin) no other role uses,
+ * at a non-loopback address. It needs `compactor.allowThirdParty`. `strict` tells the scrub the recipient is a third party.
  */
-export function outboundVerdict(settings: Settings, model: Pick<AnyModel, "provider" | "baseUrl"> | undefined): Outbound {
+export function outboundVerdict(settings: Settings, model: Pick<AnyModel, "provider" | "baseUrl"> | undefined, models?: Models): Outbound {
 	if (model === undefined) return { ok: false, reason: "the compactor model is not available" };
-	const third = !usedProviders(settings).has(model.provider) && !isLoopbackUrl(model.baseUrl);
+	const third = isThirdPartyRecipient(settings, model, models);
 	if (third && settings.compactor?.allowThirdParty !== true) return { ok: false, reason: `the compactor provider ${model.provider} is a third party (not main, not a conclave member, not local); set compactor.allowThirdParty to true to send the chat there` };
 	return { ok: true, strict: third };
 }

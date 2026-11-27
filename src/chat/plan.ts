@@ -48,7 +48,8 @@ export function validatePlan(items: ReadonlyArray<{ text?: unknown; status?: unk
 	return out;
 }
 
-export const planBlock = (items: readonly PlanItem[]): string => `<plan>\n${items.map((item, k) => `${k + 1}. [${item.status}] ${item.text}`).join("\n")}\n</plan>`;
+export const planBlock = (items: readonly PlanItem[]): string =>
+	`<plan>\n${items.map((item, k) => `${k + 1}. [${item.status}] ${item.text.replace(/<(?=\s*\/?\s*(?:plan|turn|chat|input)\b)/giu, "&lt;")}`).join("\n")}\n</plan>`;
 
 export const planTool = defineTool({
 	name: "plan",

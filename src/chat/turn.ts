@@ -3,10 +3,12 @@ import { AgentDoc, configure, ctx, defineDoc, isIdle, ROOT, submitInput, submitN
 import { hasAuth, type Models } from "../models.ts";
 import { splitModelRef } from "../config.ts";
 import type { GateResult } from "./compactor.ts";
-import { CursorDoc } from "./log.ts";
+import { CursorDoc, REPORT_ONLY_NOTE } from "./log.ts";
 import { PlanDoc } from "./plan.ts";
 import { applyView, planAdvance, TurnStateDoc, ViewDoc } from "./tree.ts";
 import { nextWindowStart, type CompactorLabel } from "./view.ts";
+import { shouldConsumeStop } from "../state/stuck-fsm.ts";
+import { SerialLoopController, type TurnLoopPhase } from "../state/turn-loop.ts";
 
 // turnLoop (D2), minimal form. `piroboros.pending` is the only entry point for user messages. This loop is
 // the only caller of root.submit. Each fresh turn is a head marker followed by one input; a busy root takes
@@ -93,51 +95,43 @@ export async function enqueueMessage(harness: HarnessType, text: string, source:
 
 const contentFor = (items: readonly PendingItem[]) => items.map((item) => ({ type: "text" as const, text: item.source === "conclave" ? `[${item.member ?? "member"}] report\n${item.text}` : item.text }));
 
-/** F3: added after the reports of a turn that holds no user item, so the model knows the guard's rule before it calls a tool. */
-export const REPORT_ONLY_NOTE = "[piroboros] This turn holds only member reports, so writes and commands are blocked until the user replies. Summarize the reports for the user and say what they can do next: /conclave approve hands a reviewed plan to Vesperia, and any reply from the user lifts the block.";
+export { REPORT_ONLY_NOTE };
 
 /** How many settled turns whenSettled can still answer for. */
 export const SETTLED_KEEP = 256;
 
 export class TurnLoop {
 	private readonly deps: TurnLoopDeps;
-	private dirty = false;
-	private running: Promise<void> | undefined;
-	private stopped = true;
-	/** Aborted by stop(), so a gate that is waiting ends at once. */
-	private halt = new AbortController();
-	private unsubscribe: (() => void) | undefined;
+	private readonly loop: SerialLoopController;
 	private readonly settled = new Map<string, Promise<SubmissionRecord | undefined>>();
 
 	constructor(deps: TurnLoopDeps) {
 		this.deps = deps;
+		this.loop = new SerialLoopController({
+			subscribe: (onWake) => this.deps.harness.subscribeCommits(onWake),
+			runPass: (signal) => this.pass(signal),
+			onError: (error) => {
+				if (this.isCloseError(error)) return;
+				this.deps.onReport?.(error);
+				this.deps.onStatus?.({ kind: "error", message: error instanceof Error ? error.message : String(error) });
+			},
+		});
+	}
+
+	state(): TurnLoopPhase {
+		return this.loop.state();
 	}
 
 	start(): void {
-		if (!this.stopped) return;
-		this.stopped = false;
-		this.halt = new AbortController();
-		// The listener only sets a flag; it never calls Session APIs.
-		this.unsubscribe = this.deps.harness.subscribeCommits(() => this.wake());
-		this.wake();
+		this.loop.start();
 	}
 
 	async stop(): Promise<void> {
-		this.stopped = true;
-		this.halt.abort();
-		this.unsubscribe?.();
-		await this.running;
+		await this.loop.stop();
 	}
 
 	wake(): void {
-		if (this.stopped) return;
-		this.dirty = true;
-		if (this.running === undefined) {
-			this.running = Promise.resolve().then(() => this.drain()).finally(() => {
-				this.running = undefined;
-				if (this.dirty && !this.stopped) this.wake();
-			});
-		}
+		this.loop.wake();
 	}
 
 	/** Resolves with the settled input record of the turn that consumed `itemId`. */
@@ -145,22 +139,9 @@ export class TurnLoop {
 		return this.settled.get(itemId);
 	}
 
-	private async drain(): Promise<void> {
-		while (this.dirty && !this.stopped) {
-			this.dirty = false;
-			try {
-				await this.pass();
-			} catch (error) {
-				if (this.isCloseError(error)) continue;
-				this.deps.onReport?.(error);
-				this.deps.onStatus?.({ kind: "error", message: error instanceof Error ? error.message : String(error) });
-			}
-		}
-	}
-
 	/** Closing the runtime rejects the waits of a running turn with this error; it is not a failure of the turn. */
 	private isCloseError(error: unknown): boolean {
-		return this.stopped && error instanceof Error && error.message === "Harness is closed";
+		return this.loop.isStopped() && error instanceof Error && error.message === "Harness is closed";
 	}
 
 	private async removeItems(ids: readonly string[]): Promise<void> {
@@ -195,7 +176,7 @@ export class TurnLoop {
 		}, ctx);
 	}
 
-	private async pass(): Promise<void> {
+	private async pass(haltSignal: AbortSignal): Promise<void> {
 		const { harness, root, models } = this.deps;
 		const settings = this.deps.settings();
 		if (settings.main === undefined) {
@@ -215,7 +196,7 @@ export class TurnLoop {
 			for (const entry of done) {
 				if (entry.record.status === "unanswered" && entry.texts.length > 0) this.deps.onRestore?.(entry.texts.join("\n"), entry.ids);
 			}
-			this.dirty = true;
+			this.loop.wake();
 			return;
 		}
 
@@ -223,11 +204,19 @@ export class TurnLoop {
 		if (live?.run !== undefined) {
 			// Busy: user items steer the running turn with no marker. Conclave reports wait for idle.
 			for (const item of items.filter((candidate) => candidate.source === "user")) {
+				if (this.loop.isStopped() || haltSignal.aborted) return;
+				const stillLive = await harness.snapshot(LiveDoc, ROOT, ctx);
+				if (stillLive?.run === undefined) {
+					this.loop.wake();
+					return;
+				}
+				// Clear reportOnly before steering so subsequent tool calls in the running turn observe user consent immediately.
+				if ((await harness.snapshot(TurnStateDoc, ctx))?.reportOnly === true) {
+					await harness.commit(async (tx) => { (await tx.doc(TurnStateDoc)).reportOnly = false; }, ctx);
+				}
 				const submission = await submitSteer(root, contentFor([item]), `msg:${item.id}`);
 				this.track([item], submission.wait(ctx), settings.main);
 				await this.removeItems([item.id]);
-				// A user steer ends a report-only turn (F3).
-				if ((await harness.snapshot(TurnStateDoc, ctx))?.reportOnly === true) await harness.commit(async (tx) => { (await tx.doc(TurnStateDoc)).reportOnly = false; }, ctx);
 			}
 			return;
 		}
@@ -239,7 +228,25 @@ export class TurnLoop {
 			this.deps.onStatus?.({ kind: "login_required", provider });
 			return;
 		}
-		const first = items[0]!;
+		if (this.loop.isStopped() || haltSignal.aborted) return;
+		const before0 = await harness.snapshot(TurnStateDoc, ctx);
+		// Crash-replay batch guard: if a previous interrupted turn already wrote TurnStateDoc + turn:<id> marker
+		// without completing msg:<id>, replay only that original batch instead of changing the batch behind its requestId.
+		let turnItems = items;
+		if (before0 !== undefined && before0.itemIds.length > 0) {
+			const priorFirstId = before0.itemIds[0]!;
+			const priorSubmitted = await harness.commit(async (tx) => {
+				const turnRec = await tx.submissionByRequest(ROOT, `turn:${priorFirstId}`);
+				const msgRec = await tx.submissionByRequest(ROOT, `msg:${priorFirstId}`);
+				return turnRec !== undefined && msgRec === undefined;
+			}, ctx);
+			if (priorSubmitted) {
+				const priorSet = new Set(before0.itemIds);
+				const matched = items.filter((item) => priorSet.has(item.id));
+				if (matched.length > 0) turnItems = matched;
+			}
+		}
+		const first = turnItems[0]!;
 		// 3b. Memory note: one write per change of the snapshot hash. It joins the log before the index commit, so the
 		// index numbers it as a message in this turn. The request id keeps a replay after a crash from writing it twice.
 		let note: ReturnType<NonNullable<TurnLoopDeps["memory"]>>;
@@ -249,10 +256,12 @@ export class TurnLoop {
 			// A snapshot that cannot be read costs the note, never the turn.
 			this.deps.onReport?.(error);
 		}
-		const before0 = await harness.snapshot(TurnStateDoc, ctx);
 		const noteHash = note?.hash ?? "";
 		const noted = note !== undefined && noteHash !== (before0?.noteHash ?? "");
-		if (note !== undefined && noted) await submitNote(root, { at: (this.deps.now ?? Date.now)(), hash: note.hash, ids: note.ids, content: note.content }, `note:${note.hash}:${before0?.notes ?? 0}`);
+		if (note !== undefined && noted && !this.loop.isStopped() && !haltSignal.aborted) {
+			await submitNote(root, { at: (this.deps.now ?? Date.now)(), hash: note.hash, ids: note.ids, content: note.content }, `note:${note.hash}:${before0?.notes ?? 0}`);
+		}
+		if (this.loop.isStopped() || haltSignal.aborted) return;
 		// 3c. Index commit: everything the root has logged so far becomes numbered messages.
 		await this.deps.index?.indexNow();
 		// 3d. Gate (D7): wait for the leaves the view needs, within gateTimeoutMs. A compactor that is not configured or
@@ -261,14 +270,24 @@ export class TurnLoop {
 		const label = this.deps.compactor?.() ?? "not configured";
 		const cursor = await harness.snapshot(CursorDoc, ctx);
 		const T = cursor?.T ?? 0;
-		const gated = label === "configured" ? await this.deps.gate?.(T, this.halt.signal) : undefined;
-		if (this.stopped) return;
+		const gated = label === "configured" ? await this.deps.gate?.(T, haltSignal) : undefined;
+		if (this.loop.isStopped() || haltSignal.aborted) return;
 		if (gated?.kind === "degraded") this.deps.onStatus?.({ kind: "compactor_degraded", message: gated.message });
+		// Re-check Conclave report hold & root idle status after async gate() wait
+		if (turnItems.some((item) => item.source === "conclave") && (await this.deps.holdReports?.()) === true) {
+			return;
+		}
+		if (!(await isIdle(harness))) {
+			this.loop.wake();
+			return;
+		}
 		const before = await harness.snapshot(ViewDoc, ctx);
-		const plan = await planAdvance(harness, before, T);
+		const plan = await planAdvance(harness, before, T, undefined, undefined, undefined, undefined, haltSignal);
+		if (this.loop.isStopped() || haltSignal.aborted) return;
 		// 3e. Turn commit: documents only. The view advances one message at a time up to T. A replay of the same
 		// items keeps the original start time, so the marker and the turn block agree.
-		const ids = items.map((item) => item.id);
+		const ids = turnItems.map((item) => item.id);
+		const reportOnly = !turnItems.some((item) => item.source === "user");
 		const instructions = this.deps.instructions?.();
 		// H5: a plan lasts one user turn, so the turn commit clears the previous one.
 		const hadPlan = ((await harness.snapshot(PlanDoc, ROOT, ctx))?.items.length ?? 0) > 0;
@@ -286,7 +305,7 @@ export class TurnLoop {
 			state.windowStart = windowStart;
 			state.compactor = label;
 			// F3: a turn made only of Conclave reports may not write until the user sends something.
-			state.reportOnly = !items.some((item) => item.source === "user");
+			state.reportOnly = reportOnly;
 			state.noteHash = noteHash;
 			if (noted) state.notes = (state.notes ?? 0) + 1;
 			// Migration: a stored selection that differs from the code's is replaced here, in the same configure as the rest.
@@ -299,21 +318,21 @@ export class TurnLoop {
 			await configure(tx, ROOT, { model: { provider, modelId }, thinkingLevel: settings.thinking as never, cwd: settings.cwd, ...(clear ? { instructions: null } : instructions === undefined ? {} : { instructions }), ...(migrate ? { extensions: this.deps.selection! } : {}) });
 			return when;
 		}, ctx);
+		if (this.loop.isStopped() || haltSignal.aborted) return;
 		// 3f. Marker, asserted done.
-		await submitTurn(root, { at, cwd: settings.cwd, items: items.map((item) => ({ id: item.id, source: item.source, member: item.member })) }, `turn:${first.id}`);
+		await submitTurn(root, { at, cwd: settings.cwd, items: turnItems.map((item) => ({ id: item.id, source: item.source, member: item.member })) }, `turn:${first.id}`);
+		if (this.loop.isStopped() || haltSignal.aborted) return;
 		// 3g. The input.
-		const reportOnly = !items.some((item) => item.source === "user");
-		const submission = await submitInput(root, [...contentFor(items), ...(reportOnly ? [{ type: "text" as const, text: REPORT_ONLY_NOTE }] : [])], `msg:${first.id}`);
-		this.track(items, submission.wait(ctx), settings.main);
+		const submission = await submitInput(root, [...contentFor(turnItems), ...(reportOnly ? [{ type: "text" as const, text: REPORT_ONLY_NOTE }] : [])], `msg:${first.id}`);
+		this.track(turnItems, submission.wait(ctx), settings.main);
 		// 3h. Remove what this turn consumed.
-		await this.removeItems(items.map((item) => item.id));
+		await this.removeItems(turnItems.map((item) => item.id));
 	}
 
 	private track(items: readonly PendingItem[], settled: Promise<SubmissionRecord>, model: string | undefined): void {
 		const promise: Promise<SubmissionRecord | undefined> = settled.then(
 			(record) => {
-				const taken = this.deps.takeStop?.(); // taken on every settlement, so a reason left by a run that did not abort cannot reach a later abort
-					const stop = record.status === "unanswered" && record.reason === "aborted" ? taken : undefined;
+				const stop = shouldConsumeStop(record) ? this.deps.takeStop?.() : undefined;
 				if (stop !== undefined) {
 					// H3: a named stop, not a failure. The turn's work stays in the chat, so the text is not put back.
 					this.deps.onStatus?.({ kind: "stopped", reason: "stuck", message: stop });

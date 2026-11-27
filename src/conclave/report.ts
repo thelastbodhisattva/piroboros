@@ -10,33 +10,78 @@ export const pointer = (name: string): string => `full: zoom("${name}")`;
 
 export const cutSizes = (max: number): { head: number; tail: number } => ({ head: Math.floor(max * 0.6), tail: Math.floor(max * 0.35) });
 
+const VERDICT_LINE = /^[ \t*_-]{0,16}verdict[ \t*_]{0,16}:[ \t*_]{0,16}([^\n]+)$/iu;
+const FENCE_OPEN = /^[ \t]{0,3}(`{3,}|~{3,})/u;
+
+interface VerdictMatch {
+	value: string;
+	lineStart: number;
+	lineEnd: number;
+}
+
+/**
+ * Linear O(N) scan for the first standalone `Verdict:` line outside fenced code blocks and blockquotes.
+ * Prevents code-fence / blockquote spoofing and O(N^2) regex backtracking.
+ */
+function findFirstVerdict(text: string): VerdictMatch | undefined {
+	let fenceChar = "";
+	let fenceLen = 0;
+	let pos = 0;
+	while (pos <= text.length) {
+		const nl = text.indexOf("\n", pos);
+		const lineEnd = nl === -1 ? text.length : nl;
+		const rawLine = text.slice(pos, lineEnd);
+		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+		const trimmedStart = line.trimStart();
+		const fm = FENCE_OPEN.exec(trimmedStart);
+		if (fenceChar !== "") {
+			if (fm !== null && fm[1]![0] === fenceChar && fm[1]!.length >= fenceLen && trimmedStart.slice(fm[1]!.length).trim() === "") {
+				fenceChar = "";
+				fenceLen = 0;
+			}
+		} else if (fm !== null) {
+			fenceChar = fm[1]![0]!;
+			fenceLen = fm[1]!.length;
+		} else if (!trimmedStart.startsWith(">")) {
+			const m = VERDICT_LINE.exec(line);
+			if (m !== null) {
+				return { value: m[1]!.trim(), lineStart: pos, lineEnd };
+			}
+		}
+		if (nl === -1) break;
+		pos = nl + 1;
+	}
+	return undefined;
+}
+
 export function formatReport(name: string, text: string, max = REPORT_MAX): string {
 	const points = Array.from(text);
 	if (points.length <= max) return `${text}\n${pointer(name)}`;
 	const { head, tail } = cutSizes(max);
 	let kept = points.slice(0, head).join("");
-	const m = VERDICT.exec(text);
+	const m = findFirstVerdict(text);
 	// A first Verdict line that starts in the head but ends after it is cut off at its line start, so no cut copy of it stays.
-	if (m !== null && m.index < kept.length && m.index + m[0].length > kept.length) kept = text.slice(0, m.index);
+	if (m !== undefined && m.lineStart < kept.length && m.lineEnd > kept.length) kept = text.slice(0, m.lineStart);
 	const tailText = points.slice(points.length - tail).join("");
 	const omitted = points.length - Array.from(kept).length - tail;
+	const cappedVerdict = m === undefined ? "" : m.value.slice(0, 200);
 	// By position: a first Verdict line that does not end inside the kept head and starts before the tail gets restated after the marker, before the tail.
-	const verdict = m !== null && m.index + m[0].length > kept.length && m.index < text.length - tailText.length ? `\nVerdict: ${m[1]!.trim()} (from the omitted part)` : "";
+	const verdict = m !== undefined && m.lineEnd > kept.length && m.lineStart < text.length - tailText.length ? `\nVerdict: ${cappedVerdict} (from the omitted part)` : "";
 	return `${kept}\n[${omitted} code points omitted; ${pointer(name)}]${verdict}\n${tailText}`;
 }
 
-const VERDICT = /^[\s*_#>-]*verdict[\s*_]*:[\s*_]*(.+)$/imu;
-
-/** The first Verdict line of a report, anywhere in it, lower case; undefined when there is none. The scan is linear and a report is at most a few thousand characters. */
+/** The first Verdict line of a report, outside code fences and blockquotes, lower case; undefined when there is none. */
 export function verdictOf(text: string): string | undefined {
-	return VERDICT.exec(text)?.[1]?.trim().toLowerCase();
+	return findFirstVerdict(text)?.value.toLowerCase();
 }
 
-/** True when a reviewer's verdict asks for changes or sends the plan back, or a report gives no verdict at all (it cannot be trusted to mean proceed), so Samaela writes the final plan. */
+/** True unless EVERY report gives an explicit exact `proceed` verdict (fail closed on missing, ambiguous, or modified verdicts). */
 export function needsConsolidation(texts: readonly string[]): boolean {
 	return texts.some((text) => {
 		const verdict = verdictOf(text);
-		return verdict === undefined || verdict.startsWith("proceed with changes") || verdict.startsWith("send back");
+		if (verdict === undefined) return true;
+		const clean = verdict.replace(/[*_`~]+/gu, "").trim();
+		return clean !== "proceed" && clean !== "proceed.";
 	});
 }
 

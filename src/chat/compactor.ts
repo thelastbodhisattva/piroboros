@@ -7,6 +7,9 @@ import { collectLiterals, newScrubMemo, outboundVerdict, scrubLines, type ScrubM
 import { CHAT_PROMPT, compactMergeTask, compactMessageTask, tooLongRetry } from "./prompt.ts";
 import { applyView, CviewDoc, planAdvance, ViewDoc } from "./tree.ts";
 import { lineBytes, lineFirst, lineSize, lineText, NODE_TEXT_MAX, shrink, utf8Bytes, type CompactorLabel, type Line } from "./view.ts";
+import { applyNodeSettlement, breakerReason, effectiveConcurrencyCap, evaluateBreaker, selectDispatchKeys } from "../state/compactor-fsm.ts";
+import { SegmentedLruCache } from "../web-perf.ts";
+import { estimatePrefixTokens, minCacheablePrefixTokens, prefixFingerprint, SingleFlightPrefixGate } from "./prefix-gate.ts";
 
 // The compactor (D6, D7): BuildNode tasks that write the model-made nodes, the compact pass that feeds them and
 // joins their results, and the gate that makes a turn wait for them. Nodes are created only in the commit that has
@@ -32,6 +35,8 @@ const LEAF_WINDOW = 8;
 const ERROR_CHARS = 300;
 /** Context-line texts kept between tasks: a 32,000-byte view holds a few hundred lines. */
 const CONTEXT_CACHE_MAX = 4_096;
+/** Maximum characters of a single raw leaf message sent to the compactor model (head+tail clipped if larger). */
+export const COMPACTOR_INPUT_MAX_CHARS = 24_000;
 
 export type BuildInput = { level: number; index: number };
 type Checkpoint =
@@ -61,6 +66,7 @@ export interface CompactorReport extends CompactorState {
 	waiting: number;
 	inFlight: number;
 	built: number;
+	tombstoned: number;
 	retries: number;
 	busyRetries: number;
 	breaker: "closed" | "open";
@@ -108,14 +114,23 @@ export class Compactor {
 	readonly extension: Extension;
 	private readonly deps: CompactorDeps;
 	private harness: HarnessType | undefined;
-	/** Set when a gate gave up; cleared when a node is built. D7 keeps it in memory. */
+	/** Set when a gate gave up or repeated tombstones occurred; cleared only when a real node completes. */
 	private tripped: string | undefined;
+	private tombstoneStreak = 0;
 	private readonly task: ReturnType<typeof makeTask>;
 	/** Scrub results by chunk for each strictness, bounded by scrubLines; cleared when the credential literals change. */
 	private readonly memos = new Map<boolean, ScrubMemo>();
 	private memoSignature = "";
-	/** Texts of built nodes read as prompt context; see rebuild. */
-	readonly contextTexts = new Map<string, string>();
+	/** Texts of built nodes read as prompt context; scan-resistant SLRU bounded at CONTEXT_CACHE_MAX. */
+	readonly contextTexts = new SegmentedLruCache<string, string>(CONTEXT_CACHE_MAX, {
+		name: "chat.compactorContextTexts",
+		file: "src/chat/compactor.ts",
+	});
+	/** Single-flight prefix warming gate: prevents N concurrent cold compactor tasks from paying N x cache-write cost. */
+	readonly prefixGate = new SingleFlightPrefixGate({ name: "chat.compactorPrefixGate" });
+	private commitGen = 0;
+	private cachedQueue: { gen: number; queue: Queue } | undefined;
+	private unsubCommits: (() => void) | undefined;
 
 	constructor(deps: CompactorDeps) {
 		this.deps = deps;
@@ -124,7 +139,16 @@ export class Compactor {
 	}
 
 	bind(harness: HarnessType): void {
+		this.unsubCommits?.();
+		this.unsubCommits = undefined;
 		this.harness = harness;
+		this.commitGen = 0;
+		this.cachedQueue = undefined;
+		if (typeof harness.subscribeCommits === "function") {
+			this.unsubCommits = harness.subscribeCommits(() => {
+				this.commitGen += 1;
+			});
+		}
 	}
 
 	private get h(): HarnessType {
@@ -156,7 +180,7 @@ export class Compactor {
 		const label = compactorStatus(settings);
 		if (label === "not configured") return { label, reason: "no compactor model is set" };
 		if (label === "disabled") return { label, reason: "compactor.enabled is false" };
-		const verdict = outboundVerdict(settings, resolveModel(this.deps.models, settings.compactor!.model!));
+		const verdict = outboundVerdict(settings, resolveModel(this.deps.models, settings.compactor!.model!), this.deps.models);
 		return verdict.ok ? { label } : { label: "disabled", reason: verdict.reason };
 	}
 
@@ -189,8 +213,19 @@ export class Compactor {
 	}
 
 	private open(queue: Readonly<Queue>): string | undefined {
-		if (this.tripped !== undefined) return this.tripped;
-		return queue.streak >= BREAKER_STREAK ? `${queue.streak} builds failed in a row` : undefined;
+		return breakerReason(evaluateBreaker(queue.streak, this.tripped, BREAKER_STREAK));
+	}
+
+	clearTripped(): void {
+		this.tripped = undefined;
+		this.tombstoneStreak = 0;
+	}
+
+	noteTombstone(): void {
+		this.tombstoneStreak += 1;
+		if (this.tombstoneStreak >= BREAKER_STREAK) {
+			this.tripped = `${this.tombstoneStreak} consecutive nodes tombstoned`;
+		}
 	}
 
 	/* --- the compact pass --------------------------------------------------------------------------------------- */
@@ -208,7 +243,6 @@ export class Compactor {
 		const configured = this.state().label === "configured";
 
 		const done = queue.completed.slice(0, 64);
-		if (done.length > 0) this.tripped = undefined;
 		const created = new Map<string, string>();
 		const wanted = new Set<string>();
 		// Nothing commits during the walk, so a node read once (built or not) is not read again by this pass.
@@ -234,9 +268,10 @@ export class Compactor {
 		const next = await planAdvance(harness, before, target, CVIEW_MAX, CVIEW_TARGET, (v, nodes) => { if (v.shrinking || batch !== queue.cviewBatch) shrink(v, nodes, CVIEW_MAX, CVIEW_TARGET); }, unbuiltIn(queue));
 		const viewChanged = next.T !== (before?.T ?? 0) || next.bytes !== (before?.bytes ?? 0) || next.lines.length !== (before?.lines.length ?? 0);
 
-		const starts: Array<[number, number]> = [];
-		let changed = done.length > 0 || created.size > 0 || wanted.size > 0 || viewChanged || batch !== queue.cviewBatch;
-		await harness.commit(async (tx) => {
+		const baseChanged = done.length > 0 || created.size > 0 || wanted.size > 0 || viewChanged || batch !== queue.cviewBatch;
+		const committedChanged = await harness.commit(async (tx) => {
+			const txStarts: Array<[number, number]> = [];
+			let txChanged = baseChanged;
 			const q = await tx.doc(QueueDoc);
 			for (const [key, text] of created) await tx.doc(NodeDoc, key, { text, bytes: utf8Bytes(text) });
 			for (const key of done) without(q.completed, key);
@@ -246,24 +281,24 @@ export class Compactor {
 				// A new message is the retry signal for failed nodes. Failed leaves stay in `leaves`; failed merges go back in line.
 				for (const key of q.failed.splice(0)) if (parseKey(key)[0] > 0 && !q.merges.includes(key)) q.merges.push(key);
 				q.seenT = T;
-				changed = true;
+				txChanged = true;
 			}
 			if (viewChanged) await applyView(tx, before, next, CviewDoc);
 			q.cviewBatch = batch;
 			if (configured) {
-				const cap = Math.min(8, withDefaults(this.deps.settings()).compactor.maxConcurrent, this.open(q) === undefined ? 8 : 1);
+				const breaker = evaluateBreaker(q.streak, this.tripped, BREAKER_STREAK);
+				const cap = effectiveConcurrencyCap(withDefaults(this.deps.settings()).compactor.maxConcurrent, breaker);
 				const slots = cap - q.running.length;
-				const keys: string[] = [];
-				for (const id of q.leaves.slice(0, LEAF_WINDOW)) if (keys.length < slots && !q.running.includes(nodeKey(0, id)) && !q.failed.includes(nodeKey(0, id))) keys.push(nodeKey(0, id));
-				while (keys.length < slots && q.merges.length > 0) keys.push(q.merges.shift()!);
+				const keys = selectDispatchKeys(q, LEAF_WINDOW, slots, nodeKey);
 				for (const key of keys) {
 					q.running.push(key);
-					starts.push(parseKey(key));
+					txStarts.push(parseKey(key));
 				}
 			}
-			for (const [level, index] of starts) await tx.createTask(this.task, { level, index }, { ownership: { kind: "conversation" }, conversationId: ROOT, background: true });
+			for (const [level, index] of txStarts) await tx.createTask(this.task, { level, index }, { ownership: { kind: "conversation" }, conversationId: ROOT, background: true });
+			return txChanged || txStarts.length > 0;
 		}, ctx);
-		return changed || starts.length > 0;
+		return Boolean(committedChanged);
 	}
 
 	/* --- the gate (D7) ------------------------------------------------------------------------------------------ */
@@ -304,7 +339,16 @@ export class Compactor {
 	/* --- status ------------------------------------------------------------------------------------------------- */
 
 	async report(): Promise<CompactorReport> {
-		const queue = (await this.h.snapshot(QueueDoc, ctx)) ?? emptyQueue();
+		let queue: Queue;
+		if (this.unsubCommits !== undefined && this.cachedQueue !== undefined && this.cachedQueue.gen === this.commitGen) {
+			queue = this.cachedQueue.queue;
+		} else {
+			const startGen = this.commitGen;
+			queue = (await this.h.snapshot(QueueDoc, ctx)) ?? emptyQueue();
+			if (this.unsubCommits !== undefined && this.commitGen === startGen) {
+				this.cachedQueue = { gen: startGen, queue };
+			}
+		}
 		const state = this.state();
 		const settings = this.deps.settings();
 		const breaker = this.open(queue);
@@ -315,6 +359,7 @@ export class Compactor {
 			waiting: queue.leaves.length + queue.merges.length + queue.failed.filter((key) => parseKey(key)[0] > 0).length,
 			inFlight: queue.running.length,
 			built: queue.built,
+			tombstoned: queue.tombstoned ?? 0,
 			retries: queue.retries,
 			busyRetries: queue.busy ?? 0,
 			breaker: breaker === undefined ? "closed" : "open",
@@ -373,12 +418,64 @@ export const packShape = (first: number, levels: readonly number[]): string => {
 	return `${first}:${runs.join(",")}`;
 };
 
+/** Avoid splitting UTF-16 surrogate pairs when slicing a string at a char boundary. */
+function safeHeadSlice(text: string, maxChars: number): string {
+	let end = Math.min(text.length, Math.max(0, maxChars));
+	if (end > 0 && end < text.length) {
+		const code = text.charCodeAt(end - 1);
+		if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+	}
+	return text.slice(0, end);
+}
+
+function safeTailSlice(text: string, maxChars: number): string {
+	let start = Math.max(0, text.length - Math.max(0, maxChars));
+	if (start > 0 && start < text.length) {
+		const code = text.charCodeAt(start);
+		if (code >= 0xdc00 && code <= 0xdfff) start += 1;
+	}
+	return text.slice(start);
+}
+
+/**
+ * Bound a single leaf message before sending it to the compactor model so an oversized tool output or
+ * pasted file cannot trigger a context-length error and become a poison pill.
+ */
+export function clipCompactorInput(text: string, id: number, maxChars = COMPACTOR_INPUT_MAX_CHARS): string {
+	if (text.length <= maxChars) return text;
+	const marker = `\n... [truncated ${text.length - maxChars} chars of message ${id}; call zoom(${id}, 1) for full content] ...\n`;
+	const budget = Math.max(64, maxChars - marker.length);
+	const headBudget = Math.floor(budget * 0.7);
+	const tailBudget = budget - headBudget;
+	return `${safeHeadSlice(text, headBudget)}${marker}${safeTailSlice(text, tailBudget)}`;
+}
+
+/**
+ * Deterministic <=512B fallback summary committed when a poison-pill node exhausts MAX_NODE_FAILURES.
+ * Keeps the summary tree progressing cleanly and points the model to `zoom(...)` for inspection.
+ */
+export function tombstoneText(level: number, index: number, detail?: string): string {
+	const cleanDetail = detail ? oneLine(detail).slice(0, 120) : "";
+	const reason = cleanDetail ? ` (${cleanDetail})` : "";
+	if (level === 0) {
+		return clauseCut(`[summary unavailable for message ${index}; call zoom(${index}, 1) for full text${reason}]`, NODE_TEXT_MAX);
+	}
+	const size = 2 ** level;
+	const first = index * size;
+	return clauseCut(`[summary unavailable for ${first}+${size}; call zoom(${first}, ${size}) to inspect children${reason}]`, NODE_TEXT_MAX);
+}
+
+export interface ContextTextCache {
+	get(key: string): string | undefined;
+	set(key: string, value: string): unknown;
+}
+
 /**
  * The request text of a node, from committed data alone: the message (or the two built halves) for the task, and the
  * node texts of the context lines for the chat. Nodes and log rows never change once written, so the same node and
  * shape give the same bytes on every call, before or after a restart.
  */
-export async function rebuild(runtime: Rt, context: Context, input: BuildInput, shape: string, texts: Map<string, string> = new Map()): Promise<{ chat: string; task: string }> {
+export async function rebuild(runtime: Rt, context: Context, input: BuildInput, shape: string, texts: ContextTextCache = new Map()): Promise<{ chat: string; task: string }> {
 	const { level, index } = input;
 	let task: string;
 	if (level === 0) {
@@ -386,7 +483,7 @@ export async function rebuild(runtime: Rt, context: Context, input: BuildInput, 
 		const entry = row === undefined ? undefined : await runtime.entry(row[0] as never, context);
 		const text = row === undefined || entry === undefined ? undefined : partText(entry, row[1]);
 		if (row === undefined || text === undefined) throw new Error(`message ${index} cannot be read for compaction`);
-		task = compactMessageTask(index, kindLabel(row[2]), text);
+		task = compactMessageTask(index, kindLabel(row[2]), clipCompactorInput(text, index));
 	} else {
 		const size = 2 ** level;
 		const first = index * size;
@@ -405,13 +502,15 @@ export async function rebuild(runtime: Rt, context: Context, input: BuildInput, 
 		for (let k = 0; k < count; k += 1) {
 			const at = first / 2 ** l;
 			const key = nodeKey(l, at);
-			// A built node never changes, so `texts` (the caller's bounded cache, first in first out) may hold it for good.
+			// A built node never changes, so `texts` (the caller's bounded SLRU/Map cache) may hold it safely.
 			let text = texts.get(key);
 			if (text === undefined) {
 				text = await snapshotNodeText(runtime as never, l, at);
 				if (text === undefined) throw new Error(`node ${key} of the context is missing`);
 				texts.set(key, text);
-				if (texts.size > CONTEXT_CACHE_MAX) texts.delete(texts.keys().next().value!);
+				if (texts instanceof Map && texts.size > CONTEXT_CACHE_MAX) {
+					texts.delete(texts.keys().next().value!);
+				}
 			}
 			lines += lineText([l, at, text]);
 			first += 2 ** l;
@@ -420,31 +519,55 @@ export async function rebuild(runtime: Rt, context: Context, input: BuildInput, 
 	return { chat: `<chat>\n${lines}</chat>`, task };
 }
 
+const isAbortError = (error: unknown, signal?: AbortSignal, timeoutSignal?: AbortSignal): boolean => {
+	if (signal?.aborted === true) return true;
+	if (timeoutSignal?.aborted === true) return false;
+	if ((error instanceof Error || error instanceof DOMException) && error.name === "TimeoutError") return false;
+	return (error instanceof Error || error instanceof DOMException) && error.name === "AbortError";
+};
+
 function makeTask(compactor: Compactor) {
-	const settle = async (runtime: Rt, context: Context, input: BuildInput, change: (q: Queue) => void, outcome: { text?: string; calls?: number; error?: string }): Promise<void> => {
+	const settle = async (
+		runtime: Rt,
+		context: Context,
+		input: BuildInput,
+		change: (q: Queue) => void,
+		outcome: { text?: string; calls?: number; error?: string; aborted?: boolean },
+	): Promise<void> => {
 		const key = nodeKey(input.level, input.index);
+		let settledStatus: string | undefined;
 		await runtime.commit(async (tx) => {
 			const q = await tx.doc(QueueDoc);
 			change(q);
-			const live = q.running.includes(key);
-			without(q.running, key);
+			// Explicit live-check on error, abort, and success settlement (specs/CompactorQueue.tla):
+			// a stale/duplicate task whose key is no longer running never corrupts `failed` or `streak`.
+			const settled = applyNodeSettlement(
+				q,
+				key,
+				input.level,
+				input.index,
+				outcome.aborted ? { aborted: true } : outcome.error !== undefined ? { error: outcome.error } : {},
+			);
+			settledStatus = settled.applied ? settled.status : undefined;
+			if (outcome.aborted) {
+				return { status: "terminal", outcome: { status: "aborted", reason: outcome.error ?? "the build was aborted" } };
+			}
 			if (outcome.error !== undefined) {
-				if (!q.failed.includes(key)) q.failed.push(key);
-				q.streak += 1;
-				q.lastError = outcome.error;
+				if (settled.applied && settled.status === "tombstoned") {
+					const fallback = tombstoneText(input.level, input.index, outcome.error);
+					await tx.doc(NodeDoc, key, { text: fallback, bytes: utf8Bytes(fallback) });
+					return { status: "terminal", outcome: { status: "completed", result: { key, bytes: utf8Bytes(fallback), calls: outcome.calls ?? 0 } } };
+				}
 				return { status: "terminal", outcome: { status: "failed", error: { message: outcome.error } } };
 			}
 			const text = outcome.text!;
-			// A task whose key is no longer running has been settled elsewhere; it creates nothing.
-			if (live) {
-				if (input.level === 0) without(q.leaves, input.index);
-				q.completed.push(key);
-				q.built += 1;
-				q.streak = 0;
+			if (settled.applied && settled.status === "completed") {
 				await tx.doc(NodeDoc, key, { text, bytes: utf8Bytes(text) });
 			}
 			return { status: "terminal", outcome: { status: "completed", result: { key, bytes: utf8Bytes(text), calls: outcome.calls ?? 0 } } };
 		}, context);
+		if (settledStatus === "completed") compactor.clearTripped();
+		else if (settledStatus === "tombstoned") compactor.noteTombstone();
 	};
 	const fail = (runtime: Rt, context: Context, input: BuildInput, message: string): Promise<void> => settle(runtime, context, input, () => {}, { error: compactor.clean(message) });
 
@@ -470,7 +593,11 @@ function makeTask(compactor: Compactor) {
 					const kept = built.slice(from);
 					await runtime.commit(() => ({ status: "running", checkpoint: { phase: "ask", shape: packShape(kept.length === 0 ? 0 : lineFirst(kept[0]!), kept.map((line) => line[0])), replies: [], calls: 0, errors: 0, at: runtime.now() } }), context);
 				} catch (error) {
-					runtime.signal.throwIfAborted();
+					if (isAbortError(error, runtime.signal)) {
+						runtime.signal?.throwIfAborted();
+						await settle(runtime, context, task.input, () => {}, { aborted: true });
+						return;
+					}
 					await fail(runtime, context, task.input, error instanceof Error ? error.message : String(error));
 				}
 			},
@@ -480,21 +607,49 @@ function makeTask(compactor: Compactor) {
 					// Every request re-reads the settings: the model, the consent and the credentials are checked now.
 					const settings = compactor.settings();
 					const model = compactorStatus(settings) === "configured" ? (resolveModel(runtime.models as Models, settings.compactor!.model!) as AnyModel | undefined) : undefined;
-					const verdict = model === undefined ? ({ ok: false, reason: "the compactor is not configured or its model is not available" } as const) : outboundVerdict(settings, model);
+					const verdict = model === undefined ? ({ ok: false, reason: "the compactor is not configured or its model is not available" } as const) : outboundVerdict(settings, model, runtime.models as Models);
 					if (model === undefined || !verdict.ok) return await fail(runtime, context, task.input, `not sent: ${verdict.ok ? "no model" : verdict.reason}`);
 					const scrub = compactor.scrubFor(verdict.strict);
 					const stamp = cp.at;
-					const built = await rebuild(runtime, context, task.input, cp.shape, compactor.contextTexts);					const messages: Message[] = [{ role: "user", content: [{ type: "text", text: scrub(built.chat) }, { type: "text", text: scrub(built.task) }], timestamp: stamp }];
+					const built = await rebuild(runtime, context, task.input, cp.shape, compactor.contextTexts);
+					const scrubbedSystem = scrub(compactor.systemPrompt());
+					const scrubbedChat = scrub(built.chat);
+					const messages: Message[] = [{ role: "user", content: [{ type: "text", text: scrubbedChat }, { type: "text", text: scrub(built.task) }], timestamp: stamp }];
 					for (const reply of cp.replies) {
-						messages.push({ role: "assistant", content: [{ type: "text", text: scrub(reply) }], api: model.api, provider: model.provider, model: model.id, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: stamp } as Message);
-						messages.push({ role: "user", content: [{ type: "text", text: tooLongRetry(utf8Bytes(reply), scrub(cut(reply))) }], timestamp: stamp });
+						const scrubbedReply = scrub(reply);
+						messages.push({ role: "assistant", content: [{ type: "text", text: scrubbedReply }], api: model.api, provider: model.provider, model: model.id, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, stopReason: "stop", timestamp: stamp } as Message);
+						messages.push({ role: "user", content: [{ type: "text", text: tooLongRetry(utf8Bytes(scrubbedReply), cut(scrubbedReply)) }], timestamp: stamp });
 					}
 					const thinking = withDefaults(settings).compactor.thinking;
-					const reply = await runtime.models.completeSimple(model, { systemPrompt: scrub(compactor.systemPrompt()), messages }, {
-						signal: AbortSignal.any([runtime.signal, AbortSignal.timeout(compactor.requestTimeoutMs())]),
-						telemetry: context.telemetry,
-						maxTokens: model.maxTokens > 0 ? Math.min(model.maxTokens, 8_192) : 8_192,
-						...(thinking === "off" ? {} : { reasoning: thinking as never }),
+					const prefixInput = {
+						provider: model.provider,
+						modelId: model.id,
+						systemPrompt: scrubbedSystem,
+						tools: undefined,
+						prefix: scrubbedChat,
+					};
+					const prefixKey = prefixFingerprint(prefixInput);
+					const reqTimeout = AbortSignal.timeout(compactor.requestTimeoutMs());
+					const reply = await compactor.prefixGate.run(
+						prefixKey,
+						() => runtime.models.completeSimple(model, { systemPrompt: scrubbedSystem, messages }, {
+							signal: AbortSignal.any([runtime.signal, reqTimeout]),
+							telemetry: context.telemetry,
+							maxTokens: model.maxTokens > 0 ? Math.min(model.maxTokens, 8_192) : 8_192,
+							...(thinking === "off" ? {} : { reasoning: thinking as never }),
+						}),
+						{
+							signal: runtime.signal,
+							shouldWarm: (res) => res.stopReason !== "error" && res.stopReason !== "aborted",
+							prefixTokens: estimatePrefixTokens(prefixInput),
+							minTokens: minCacheablePrefixTokens(model.provider, model.id),
+						},
+					).catch((err) => {
+						if (isAbortError(err, runtime.signal, reqTimeout)) throw err;
+						if (reqTimeout.aborted && !runtime.signal.aborted) {
+							throw new Error(`compactor request timed out after ${compactor.requestTimeoutMs()} ms`);
+						}
+						throw err;
 					});
 					runtime.signal.throwIfAborted();
 					const usage = reply.usage;
@@ -545,13 +700,17 @@ function makeTask(compactor: Compactor) {
 						return { status: "running", checkpoint: { ...cp, calls, replies } };
 					}, context);
 				} catch (error) {
-					runtime.signal.throwIfAborted();
+					if (isAbortError(error, runtime.signal)) {
+						runtime.signal?.throwIfAborted();
+						await settle(runtime, context, task.input, () => {}, { aborted: true });
+						return;
+					}
 					await fail(runtime, context, task.input, error instanceof Error ? error.message : String(error));
 				}
 			},
 		},
 		abort: async (task, runtime, context) => {
-			await settle(runtime, context, task.input, () => {}, { error: "the build was aborted" });
+			await settle(runtime, context, task.input, () => {}, { aborted: true });
 		},
 	});
 }
