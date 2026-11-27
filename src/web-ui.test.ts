@@ -1,14 +1,77 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import http, { type ServerResponse } from "node:http";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import test from "node:test";
 import { indexSnapshot, computeSnapshotPatch } from "./web-perf.ts";
 import { renderWebHtml } from "./web-ui.ts";
 
-const CHROME_PATH = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+function resolveChromeExecutable(): string {
+	const searched: string[] = [];
+	const pushCandidate = (candidate: string | undefined): void => {
+		if (candidate && candidate.length > 0 && !searched.includes(candidate)) {
+			searched.push(candidate);
+		}
+	};
+
+	pushCandidate(process.env.CHROME_PATH);
+	pushCandidate(process.env.PUPPETEER_EXECUTABLE_PATH);
+
+	if (process.platform === "win32") {
+		pushCandidate("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe");
+		pushCandidate("C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe");
+		if (process.env.LOCALAPPDATA) {
+			pushCandidate(join(process.env.LOCALAPPDATA, "Google", "Chrome", "Application", "chrome.exe"));
+		}
+		pushCandidate("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe");
+		pushCandidate("C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe");
+	} else if (process.platform === "darwin") {
+		pushCandidate("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+		pushCandidate("/Applications/Chromium.app/Contents/MacOS/Chromium");
+	} else {
+		pushCandidate("/usr/bin/google-chrome");
+		pushCandidate("/usr/bin/google-chrome-stable");
+		pushCandidate("/usr/bin/chromium");
+		pushCandidate("/usr/bin/chromium-browser");
+		pushCandidate("/snap/bin/chromium");
+	}
+
+	const pathNames =
+		process.platform === "win32"
+			? ["chrome.exe", "msedge.exe"]
+			: ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"];
+	for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+		if (!dir) continue;
+		for (const name of pathNames) {
+			pushCandidate(join(dir, name));
+		}
+	}
+
+	const pwBase = process.env.PLAYWRIGHT_BROWSERS_PATH || join(homedir(), ".cache", "ms-playwright");
+	if (existsSync(pwBase)) {
+		try {
+			const dirs = readdirSync(pwBase)
+				.filter((d) => d.startsWith("chromium-"))
+				.sort()
+				.reverse();
+			for (const d of dirs) {
+				pushCandidate(join(pwBase, d, "chrome-linux64", "chrome"));
+				pushCandidate(join(pwBase, d, "chrome-linux", "chrome"));
+				pushCandidate(join(pwBase, d, "chrome-mac", "Chromium.app", "Contents", "MacOS", "Chromium"));
+				pushCandidate(join(pwBase, d, "chrome-win", "chrome.exe"));
+			}
+		} catch {
+			// Ignore unreadable cache directory.
+		}
+	}
+
+	for (const candidate of searched) {
+		if (existsSync(candidate)) return candidate;
+	}
+	throw new Error(`Chrome executable not found; searched: ${searched.join(", ")}`);
+}
 
 interface CdpSession {
 	send(method: string, params?: Record<string, unknown>): Promise<unknown>;
@@ -19,15 +82,14 @@ interface CdpSession {
 }
 
 async function withChromePage(url: string, fn: (cdp: CdpSession) => Promise<void>): Promise<void> {
-	if (!existsSync(CHROME_PATH)) {
-		throw new Error(`Chrome executable not found at ${CHROME_PATH}`);
-	}
+	const chromePath = resolveChromeExecutable();
 	const userDir = mkdtempSync(join(tmpdir(), "piro-cdp-webui-"));
 	const chrome = spawn(
-		CHROME_PATH,
+		chromePath,
 		[
 			"--headless=new",
 			"--disable-gpu",
+			...(process.platform === "linux" ? ["--no-sandbox", "--disable-dev-shm-usage"] : []),
 			"--no-first-run",
 			"--no-default-browser-check",
 			"--remote-debugging-port=0",
@@ -57,12 +119,26 @@ async function withChromePage(url: string, fn: (cdp: CdpSession) => Promise<void
 		});
 
 		const cdpPort = new URL(wsBrowserUrl).port;
-		const targets = (await fetch(`http://127.0.0.1:${cdpPort}/json/list`).then((r) => r.json())) as Array<{
-			type: string;
-			webSocketDebuggerUrl: string;
-		}>;
-		const pageTarget = targets.find((t) => t.type === "page") ?? targets[0];
-		assert.ok(pageTarget?.webSocketDebuggerUrl, "Expected CDP page target");
+		let pageTarget: { type: string; webSocketDebuggerUrl?: string } | undefined;
+		let lastTargets: Array<{ type: string; webSocketDebuggerUrl?: string }> = [];
+		const targetDeadline = Date.now() + 3_000;
+		while (Date.now() < targetDeadline) {
+			const res = await fetch(`http://127.0.0.1:${cdpPort}/json/list`);
+			if (res.ok) {
+				lastTargets = (await res.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
+				pageTarget = lastTargets.find((t) => t.type === "page" && Boolean(t.webSocketDebuggerUrl))
+					?? lastTargets.find((t) => Boolean(t.webSocketDebuggerUrl));
+				if (pageTarget?.webSocketDebuggerUrl) break;
+			}
+			await new Promise((r) => setTimeout(r, 50));
+		}
+		if (!pageTarget?.webSocketDebuggerUrl) {
+			const created = await fetch(`http://127.0.0.1:${cdpPort}/json/new?about:blank`, { method: "PUT" })
+				.then((r) => (r.ok ? r.json() : undefined))
+				.catch(() => undefined) as { type: string; webSocketDebuggerUrl?: string } | undefined;
+			if (created?.webSocketDebuggerUrl) pageTarget = created;
+		}
+		assert.ok(pageTarget?.webSocketDebuggerUrl, `Expected CDP page target; got ${JSON.stringify(lastTargets)}`);
 
 		ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
 		await new Promise<void>((resolve, reject) => {

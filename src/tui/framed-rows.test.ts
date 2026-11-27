@@ -294,6 +294,16 @@ function makeMockStreams(columns = 100, rows = 28) {
 	return { stdout, stdin, chunks };
 }
 
+async function waitForChunks(chunks: string[], pred: (text: string) => boolean, timeoutMs = 1500): Promise<string> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const joined = chunks.join("");
+		if (pred(joined)) return joined;
+		await new Promise((r) => setTimeout(r, 10));
+	}
+	return chunks.join("");
+}
+
 function makeStubRuntime(entries: EntryRecord[], pendingItems: Array<{ text: string; source: string; member: string | null }> = []) {
 	const rt = {
 		paths: { auth: "/tmp/no-auth.json" },
@@ -397,28 +407,25 @@ describe("F-19 & F-24: pane.ts live colors, App rowCache theme key, queued CRLF,
 			const { stdout, stdin, chunks } = makeMockStreams(100, 28);
 			const rt = makeStubRuntime(entries, pending);
 			const bus = createStatusBus();
-			const instance = render(createElement(App, { rt, banners: [], bus }), { exitOnCtrlC: false, stdout, stdin, patchConsole: false });
+			const instance = render(createElement(App, { rt, banners: [], bus }), { exitOnCtrlC: false, stdout, stdin, patchConsole: false, interactive: true });
 			try {
-				await new Promise((r) => setTimeout(r, 80));
-				const initialAnsi = chunks.join("");
 				const crimsonAccent = hexToAnsiRgb(getTheme("crimson").colors.accent);
+				const initialAnsi = await waitForChunks(chunks, (s) => s.includes(crimsonAccent));
 				assert.ok(initialAnsi.includes(crimsonAccent), `Initial App render should use Crimson Obsidian accent (${crimsonAccent})`);
 				assert.ok(!initialAnsi.includes("queued second line"), "Queued preview must not inject CR/LF second line");
 				// Switch live theme to Emerald -> App rowCache must miss/re-render with Emerald accent, NOT stale Crimson hex
 				chunks.length = 0;
 				activateTuiTheme("emerald");
-				await new Promise((r) => setTimeout(r, 80));
-				const emeraldAnsi = chunks.join("");
 				const emeraldAccent = hexToAnsiRgb(getTheme("emerald").colors.accent);
+				const emeraldAnsi = await waitForChunks(chunks, (s) => s.includes(emeraldAccent));
 				assert.ok(emeraldAnsi.includes(emeraldAccent), `App must re-render with Emerald accent (${emeraldAccent}) after activateTuiTheme("emerald")`);
 				assert.ok(!emeraldAnsi.includes(crimsonAccent), "App must not emit stale Crimson hex after theme switch");
 
 				// Switch live theme to Paper -> App rowCache must miss/re-render with Paper accent
 				chunks.length = 0;
 				activateTuiTheme("paper");
-				await new Promise((r) => setTimeout(r, 80));
-				const paperAnsi = chunks.join("");
 				const paperAccent = hexToAnsiRgb(getTheme("paper").colors.accent);
+				const paperAnsi = await waitForChunks(chunks, (s) => s.includes(paperAccent));
 				assert.ok(paperAnsi.includes(paperAccent), `App must re-render with Paper accent (${paperAccent}) after activateTuiTheme("paper")`);
 
 				// Shrink columns below 11 -> App must clamp frameWidth <= columns - 1 without overflowing
@@ -426,8 +433,8 @@ describe("F-19 & F-24: pane.ts live colors, App rowCache theme key, queued CRLF,
 				stdout.rows = 12;
 				stdout.emit("resize");
 				chunks.length = 0;
-				await new Promise((r) => setTimeout(r, 80));
-				const narrowOut = chunks.join("").replace(/\u001B\[[0-9;?]*[A-Za-z]/gu, "");
+				const narrowRaw = await waitForChunks(chunks, (s) => s.replace(/\u001B\[[0-9;?]*[A-Za-z]/gu, "").trim().length > 0);
+				const narrowOut = narrowRaw.replace(/\u001B\[[0-9;?]*[A-Za-z]/gu, "");
 				for (const row of narrowOut.split(/\r?\n/u)) {
 					if (row.trim().length === 0) continue;
 					assert.ok([...row].length <= 6, `Narrow frame row overflowed columns=6: ${JSON.stringify(row)}`);
@@ -456,18 +463,20 @@ describe("F-19 & F-24: pane.ts live colors, App rowCache theme key, queued CRLF,
 		const { stdout, stdin, chunks } = makeMockStreams(90, 18);
 		const rt = makeStubRuntime(entries);
 		const bus = createStatusBus();
-		const instance = render(createElement(App, { rt, banners: [], bus }), { exitOnCtrlC: false, stdout, stdin, patchConsole: false });
+		const instance = render(createElement(App, { rt, banners: [], bus }), { exitOnCtrlC: false, stdout, stdin, patchConsole: false, interactive: true });
 		try {
-			await new Promise((r) => setTimeout(r, 60));
+			await waitForChunks(chunks, (s) => s.includes("filler entry 0"));
 			// Open search with Ctrl+F, type "needle", then press Tab to toggle from filter=only (1 row) to all (18 rows).
+			chunks.length = 0;
 			stdin.write("\x06");
-			await new Promise((r) => setTimeout(r, 20));
+			await waitForChunks(chunks, (s) => s.includes("Search:"));
+			chunks.length = 0;
 			stdin.write("needle");
-			await new Promise((r) => setTimeout(r, 40));
+			await waitForChunks(chunks, (s) => s.includes("needle target entry"));
 			chunks.length = 0;
 			stdin.write("\t");
-			await new Promise((r) => setTimeout(r, 60));
-			const afterToggle = chunks.join("").replace(/\u001B\[[0-9;?]*[A-Za-z]/gu, "");
+			const afterToggleRaw = await waitForChunks(chunks, (s) => s.replace(/\u001B\[[0-9;?]*[A-Za-z]/gu, "").includes("needle target entry"));
+			const afterToggle = afterToggleRaw.replace(/\u001B\[[0-9;?]*[A-Za-z]/gu, "");
 			assert.ok(afterToggle.includes("needle target entry"), "Toggling Tab from filtered -> all must scroll target match into viewport (not use stale pre-toggle 1-match totalRows)");
 		} finally {
 			instance.unmount();
