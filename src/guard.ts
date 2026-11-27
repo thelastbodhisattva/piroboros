@@ -175,7 +175,7 @@ export function shellPathRefusal(command: unknown, cwd: string | undefined, conf
 				const target = resolve(fwd + text.slice(end).split(WORD_BREAK, 1)[0]);
 				let real = target;
 				try { real = canonicalize(target); } catch { /* keep the lexical path */ }
-				if (!folders.some((f) => isInside(f.entry, real)) || WIDE_SECRET.some((p) => p.test(real.split(/[\\/]/u).pop() ?? ""))) return `the command names a protected location${hint}`;
+				if (!folders.some((f) => isInside(f.entry, real)) || matchesSecretName(WIDE_SECRET, real.split(/[\\/]/u).pop() ?? "")) return `the command names a protected location${hint}`;
 			}
 		}
 	}
@@ -208,7 +208,7 @@ function homeSkillsRead(
 ): boolean {
 	// The canonical skills folder must be exactly <home>/skills: a link or junction that points it elsewhere opens nothing.
 	const skills = canonicalize(join(config.home, "skills"), undefined, realMemo, statMemo, canonMemo);
-	return samePath(skills, join(canonicalize(config.home, undefined, realMemo, statMemo, canonMemo), "skills")) && isInside(skills, target) && !SECRET_BASENAME.some((pattern) => pattern.test(base));
+	return samePath(skills, join(canonicalize(config.home, undefined, realMemo, statMemo, canonMemo), "skills")) && isInside(skills, target) && !matchesSecretName(SECRET_BASENAME, base);
 }
 
 // Names refused inside an allowed folder: the secret names above plus whole-basename credential files (source files such as tokenizer.ts stay open).
@@ -251,6 +251,11 @@ export function checkAllowEntries(config: GuardConfig): void {
 
 const isGitSegment = (part: string): boolean => part.replace(/[. ]+$/u, "").toLowerCase() === ".git";
 
+const matchesSecretName = (patterns: readonly RegExp[], base: string): boolean => {
+	const trimmed = base.replace(/[. ]+$/u, "");
+	return patterns.some((pattern) => pattern.test(base) || (trimmed.length > 0 && pattern.test(trimmed)));
+};
+
 async function homeSkillsReadAsync(
 	target: string,
 	base: string,
@@ -263,13 +268,13 @@ async function homeSkillsReadAsync(
 		canonicalizeAsync(join(config.home, "skills"), undefined, realMemo, statMemo, canonMemo),
 		canonicalizeAsync(config.home, undefined, realMemo, statMemo, canonMemo),
 	]);
-	return samePath(skills, join(homeReal, "skills")) && isInside(skills, target) && !SECRET_BASENAME.some((pattern) => pattern.test(base));
+	return samePath(skills, join(homeReal, "skills")) && isInside(skills, target) && !matchesSecretName(SECRET_BASENAME, base);
 }
 
 // Names refused inside an allowed folder `entry`, or undefined.
 function allowedNameRefusal(entry: string, target: string, base: string, write: boolean): string | undefined {
 	const below = segments(relative(entry, target));
-	if (WIDE_SECRET.some((pattern) => pattern.test(base))) return "that file name looks like a credential file";
+	if (matchesSecretName(WIDE_SECRET, base)) return "that file name looks like a credential file";
 	if (below.some((part) => SECRET_DIRS.has(part.toLowerCase()))) return "that folder holds credentials";
 	if (write && below.some(isGitSegment)) return "the .git folder is not writable by tools";
 	return undefined;
@@ -292,7 +297,7 @@ function evaluate(
 		const target = targetAlreadyCanonical ? path : canonicalize(path, cwd, realMemo, statMemo, canonMemo);
 		const lastSep = Math.max(target.lastIndexOf("/"), target.lastIndexOf("\\"));
 		const base = lastSep < 0 ? target : target.slice(lastSep + 1);
-		if (ENV_BASENAME.some((pattern) => pattern.test(base))) return { allowed: false, reason: "environment files (.env) are not accessible to tools" };
+		if (matchesSecretName(ENV_BASENAME, base)) return { allowed: false, reason: "environment files (.env) are not accessible to tools" };
 		if (write && segments(target).some(isGitSegment)) return { allowed: false, reason: "the .git folder is not writable by tools" };
 		const folders = allowedFolders(config);
 		for (const [at, root] of denyRoots(config, realMemo, statMemo, canonMemo).entries()) {
@@ -380,7 +385,7 @@ export async function checkReadWithInnerDenyRootsAsync(
 		]);
 		const lastSep = Math.max(target.lastIndexOf("/"), target.lastIndexOf("\\"));
 		const base = lastSep < 0 ? target : target.slice(lastSep + 1);
-		if (ENV_BASENAME.some((pattern) => pattern.test(base))) {
+		if (matchesSecretName(ENV_BASENAME, base)) {
 			return { verdict: { allowed: false, reason: "environment files (.env) are not accessible to tools" }, innerDenyRoots: [] };
 		}
 		const folders = allowedFolders(config);

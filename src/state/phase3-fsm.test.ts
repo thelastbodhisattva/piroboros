@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { canonicalize } from "../paths.ts";
 import { ConclavePipelineController, initialConclavePipelineState, transitionConclavePipeline } from "./conclave-fsm.ts";
@@ -72,14 +73,18 @@ describe("Phase 3 Explicit State Machines (All 16 New Audit FSMs)", () => {
 	});
 
 	it("4. SkillTrust enforces IntegrityVerifiedTrust, ProjectContainment, and ReadHashMatchesApproved", () => {
+		const projCwd = resolve(process.cwd(), "skills-test-cwd");
+		const outsideFile = resolve(process.cwd(), "outside.md");
 		let st = initialSkillTrustState();
 		st = transitionSkillTrust(st, { type: "load_store", integrityValid: false, entries: {} }).state;
 		assert.equal(st.phase, "integrity_blocked");
-		assert.equal(evaluateSkillDecision(st, process.cwd(), `${process.cwd()}/skills/a.md`, "abc").decision, "integrity_blocked");
+		assert.equal(evaluateSkillDecision(st, projCwd, join(projCwd, "skills", "a.md"), "abc").decision, "integrity_blocked");
 
 		st = transitionSkillTrust(st, { type: "load_store", integrityValid: true, entries: {} }).state;
-		const outside = transitionSkillTrust(st, { type: "record_answer", cwd: process.cwd(), file: "C:/Windows/outside.md", sha256: "abc", trusted: true });
+		const outside = transitionSkillTrust(st, { type: "record_answer", cwd: projCwd, file: outsideFile, sha256: "abc", trusted: true });
 		assert.equal(outside.ok, false);
+		const relEscape = transitionSkillTrust(st, { type: "record_answer", cwd: projCwd, file: "../outside.md", sha256: "abc", trusted: true });
+		assert.equal(relEscape.ok, false);
 
 		assert.notEqual(skillTrustKey("/repoA", "/shared/SKILL.md"), skillTrustKey("/repoB", "/shared/SKILL.md"));
 		assert.equal(verifySkillReadHash([{ file: "/proj/SKILL.md", hash: "aaa" }], canonicalize("/proj/SKILL.md"), "bbb").allowed, false);

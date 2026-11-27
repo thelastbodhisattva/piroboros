@@ -41,7 +41,8 @@ const foldPath = (p: string): string => (process.platform === "win32" || process
 
 /** Scopes trust records strictly by `(canonicalCwd, canonicalFile)` so a project skill symlinked across repos cannot inherit trust. */
 export function skillTrustKey(cwd: string, file: string): string {
-	return `${foldPath(canonicalize(cwd))}\0${foldPath(canonicalize(file))}`;
+	const canonCwd = canonicalize(cwd);
+	return `${foldPath(canonCwd)}\0${foldPath(canonicalize(file, canonCwd))}`;
 }
 
 export function initialSkillTrustState(): SkillTrustState {
@@ -62,7 +63,7 @@ export function evaluateSkillDecision(
 		return { decision: "integrity_blocked", reason: "skills-trust integrity check failed" };
 	}
 	const canonCwd = canonicalize(cwd);
-	const canonFile = canonicalize(file);
+	const canonFile = canonicalize(file, canonCwd);
 	if (!isInside(canonCwd, canonFile)) {
 		return { decision: "integrity_blocked", reason: "project skill resolves outside working directory" };
 	}
@@ -140,7 +141,7 @@ export function transitionSkillTrust(
 				};
 			}
 			const canonCwd = canonicalize(event.cwd);
-			const canonFile = canonicalize(event.file);
+			const canonFile = canonicalize(event.file, canonCwd);
 			if (!isInside(canonCwd, canonFile)) {
 				return {
 					ok: false,
