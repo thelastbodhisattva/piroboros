@@ -4,7 +4,7 @@ import { posix, win32 } from "node:path";
 import { err, ExecutionError, ok, type Result, type ShellExecResult } from "@earendil-works/pi-durable/env";
 import type { ShellEnv } from "../durable.ts";
 import { sgrStripper } from "../shell.ts";
-import { bwrapArgs, type Confine, type ConfineDeps, seccompExec, within } from "./confine.ts";
+import { bwrapArgs, type Confine, type ConfineDeps, seccompExec, validatePlaces, within } from "./confine.ts";
 import type { DockerConf } from "./docker.ts";
 
 // The WSL runner and bubblewrap in WSL (P27e2). Every call is wsl.exe with an argv array, never a shell string; the pattern is LayerFS 1.1.0's
@@ -65,14 +65,14 @@ export async function call(d: WslDeps, w: Who, what: string, script: string, arg
 
 const RESOLVE = 'printf "%s\\n" "$WSL_DISTRO_NAME" "$(id -u)" "$(id -g)" "$(id -un)" "$(getent passwd "$(id -un)" | cut -d: -f6)" "$(uname -r)" "$(test -x /usr/bin/bwrap && echo 1)" "$(wslinfo --networking-mode 2>/dev/null)"; cat /proc/self/mounts';
 const LOGIN = 'printf "\\001S"; printf "%s\\0" "$PATH" "${LANG:-C.UTF-8}" "$(readlink -f /etc/resolv.conf)"; printf "\\001E"';
-export const WSLPATH = 'for p; do wslpath -a -u "$p" || echo; done';
-const REALPATH = 'for p; do realpath -e -- "$p" 2>/dev/null || echo; done';
+export const WSLPATH = 'for p; do wslpath -a -u "$p" 2>/dev/null | tr -d "\\n" || true; printf "\\0"; done';
+const REALPATH = 'for p; do realpath -e -- "$p" 2>/dev/null | tr -d "\\n" || true; printf "\\0"; done';
 const PIDRUN = 'echo $$ > "$1"; shift; exec "$@"';
 const KILL = 'kill -KILL "$(cat -- "$1")" 2>/dev/null; rm -f -- "$1"';
 // Runs inside the sandbox: write and remove a file in the Workspace, no auth.json, a readable resolv.conf, no Windows program, no System32, nothing listed in the live project folder, then the
 // node version and what each masked mount lists.
 const SELF_TEST = 'm="$1/.piroboros-selftest"; : > "$m" || { echo "the Workspace is not writable"; exit 1; }; rm -f "$m"; [ ! -e "$2/auth.json" ] || { echo "auth.json is visible"; exit 1; }; [ "$3" = 0 ] || [ -r /etc/resolv.conf ] || { echo "resolv.conf is not readable"; exit 1; }; command -v perl >/dev/null && { perl -e \'socket(S,40,1,0) and exit 1; exit($!+0==97?0:2)\' || { echo "an AF_VSOCK socket can be created"; exit 1; }; }; if "$4" >/dev/null 2>&1; then echo "a Windows program ran"; exit 1; fi; [ ! -e "$5" ] || { echo "the Windows System32 folder is visible"; exit 1; }; [ -z "$6" ] || [ -z "$(ls -A -- "$6" 2>/dev/null)" ] || { echo "the live project is visible"; exit 1; }; echo "node $(node --version 2>/dev/null || echo none)"; shift 6; for m; do echo "mount $m"; ls -A "$m" 2>/dev/null; done; true';
-export const WRAPPER = 'IFS= read -rd "" c; exec bash -c "$c"';
+export const WRAPPER = 'IFS= read -rd "" c; exec bash -c -- "$c"';
 
 export interface WslInfo { distro: string; user: string; uid: string; gid: string; home: string; net: string; mounts: string[] }
 
@@ -114,7 +114,8 @@ async function settled<T>(d: WslDeps, who: Who, fn: (real: (p: string) => string
 		const ask = new Set<string>();
 		const out = fn((p) => { if (known.has(p)) return known.get(p); ask.add(p); return undefined; });
 		if (ask.size === 0) return out;
-		const lines = (await call(d, who, "resolving sandbox paths", REALPATH, [...ask])).split("\n");
+		const raw = await call(d, who, "resolving sandbox paths", REALPATH, [...ask]);
+		const lines = raw.includes("\0") ? raw.split("\0") : raw.split("\n");
 		[...ask].forEach((p, i) => known.set(p, lines[i] || undefined));
 	}
 	throw new Error("resolving sandbox paths did not settle");
@@ -125,6 +126,7 @@ async function settled<T>(d: WslDeps, who: Who, fn: (real: (p: string) => string
  * translate the Windows paths, create the ext4 folders, build the argv and run the self-test. A refusal throws; a failed check throws SelfTestError.
  */
 export async function wslPick(s: { network: boolean; distro?: string }, d: ConfineDeps, ws: string, p: WslPlan): Promise<{ confine: Confine; label: string; notice: string[] }> {
+	validatePlaces(p.places);
 	const w = d.wsl!;
 	if (/^docker-desktop/iu.test(s.distro ?? "")) throw new Error("workspace.wsl.distro names Docker Desktop's own distro, which cannot run commands");
 	let info: WslInfo;
@@ -141,7 +143,8 @@ export async function wslPick(s: { network: boolean; distro?: string }, d: Confi
 	if (!existsSync(win32.join(selftest, "w.exe"))) { mkdirSync(selftest, { recursive: true }); copyFileSync(win32.join(w.systemRoot, "System32", "whoami.exe"), win32.join(selftest, "w.exe")); }
 	const system32 = win32.join(w.systemRoot, "System32");
 	const wins = [...new Set([ws, d.wsRoot, d.piroHome, ...d.deny, selftest, system32, ...(p.project === "" ? [] : [p.project])])];
-	const out = (await call(w, who, "translating paths", WSLPATH, wins.map((x) => win32.resolve(x)))).split("\n");
+	const wslRaw = await call(w, who, "translating paths", WSLPATH, wins.map((x) => win32.resolve(x)));
+	const out = wslRaw.includes("\0") ? wslRaw.split("\0") : wslRaw.split("\n");
 	const to = new Map(wins.map((x, i) => [x, out[i] ?? ""]));
 	const lin = (x: string): string => to.get(x) ?? "";
 	if (!info.mounts.some((m) => within(m, lin(ws)))) throw new Error(`${ws} is not on a local Windows drive`);
@@ -154,7 +157,20 @@ export async function wslPick(s: { network: boolean; distro?: string }, d: Confi
 	const c = { ws: wsLin, cwd: wsLin, net: s.network, path: login.path.join(":"), project: p.project === "" ? undefined : lin(p.project), wsl: { mounts: info.mounts, nm, env, extra: [] as string[] } };
 	const test = ["sh", "-c", SELF_TEST, "sh", wsLin, lin(d.piroHome), s.network ? "1" : "0", `${lin(selftest)}/w.exe`, lin(system32), c.project ?? "", ...info.mounts];
 	const built = await settled(w, who, (real) => {
-		const dl: ConfineDeps = { ...d, platform: "linux", home: info.home, piroHome: lin(d.piroHome), wsRoot: lin(d.wsRoot), deny: d.deny.map(lin).filter((x) => x !== ""), allowed: () => true, real, read: () => undefined };
+		const realHome = real(info.home) ?? info.home;
+		const blocked = [
+			lin(d.piroHome),
+			lin(d.wsRoot),
+			...(p.project === "" ? [] : [lin(p.project)]),
+			...d.deny.map(lin),
+			`${realHome}/.ssh`,
+			`${realHome}/.pi`,
+			`${realHome}/.claude`,
+			`${realHome}/.aws`,
+			`${realHome}/.gnupg`,
+			...info.mounts,
+		].filter((x) => x !== "");
+		const dl: ConfineDeps = { ...d, platform: "linux", home: info.home, piroHome: lin(d.piroHome), wsRoot: lin(d.wsRoot), deny: d.deny.map(lin).filter((x) => x !== ""), allowed: (path) => !blocked.some((root) => within(root, path) || within(path, root)), real, read: () => undefined };
 		return { real: bwrapArgs(dl, c, []), test: bwrapArgs(dl, { ...c, wsl: { ...c.wsl, extra: [lin(selftest)] } }, test) };
 	});
 	const ran = await w.run(via(who, seccompExec("/usr/bin/bwrap", built.test.args)), { timeoutMs: 20_000 });
@@ -194,6 +210,9 @@ export async function execWsl(w: { ws: string; confine: Confine; deps: ConfineDe
 	const c = w.confine.wsl!;
 	const d = w.deps.wsl!;
 	const rel = posixOf(win32.relative(w.ws, cwd));
+	if (rel === ".." || rel.startsWith("../") || rel.startsWith("/")) {
+		return err(new ExecutionError("spawn_error", "confinement backend unavailable: working directory escapes confined Workspace"));
+	}
 	// The guard sets GIT_CEILING_DIRECTORIES for a plain Workspace; its value here is the Linux form of the Workspace's parent.
 	const ceiling = options?.env?.GIT_CEILING_DIRECTORIES === undefined ? [] : ["--setenv", "GIT_CEILING_DIRECTORIES", posix.dirname(c.ws)];
 	const pid = `${c.ext4}/run/${process.pid}-${++seq}.pid`;

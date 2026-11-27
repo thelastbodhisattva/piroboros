@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { REDACTION_MARKER, redactJsonValue, redactSensitive } from "../../redact.ts";
+import { isRetrievableMemoryState, transitionMemoryRecord, type MemoryLifecycleState } from "../../state/memory-lifecycle-fsm.ts";
 import { isCharacterRule, scanMemoryText } from "./scanner.ts";
 
 // The scrub is pure and lives in src/redact.ts; re-exported so store consumers keep one import site.
@@ -415,9 +416,20 @@ export function validateMemoryContent(value: unknown): string {
 	return content;
 }
 
+const normalizeProjectCache = new Map<string, string>();
+const NORMALIZE_PROJECT_CACHE_MAX = 32;
+
 function normalizeProject(project: string): string {
+	let cached = normalizeProjectCache.get(project);
+	if (cached !== undefined) return cached;
 	const normalized = resolve(project.trim());
-	return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+	cached = process.platform === "win32" ? normalized.toLowerCase() : normalized;
+	if (normalizeProjectCache.size >= NORMALIZE_PROJECT_CACHE_MAX) {
+		const oldest = normalizeProjectCache.keys().next().value;
+		if (oldest !== undefined) normalizeProjectCache.delete(oldest);
+	}
+	normalizeProjectCache.set(project, cached);
+	return cached;
 }
 
 function projectKey(project: string | null | undefined): string {
@@ -644,17 +656,70 @@ function rawWindow<TId>(map: readonly RawGroupEntry<TId>[], start: number, lengt
 	return out;
 }
 
+const safeMatchQueryCache = new Map<string, string>();
+const SAFE_MATCH_QUERY_CACHE_MAX = 64;
+
 /** Convert free text into literal FTS5 terms; operators and punctuation never reach MATCH. */
 export function tokenizeSearch(value: string): string[] {
 	text(value, "query");
+	let ascii = true;
+	for (let i = 0; i < value.length; i++) {
+		if (value.charCodeAt(i) >= 0x80) {
+			ascii = false;
+			break;
+		}
+	}
+	if (ascii) {
+		const seen = new Set<string>();
+		const out: string[] = [];
+		const len = value.length;
+		let i = 0;
+		while (i < len && out.length < 32) {
+			let c = value.charCodeAt(i);
+			if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 45)) {
+				i += 1;
+				continue;
+			}
+			const start = i;
+			let hasWord = c !== 45;
+			i += 1;
+			while (i < len) {
+				c = value.charCodeAt(i);
+				if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95) {
+					hasWord = true;
+					i += 1;
+				} else if (c === 45) {
+					i += 1;
+				} else {
+					break;
+				}
+			}
+			if (hasWord) {
+				const tok = i - start > 128 ? value.slice(start, start + 128) : value.slice(start, i);
+				if (!seen.has(tok)) {
+					seen.add(tok);
+					out.push(tok);
+				}
+			}
+		}
+		return out;
+	}
 	const tokens = value.normalize("NFKC").match(/[\p{L}\p{N}_-]+/gu) ?? [];
 	return [...new Set(tokens.filter((token) => /[\p{L}\p{N}_]/u.test(token)).map((token) => token.slice(0, 128)))].slice(0, 32);
 }
 
 export function toSafeMatchQuery(value: string): string {
+	const cached = safeMatchQueryCache.get(value);
+	if (cached !== undefined) return cached;
 	const tokens = tokenizeSearch(value);
 	if (tokens.length === 0) throw new Error("query must contain searchable text");
-	return tokens.map((token) => `"${token.replaceAll('"', '""')}"`).join(" ");
+	const out = tokens.map((token) => `"${token.replaceAll('"', '""')}"`).join(" ");
+	if (safeMatchQueryCache.size >= SAFE_MATCH_QUERY_CACHE_MAX) {
+		const oldest = safeMatchQueryCache.keys().next().value;
+		if (oldest !== undefined) safeMatchQueryCache.delete(oldest);
+	}
+	safeMatchQueryCache.set(value, out);
+	return out;
 }
 
 function parseMetadata(value: unknown): Record<string, unknown> {
@@ -716,10 +781,17 @@ function parseProvenance(value: unknown): unknown[] {
 const BM25_COLUMN_ALIAS = "bm25_rank";
 
 const MEMORY_COLUMN_NAMES = ["id", "kind", "content", "content_hash", "scope", "project", "tags", "importance", "state", "version", "expires_at", "supersedes", "provenance", "memory_group_id", "part", "parts", "created_at", "updated_at"] as const;
+const MEMORY_COLUMNS_PLAIN = MEMORY_COLUMN_NAMES.join(", ");
+const MEMORY_COLUMNS_M = MEMORY_COLUMN_NAMES.map((column) => `m.${column}`).join(", ");
 const MUTATION_COLUMNS = "id, memory_id, idempotency_key, actor, reason, transition, prev_version, new_version, policy_version, created_at, details_json";
+const RETRIEVABLE_STATES_SQL = RETRIEVABLE_MEMORY_STATES.map((state) => `'${state}'`).join(", ");
+const MEMORY_KIND_SET = new Set<string>(MEMORY_KINDS);
+const MEMORY_STATE_SET = new Set<string>(MEMORY_STATES);
 /** One column list for every memory read, so a new governance column can never be missed. */
 function memoryColumns(alias?: string): string {
-	return MEMORY_COLUMN_NAMES.map((column) => (alias ? `${alias}.${column}` : column)).join(", ");
+	if (alias === undefined) return MEMORY_COLUMNS_PLAIN;
+	if (alias === "m") return MEMORY_COLUMNS_M;
+	return MEMORY_COLUMN_NAMES.map((column) => `${alias}.${column}`).join(", ");
 }
 
 /** The lossy projection the tool renders; full records stay available through the typed read paths. */
@@ -730,7 +802,7 @@ function memoryResult(memory: MemoryRecord): SearchResult {
 /** Unresolved conflicts stay visible by default; every other state is history a caller opts into. */
 function stateWhere(alias: string, includeAllStates: boolean | undefined): string {
 	if (includeAllStates === true) return "1 = 1";
-	return `${alias}.state IN (${RETRIEVABLE_MEMORY_STATES.map((state) => `'${state}'`).join(", ")})`;
+	return `${alias}.state IN (${RETRIEVABLE_STATES_SQL})`;
 }
 
 export class AkashicStore {
@@ -738,6 +810,7 @@ export class AkashicStore {
 	/** Resolved once per open, so the write path can never validate against different ceilings. */
 	readonly limits: MemoryLimits;
 	private readonly db: DatabaseSync;
+	private readonly stmtCache = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
 	private depth = 0;
 	/** §18.6 reassembly counter: incremented by getMemoryGroup only (listMemoriesByGroup returns parts and the
 	 * consolidation path re-chunks). Per store instance; readable via stats().reassembly. */
@@ -748,7 +821,8 @@ export class AkashicStore {
 		this.limits = resolveMemoryLimits(limitsPath);
 		if (databasePath !== ":memory:") mkdirSync(dirname(databasePath), { recursive: true });
 		this.db = new DatabaseSync(databasePath);
-		this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
+		this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;");
+		try { this.db.exec("PRAGMA mmap_size = 67108864;"); } catch { /* ignore if unsupported */ }
 		this.db.exec(`
 			CREATE TABLE IF NOT EXISTS memories (
 				rowid INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -772,8 +846,7 @@ export class AkashicStore {
 				created_at INTEGER NOT NULL,
 				updated_at INTEGER NOT NULL
 			);
-			CREATE UNIQUE INDEX IF NOT EXISTS memories_scope_content ON memories(scope, project_key, content_hash);
-			CREATE INDEX IF NOT EXISTS memories_scope_updated ON memories(scope, project_key, updated_at DESC);
+			CREATE INDEX IF NOT EXISTS memories_scope_updated ON memories(scope, project_key, updated_at DESC, id ASC);
 			CREATE TABLE IF NOT EXISTS memory_mutations (
 				id INTEGER PRIMARY KEY AUTOINCREMENT,
 				memory_id TEXT NOT NULL,
@@ -808,6 +881,12 @@ export class AkashicStore {
 		if (!columns.has("memory_group_id")) this.db.exec("ALTER TABLE memories ADD COLUMN memory_group_id TEXT");
 		if (!columns.has("part")) this.db.exec("ALTER TABLE memories ADD COLUMN part INTEGER");
 		if (!columns.has("parts")) this.db.exec("ALTER TABLE memories ADD COLUMN parts INTEGER");
+		const existingScopeIdx = this.db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'memories_scope_content'").get() as { sql?: unknown } | undefined;
+		const existingScopeSql = typeof existingScopeIdx?.sql === "string" ? existingScopeIdx.sql : "";
+		if (existingScopeIdx !== undefined && !/WHERE\s+state\s+NOT\s+IN/iu.test(existingScopeSql)) {
+			this.db.exec("DROP INDEX IF EXISTS memories_scope_content");
+		}
+		this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS memories_scope_content ON memories(scope, project_key, content_hash) WHERE state NOT IN ('DELETED', 'REVOKED')");
 		this.db.exec("CREATE INDEX IF NOT EXISTS memories_group ON memories(memory_group_id, part ASC)");
 		try {
 			this.validateStoreSchemaVersion();
@@ -855,9 +934,21 @@ export class AkashicStore {
 	 */
 	transaction<T>(fn: () => T): T {
 		if (this.depth > 0) {
+			const sp = `sp_${this.depth}`;
 			this.depth += 1;
+			this.db.exec(`SAVEPOINT ${sp}`);
 			try {
-				return fn();
+				const out = fn();
+				this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+				return out;
+			} catch (err) {
+				try {
+					this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+					this.db.exec(`RELEASE SAVEPOINT ${sp}`);
+				} catch {
+					// Preserve original error.
+				}
+				throw err;
 			} finally {
 				this.depth -= 1;
 			}
@@ -880,47 +971,70 @@ export class AkashicStore {
 		}
 	}
 
+	private stmt(sql: string): ReturnType<DatabaseSync["prepare"]> {
+		let cached = this.stmtCache.get(sql);
+		if (cached === undefined) {
+			cached = this.db.prepare(sql);
+			this.stmtCache.set(sql, cached);
+		}
+		return cached;
+	}
+
 	private scopeWhere(alias: string, scope: ScopeFilter | undefined, project: string | undefined): { sql: string; args: string[] } {
 		const filter = validateFilter(scope);
 		if (filter === "global") return { sql: `${alias}.scope = 'global'`, args: [] };
-		if (filter === "project") return { sql: `${alias}.scope = 'project' AND ${alias}.project = ?`, args: [normalizeProject(text(project, "project"))] };
-		if (project !== undefined) return { sql: `(${alias}.scope = 'global' OR (${alias}.scope = 'project' AND ${alias}.project = ?))`, args: [normalizeProject(text(project, "project"))] };
+		if (filter === "project") return { sql: `${alias}.scope = 'project' AND ${alias}.project_key = ?`, args: [normalizeProject(text(project, "project"))] };
+		if (project !== undefined) return { sql: `(${alias}.scope = 'global' OR (${alias}.scope = 'project' AND ${alias}.project_key = ?))`, args: [normalizeProject(text(project, "project"))] };
 		return { sql: "1 = 1", args: [] };
 	}
 
 	private memoryFromRow(row: Record<string, unknown>): MemoryRecord {
 		let tags: string[] = [];
-		try {
-			const parsed = JSON.parse(rowString(row, "tags"));
-			if (Array.isArray(parsed)) tags = parsed.filter((tag): tag is string => typeof tag === "string");
-		} catch {
-			// Keep malformed legacy metadata harmless.
+		const rawTags = row.tags;
+		if (typeof rawTags === "string" && rawTags !== "[]" && rawTags !== "") {
+			try {
+				const parsed = JSON.parse(rawTags);
+				if (Array.isArray(parsed)) tags = parsed.filter((tag): tag is string => typeof tag === "string");
+			} catch {
+				// Keep malformed legacy metadata harmless.
+			}
 		}
 		const kind = rowString(row, "kind");
 		const state = rowString(row, "state");
-		return {
+		const rawProv = row.provenance;
+		const provenance = rawProv === "[]" || rawProv === "" || rawProv === null || rawProv === undefined ? [] : parseProvenance(rawProv);
+		const record: MemoryRecord = {
 			id: rowString(row, "id"),
-			kind: MEMORY_KINDS.includes(kind as MemoryKind) ? (kind as MemoryKind) : MemoryKind.ProjectState,
+			kind: MEMORY_KIND_SET.has(kind) ? (kind as MemoryKind) : MemoryKind.ProjectState,
 			content: rowString(row, "content"),
 			contentHash: rowString(row, "content_hash"),
 			scope: rowString(row, "scope") as MemoryScope,
 			project: row.project === null || row.project === undefined ? null : rowString(row, "project") || null,
 			tags,
 			importance: rowNumber(row, "importance"),
-			state: (MEMORY_STATES as readonly string[]).includes(state) ? (state as MemoryState) : "ACTIVE",
+			state: MEMORY_STATE_SET.has(state) ? (state as MemoryState) : "ACTIVE",
 			version: rowNumber(row, "version") || 1,
-			provenance: parseProvenance(row.provenance),
+			provenance,
 			expiresAt: row.expires_at === null || row.expires_at === undefined ? null : rowNumber(row, "expires_at"),
 			supersedes: row.supersedes === null || row.supersedes === undefined ? null : rowString(row, "supersedes") || null,
-			...groupFromRow(row),
 			createdAt: rowNumber(row, "created_at"),
 			updatedAt: rowNumber(row, "updated_at"),
-			...rankFromRow(row),
 		};
+		const groupId = row.memory_group_id;
+		if (groupId !== null && groupId !== undefined && groupId) {
+			record.memoryGroupId = String(groupId);
+			record.part = rowNumber(row, "part");
+			record.parts = rowNumber(row, "parts");
+		}
+		const rankVal = row[BM25_COLUMN_ALIAS];
+		if (typeof rankVal === "number" && Number.isFinite(rankVal)) {
+			record.rank = rankVal;
+		}
+		return record;
 	}
 
 	private memoryRow(id: string): Record<string, unknown> | undefined {
-		return this.db.prepare(`SELECT rowid, ${memoryColumns()} FROM memories WHERE id = ?`).get(text(id, "id"));
+		return this.stmt(`SELECT rowid, ${memoryColumns()} FROM memories WHERE id = ?`).get(text(id, "id"));
 	}
 
 	private mutationFromRow(row: Record<string, unknown>): MutationRecord {
@@ -942,7 +1056,7 @@ export class AkashicStore {
 	memoryUsage(scope: MemoryScope, project?: string): MemoryUsage {
 		const validScope = validateScope(scope);
 		const normalizedProject = validateProject(project, validScope);
-		const rows = this.db.prepare("SELECT content FROM memories WHERE scope = ? AND project_key = ?").all(validScope, projectKey(normalizedProject));
+		const rows = this.stmt("SELECT content FROM memories WHERE scope = ? AND project_key = ? AND state NOT IN ('DELETED', 'REVOKED')").all(validScope, projectKey(normalizedProject));
 		const usedChars = rows.reduce((total, row) => total + rowString(row, "content").length, 0);
 		const limitChars = memoryLimit(this.limits, validScope);
 		return {
@@ -959,11 +1073,10 @@ export class AkashicStore {
 
 	private ensureCapacity(scope: MemoryScope, project: string | null, chars: number, excludeId?: string): void {
 		const usage = this.memoryUsage(scope, project ?? undefined);
-		const rows = this.db.prepare("SELECT id, content FROM memories WHERE scope = ? AND project_key = ?").all(scope, projectKey(project)).filter((row) => rowString(row, "id") !== excludeId);
+		const rows = this.stmt("SELECT id, content FROM memories WHERE scope = ? AND project_key = ? AND state NOT IN ('DELETED', 'REVOKED')").all(scope, projectKey(project)).filter((row) => rowString(row, "id") !== excludeId);
 		const usedChars = rows.reduce((total, row) => total + rowString(row, "content").length, 0);
 		if (usedChars + chars <= usage.limitChars) return;
-		const currentEntries = rows.map((row) => `${rowString(row, "id")}: ${rowString(row, "content").slice(0, 240)}`).join(" | ");
-		throw new Error(`memory at ${usedChars}/${usage.limitChars} chars. Adding this entry (${chars} chars) would exceed the limit. Consolidate or remove entries before retrying. Current entries: ${currentEntries || "none"}`);
+		throw new Error(`memory at ${usedChars}/${usage.limitChars} chars (${rows.length} entries). Adding this entry (${chars} chars) would exceed the limit. Consolidate or remove entries before retrying.`);
 	}
 
 	private insertMemory(input: MemoryInput, now: number, group: { groupId: string; part: number; parts: number; content: string } | null = null): { memory: MemoryRecord; duplicate: boolean } {
@@ -979,11 +1092,10 @@ export class AkashicStore {
 			const importance = importanceValue(input.importance);
 			const provenance = provenanceValue(input.provenance);
 			const hash = createHash("sha256").update(group.content, "utf8").digest("hex");
-			const result = this.db
-				.prepare("INSERT INTO memories (id, kind, scope, project, project_key, content, content_hash, tags, importance, provenance, memory_group_id, part, parts, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+			const result = this.stmt("INSERT INTO memories (id, kind, scope, project, project_key, content, content_hash, tags, importance, provenance, memory_group_id, part, parts, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
 				.run(id, kind, scope, project, projectKey(project), group.content, hash, JSON.stringify(tags), importance, JSON.stringify(provenance), group.groupId, group.part, group.parts, now, now);
 			const rowid = Number(result.lastInsertRowid);
-			this.db.prepare("INSERT INTO memory_fts (rowid, content) VALUES (?, ?)").run(rowid, group.content);
+			this.stmt("INSERT INTO memory_fts (rowid, content) VALUES (?, ?)").run(rowid, group.content);
 			return {
 				memory: {
 					id,
@@ -1012,8 +1124,7 @@ export class AkashicStore {
 		const raw = text(input.content, "content");
 		const cleanContent = validateMemoryContent(raw);
 		const hash = createHash("sha256").update(cleanContent, "utf8").digest("hex");
-		const duplicateRow = this.db
-			.prepare(`SELECT rowid, ${memoryColumns()} FROM memories WHERE scope = ? AND project_key = ? AND content_hash = ?`)
+		const duplicateRow = this.stmt(`SELECT rowid, ${memoryColumns()} FROM memories WHERE scope = ? AND project_key = ? AND content_hash = ? AND state NOT IN ('DELETED', 'REVOKED')`)
 			.get(scope, projectKey(project), hash);
 		if (duplicateRow) {
 			const memory = this.memoryFromRow(duplicateRow);
@@ -1025,11 +1136,10 @@ export class AkashicStore {
 		const tags = tagsValue(input.tags);
 		const importance = importanceValue(input.importance);
 		const provenance = provenanceValue(input.provenance);
-		const result = this.db
-			.prepare("INSERT INTO memories (id, kind, scope, project, project_key, content, content_hash, tags, importance, provenance, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+		const result = this.stmt("INSERT INTO memories (id, kind, scope, project, project_key, content, content_hash, tags, importance, provenance, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
 			.run(id, kind, scope, project, projectKey(project), cleanContent, hash, JSON.stringify(tags), importance, JSON.stringify(provenance), now, now);
 		const rowid = Number(result.lastInsertRowid);
-		this.db.prepare("INSERT INTO memory_fts (rowid, content) VALUES (?, ?)").run(rowid, cleanContent);
+		this.stmt("INSERT INTO memory_fts (rowid, content) VALUES (?, ?)").run(rowid, cleanContent);
 		// Governance columns take their schema defaults: a new memory is always born ACTIVE at version 1.
 		return {
 			memory: {
@@ -1056,7 +1166,7 @@ export class AkashicStore {
 	/** The id of a chunked write whose parts this scope already holds in full, or undefined. */
 	private existingGroupDuplicate(groupId: string, parts: number, scope: MemoryScope, project: string | null): string | undefined {
 		const rows = this.db
-			.prepare("SELECT id, part FROM memories WHERE memory_group_id = ? AND scope = ? AND project_key = ?")
+			.prepare("SELECT id, part FROM memories WHERE memory_group_id = ? AND scope = ? AND project_key = ? AND state NOT IN ('DELETED', 'REVOKED')")
 			.all(groupId, scope, projectKey(project));
 		if (rows.length !== parts) return undefined;
 		const seen = new Set(rows.map((row) => rowNumber(row, "part")));
@@ -1074,9 +1184,13 @@ export class AkashicStore {
 		const kind = validateKind(input.kind ?? MemoryKind.ProjectState);
 		const scope = validateScope(input.scope ?? "project");
 		const project = validateProject(input.project, scope);
+		const rawInput = text(input.content, "content");
+		if (rawInput.length > 256_000) {
+			throw new Error("memory content exceeds maximum input length (256000 chars)");
+		}
 		// Safety and redaction run on the FULL content before chunking, so a threat pattern or a
 		// credential split across a boundary is still caught, and every chunk is equally clean.
-		const cleanContent = validateMemorySafety(text(input.content, "content"));
+		const cleanContent = validateMemorySafety(rawInput);
 		const tags = tagsValue(input.tags);
 		const status: MemoryWriteStatus = {
 			contentLength: cleanContent.length,
@@ -1108,19 +1222,19 @@ export class AkashicStore {
 				// rows sharing the id. The duplicate return must carry only THIS write's
 				// scope/project rows — and memory[0] must be the requested scope's part 1, never
 				// a foreign-scope row a caller would stamp into promoted_to.
-				const memories = this.listMemoriesByGroup(groupId, scope, project);
+				const memories = this.listMemoriesByGroup(groupId, scope, project, true).filter((memory) => memory.state !== "DELETED" && memory.state !== "REVOKED");
 				for (const memory of memories) memory.duplicate = true;
 				return { memories, status };
 			}
 			// One capacity check for the whole group: the parts are written in this same transaction,
 			// so checking the first against a corpus that still lacks the rest would be a fiction.
 			// A group that lost a part (one forgotten) is restored: only the missing parts are written, the held ones stay.
-			const held = new Set(this.db.prepare("SELECT part FROM memories WHERE memory_group_id = ? AND scope = ? AND project_key = ?").all(groupId, scope, projectKey(project)).map((row) => rowNumber(row, "part")));
+			const held = new Set(this.db.prepare("SELECT part FROM memories WHERE memory_group_id = ? AND scope = ? AND project_key = ? AND state NOT IN ('DELETED', 'REVOKED')").all(groupId, scope, projectKey(project)).map((row) => rowNumber(row, "part")));
 			const missing = chunks.filter((chunk) => !held.has(chunk.part));
 			this.ensureCapacity(scope, project, missing.reduce((sum, chunk) => sum + decorateChunk(chunk, groupId).length, 0));
 			const inserted = missing.map((chunk, index) => this.insertMemory({ ...input, content: chunk.content, kind, scope, project: project ?? undefined, tags }, Date.now() + index, { groupId, part: chunk.part, parts, content: decorateChunk(chunk, groupId) }));
 			if (held.size === 0) return { memories: inserted.map((each) => each.memory), status };
-			const memories = this.listMemoriesByGroup(groupId, scope, project);
+			const memories = this.listMemoriesByGroup(groupId, scope, project, true).filter((memory) => memory.state !== "DELETED" && memory.state !== "REVOKED");
 			// The parts that were already held are duplicates. Only the restored ones are new.
 			for (const memory of memories) if (held.has(memory.part ?? 0)) memory.duplicate = true;
 			return { memories, status };
@@ -1131,17 +1245,18 @@ export class AkashicStore {
 	 * The parts of a chunk group in part order, every state included. The group id ignores scope, so pass
 	 * the scope (and project) to read one scope's copy. Without a scope it is the union of every copy.
 	 */
-	listMemoriesByGroup(groupId: string, scope?: MemoryScope, project?: string | null): MemoryRecord[] {
+	listMemoriesByGroup(groupId: string, scope?: MemoryScope, project?: string | null, includeAllStates = true): MemoryRecord[] {
 		if (!MEMORY_GROUP_ID_RE.test(text(groupId, "groupId"))) throw new Error("groupId must be a memory group id (grp-<sha256>)");
 		const rows = scope === undefined
 			? this.db.prepare(`SELECT ${memoryColumns()} FROM memories WHERE memory_group_id = ? ORDER BY part ASC`).all(groupId)
 			: this.db.prepare(`SELECT ${memoryColumns()} FROM memories WHERE memory_group_id = ? AND scope = ? AND project_key = ? ORDER BY part ASC`).all(groupId, scope, projectKey(project));
-		return rows.map((row) => this.memoryFromRow(row));
+		const mapped = rows.map((row) => this.memoryFromRow(row));
+		return includeAllStates ? mapped : mapped.filter((m) => isRetrievableMemoryState(m.state));
 	}
 
-	/** The reassembled original content of a group, plus its parts in order; a group with a missing part still reads. */
-	getMemoryGroup(groupId: string, scope?: MemoryScope, project?: string | null): { content: string; parts: MemoryRecord[] } | undefined {
-		const parts = this.listMemoriesByGroup(groupId, scope, project);
+	/** The reassembled original content of retrievable parts of a group; returns undefined when no retrievable parts remain. */
+	getMemoryGroup(groupId: string, scope?: MemoryScope, project?: string | null, includeAllStates = false): { content: string; parts: MemoryRecord[] } | undefined {
+		const parts = this.listMemoriesByGroup(groupId, scope, project, includeAllStates);
 		if (parts.length === 0) return undefined;
 		this.reassemblyCount += 1;
 		return { content: reassembleGroup(parts), parts };
@@ -1153,18 +1268,22 @@ export class AkashicStore {
 	// getMemoryGroup remains memory L2, untouched.
 	// -------------------------------------------------------------------------------------------
 
-	/** Memory L0: group metadata + the first ≤ 256 chars of the group's RAW space. */
-	memoryL0(id: string): MemoryRecordDisclosureRow | undefined {
+	/** Memory L0: group metadata + the first ≤ 256 chars of the group's RAW space (retrievable states only by default). */
+	memoryL0(id: string, includeAllStates = false): MemoryRecordDisclosureRow | undefined {
 		const row = this.memoryRow(text(id, "id"));
 		if (!row) return undefined;
-		return this.memoryDisclosureRow(this.memoryFromRow(row), "L0");
+		const rec = this.memoryFromRow(row);
+		if (!includeAllStates && !isRetrievableMemoryState(rec.state)) return undefined;
+		return this.memoryDisclosureRow(rec, "L0");
 	}
 
-	/** Memory L1: + head ≤ 2,048 / tail ≤ 512 chars of the group's RAW space. */
-	memoryL1(id: string): MemoryRecordDisclosureRow | undefined {
+	/** Memory L1: + head ≤ 2,048 / tail ≤ 512 chars of the group's RAW space (retrievable states only by default). */
+	memoryL1(id: string, includeAllStates = false): MemoryRecordDisclosureRow | undefined {
 		const row = this.memoryRow(text(id, "id"));
 		if (!row) return undefined;
-		return this.memoryDisclosureRow(this.memoryFromRow(row), "L1");
+		const rec = this.memoryFromRow(row);
+		if (!includeAllStates && !isRetrievableMemoryState(rec.state)) return undefined;
+		return this.memoryDisclosureRow(rec, "L1");
 	}
 
 	remember(input: MemoryInput): MemoryRecord {
@@ -1187,15 +1306,14 @@ export class AkashicStore {
 		// same millisecond — otherwise order by rowid (insertion scan), which is not guaranteed stable
 		// across VACUUM or query-plan changes, and the injected memory snapshot must render byte-stable.
 		const order = options.order === "importance" ? "m.importance DESC, m.updated_at DESC, m.id ASC" : "m.updated_at DESC, m.id ASC";
-		return this.db
-			.prepare(`SELECT ${memoryColumns("m")} FROM memories m WHERE ${where.sql} AND ${stateWhere("m", options.includeAllStates)} ORDER BY ${order} LIMIT ?`)
+		return this.stmt(`SELECT ${memoryColumns("m")} FROM memories m WHERE ${where.sql} AND ${stateWhere("m", options.includeAllStates)} ORDER BY ${order} LIMIT ?`)
 			.all(...where.args, limit)
 			.map((row) => this.memoryFromRow(row));
 	}
 
 	/** The vault export view: every state, because the Markdown files are the record of record. */
 	allMemories(): MemoryRecord[] {
-		return this.db.prepare(`SELECT ${memoryColumns()} FROM memories ORDER BY updated_at DESC`).all().map((row) => this.memoryFromRow(row));
+		return this.stmt(`SELECT ${memoryColumns()} FROM memories ORDER BY updated_at DESC`).all().map((row) => this.memoryFromRow(row));
 	}
 
 	updateMemory(id: string, patch: MemoryUpdate | string): MemoryRecord {
@@ -1206,6 +1324,11 @@ export class AkashicStore {
 			const oldRow = this.memoryRow(memoryId);
 			if (!oldRow) throw new Error(`memory not found: ${memoryId}`);
 			const old = this.memoryFromRow(oldRow);
+			const fsmCheck = transitionMemoryRecord(
+				{ status: old.state as MemoryLifecycleState, version: old.version, seenIdempotencyKeys: [] },
+				{ type: "update_content", actor: "store" },
+			);
+			if (!fsmCheck.ok) throw new Error(fsmCheck.reason ?? `cannot update terminal ${old.state} memory ${memoryId}`);
 			const kind = validateKind(changes.kind ?? old.kind);
 			const scope = validateScope(changes.scope ?? old.scope);
 			const project = validateProject(changes.project === undefined ? old.project ?? undefined : changes.project, scope);
@@ -1213,7 +1336,7 @@ export class AkashicStore {
 			const cleanContent = validateMemoryContent(content);
 			const hash = createHash("sha256").update(cleanContent, "utf8").digest("hex");
 			const duplicate = this.db
-				.prepare("SELECT id FROM memories WHERE scope = ? AND project_key = ? AND content_hash = ? AND id <> ?")
+				.prepare("SELECT id FROM memories WHERE scope = ? AND project_key = ? AND content_hash = ? AND id <> ? AND state NOT IN ('DELETED', 'REVOKED')")
 				.get(scope, projectKey(project), hash, memoryId);
 			if (duplicate) throw new Error("duplicate memory content in this scope");
 			this.ensureCapacity(scope, project, cleanContent.length, memoryId);
@@ -1408,8 +1531,7 @@ export class AkashicStore {
 		const match = toSafeMatchQuery(options.query);
 		const limit = limitValue(options.limit);
 		const where = this.scopeWhere("m", options.scope, options.project);
-		return this.db
-			.prepare(`SELECT ${memoryColumns("m")}, bm25(memory_fts) AS ${BM25_COLUMN_ALIAS} FROM memory_fts f JOIN memories m ON m.rowid = f.rowid WHERE memory_fts MATCH ? AND ${where.sql} AND ${stateWhere("m", options.includeAllStates)} ORDER BY m.importance DESC, m.updated_at DESC, m.id ASC LIMIT ?`)
+		return this.stmt(`SELECT ${memoryColumns("m")}, bm25(memory_fts) AS ${BM25_COLUMN_ALIAS} FROM memory_fts f JOIN memories m ON m.rowid = f.rowid WHERE memory_fts MATCH ? AND ${where.sql} AND ${stateWhere("m", options.includeAllStates)} ORDER BY m.importance DESC, m.updated_at DESC, m.id ASC LIMIT ?`)
 			.all(match, ...where.args, limit)
 			.map((row) => this.memoryFromRow(row));
 	}
@@ -1467,11 +1589,22 @@ export class AkashicStore {
 	}
 
 	countMemories(): number {
-		return rowNumber(this.db.prepare("SELECT COUNT(*) AS count FROM memories").get() ?? {}, "count");
+		return rowNumber(this.stmt("SELECT COUNT(*) AS count FROM memories").get() ?? {}, "count");
 	}
 
 	countState(state: MemoryState): number {
-		return rowNumber(this.db.prepare("SELECT COUNT(*) AS count FROM memories WHERE state = ?").get(validateState(state)) ?? {}, "count");
+		return rowNumber(this.stmt("SELECT COUNT(*) AS count FROM memories WHERE state = ?").get(validateState(state)) ?? {}, "count");
+	}
+
+	statusCounts(): { memories: number; quarantined: number; proposed: number } {
+		const row = this.stmt(
+			"SELECT COUNT(*) AS memories, COALESCE(SUM(CASE WHEN state = 'QUARANTINED' THEN 1 ELSE 0 END), 0) AS quarantined, COALESCE(SUM(CASE WHEN state = 'PROPOSED' THEN 1 ELSE 0 END), 0) AS proposed FROM memories",
+		).get() as Record<string, unknown> | undefined;
+		return {
+			memories: rowNumber(row ?? {}, "memories"),
+			quarantined: rowNumber(row ?? {}, "quarantined"),
+			proposed: rowNumber(row ?? {}, "proposed"),
+		};
 	}
 
 	/**
@@ -1487,7 +1620,7 @@ export class AkashicStore {
 			const scope = validateScope(record.scope);
 			const project = validateProject(record.project, scope);
 			const hash = createHash("sha256").update(content, "utf8").digest("hex");
-			const same = this.db.prepare("SELECT id FROM memories WHERE scope = ? AND project_key = ? AND content_hash = ?").get(scope, projectKey(project), hash);
+			const same = this.db.prepare("SELECT id FROM memories WHERE scope = ? AND project_key = ? AND content_hash = ? AND state NOT IN ('DELETED', 'REVOKED')").get(scope, projectKey(project), hash);
 			if (same) return { status: "duplicate" as const, id: rowString(same, "id") };
 			this.ensureCapacity(scope, project, content.length);
 			const tags = tagsValue([...record.tags.filter((tag) => tag !== IMPORT_TAG), IMPORT_TAG].slice(-20));
@@ -1503,6 +1636,7 @@ export class AkashicStore {
 	}
 
 	close(): void {
+		this.stmtCache.clear();
 		if (this.db.isOpen) this.db.close();
 	}
 }

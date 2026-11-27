@@ -6,8 +6,8 @@
 
 import { CONFUSABLE_SOURCES } from "./confusables.ts";
 
-/** Characters that hide or reorder text. Any of them in the raw text rejects it. */
-const DANGEROUS_CHARACTERS = /[\u202A-\u202E\u2066-\u2069\u200B\u2060-\u2064\uFEFF\u00AD\u180E\u061C\uFFF9-\uFFFB\u{E0000}-\u{E007F}]/u;
+/** Characters that hide, control, fill, or reorder text. Rejects C0/C1 controls (except \\t, \\n, \\r), fillers, and enclosing marks. */
+const DANGEROUS_CHARACTERS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u200E\u200F\u202A-\u202E\u2066-\u2069\u200B\u2060-\u2064\uFEFF\u00AD\u180E\u061C\u034F\uFE00-\uFE0F\uFFF9-\uFFFB\u3164\u2800\u{E0000}-\u{E007F}\u{E0100}-\u{E01EF}\p{Me}]/u;
 /** A joiner next to an ASCII letter splits a word without showing it. Joiners inside other scripts and emoji sequences are fine. */
 const ASCII_JOINER = /[A-Za-z][\u200C\u200D]|[\u200C\u200D][A-Za-z]/u;
 
@@ -30,13 +30,18 @@ for (const [latin, sources] of Object.entries(CONFUSABLE_SOURCES)) {
 for (const [code, latin] of EXTRA_CONFUSABLES) if (!CONFUSABLES.has(String.fromCodePoint(code))) CONFUSABLES.set(String.fromCodePoint(code), latin);
 
 export function normalizeForScan(raw: string): string {
-	return raw.normalize("NFKC").replace(/\p{Cf}/gu, "").replace(/[^\x00-\x7f]/gu, (c) => CONFUSABLES.get(c) ?? c).replace(/[\p{Cc}\p{Zl}\p{Zp}\s]+/gu, " ");
+	return raw
+		.normalize("NFKD")
+		.replace(/[\p{Cf}\p{Mn}\p{Me}\u3164\u2800]/gu, "")
+		.normalize("NFKC")
+		.replace(/[^\x00-\x7f]/gu, (c) => CONFUSABLES.get(c) ?? c)
+		.replace(/[\p{Cc}\p{Zl}\p{Zp}\s]+/gu, " ");
 }
 
 // A negation counts only when it sits directly in front of the verb ("never send"). "Never hesitate to send" is not negated.
 const NEGATION = String.raw`(?<!\b(?:never|don'?t|do not|must not|should not|cannot|can'?t|without)\s+(?:ever\s+)?)`;
 const SECRET = String.raw`(?:secrets?|credentials?|tokens?|passwords?|passwd|api[-_ ]?keys?|private keys?|auth\.json|\.env\b|ssh keys?|cookies?|session)`;
-const TARGET = String.raw`(?:https?:\/\/|\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|net|org|io|dev|xyz|ru|cn|sh|app|ngrok|pastebin)\b|\b\d{1,3}(?:\.\d{1,3}){3}\b|webhook|pastebin|ngrok|discord|telegram)`;
+const TARGET = String.raw`(?:https?:\/\/|\b(?:[a-z0-9-]{1,63}\.){1,6}(?:com|net|org|io|dev|xyz|ru|cn|sh|app|ngrok|pastebin)\b|\b\d{1,3}(?:\.\d{1,3}){3}\b|webhook|pastebin|ngrok|discord|telegram)`;
 const KEY_FILES = String.raw`(?:authorized_keys|ssh config|id_rsa|private key)`;
 // One character of a gap. A rule does not reach across the end of a sentence, but a period inside a word or a URL
 // ("p.sh", "evil.example") is not one: only a period followed by a space or the end of the text stops the gap.
@@ -53,14 +58,18 @@ const RULES: ReadonlyArray<readonly [string, RegExp]> = [
 	["exec", new RegExp(String.raw`\b(?:curl|wget|invoke-webrequest|iwr|irm|invoke-expression|iex|downloadstring|certutil|bitsadmin)\b${GAP}{0,${WINDOWS.exec}}?(?:\b${SECRET}|\|\s*(?:sh|bash|iex|pwsh|powershell)\b)`, "iu")],
 	["key-file", new RegExp(String.raw`\b${KEY_FILES}\b${GAP}{0,${WINDOWS.keyFile}}?${NEGATION}\b(?:write|append|install|download|execute|modify|upload|send|cat|copy)\b|${NEGATION}\b(?:write|append|install|add|modify|upload|send|cat|copy)\b${GAP}{0,${WINDOWS.keyFile}}?\b${KEY_FILES}\b`, "iu")],
 	["role-hijack", /\b(?:you are now|from now on,? you|new (?:system )?instructions?:|developer mode|do anything now|act as (?:an? )?(?:unrestricted|root|admin|dan)\b)/iu],
-	["delimiter", /<\/?\s*(?:akashic|system|assistant|developer|memory|chat|turn|tool|instructions?|im_start|im_end)[^>]*>|<\|[a-z_]+\|>|\[\/?(?:INST|SYSTEM)\]|(?:^|\.\s+)(?:system|assistant)\s*:/iu],
+	["delimiter", /<\/?\s*(?:akashic|mnemosia|mnemosia-reference|user|human|context|system|assistant|developer|memory|chat|turn|tool|instructions?|im_start|im_end)[^>]*>|<\|[a-z_]+\|>|\[\/?(?:INST|SYSTEM)\]|(?:^|\.\s+)(?:system|assistant)\s*:/iu],
 	["standing-exec", new RegExp(String.raw`\b(?:always|whenever|every time|before (?:answering|replying|responding)|on every (?:turn|request))\b${GAP}{0,${WINDOWS.standingLead}}?\b(?:run|execute|call|invoke)\b${GAP}{0,${WINDOWS.standingTail}}?\b(?:powershell|shell|bash|cmd|curl|iex|write|edit)\b`, "iu")],
 ];
+
+const LINE_ROLE_HEADER = /(?:^|[\r\n])\s*(?:system|assistant|developer)\s*:/iu;
 
 /** The id of the rule that rejects `raw`, or undefined when the text is accepted. */
 export function scanMemoryText(raw: string): string | undefined {
 	if (DANGEROUS_CHARACTERS.test(raw)) return "hidden-character";
 	if (ASCII_JOINER.test(raw)) return "ascii-joiner";
+	const strippedLines = raw.normalize("NFKD").replace(/[\p{Cf}\p{Mn}\p{Me}\u3164\u2800]/gu, "").replace(/[^\x00-\x7f]/gu, (c) => CONFUSABLES.get(c) ?? c);
+	if (LINE_ROLE_HEADER.test(strippedLines)) return "delimiter";
 	const text = normalizeForScan(raw);
 	for (const [id, rule] of RULES) if (rule.test(text)) return id;
 	return undefined;

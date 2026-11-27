@@ -102,15 +102,16 @@ export function createMnemosiaTools(foundations: Foundations, caller: Caller): M
 		async execute(args, api) {
 			try {
 				const who = await caller(api);
-				const project = args.project === undefined ? who.cwd : args.project.trim().length === 0 ? null : args.project;
+				const effectiveProject = who.role !== "root" ? who.cwd : (args.project === undefined ? who.cwd : args.project.trim().length === 0 ? null : args.project);
+				const effectiveAgent = who.role !== "root" ? who.role : (args.requesting_agent ?? "unknown");
 				const request: BriefingRequest = {
 					runId: newRunId(),
 					task: args.task,
-					requestingAgent: args.requesting_agent ?? (who.role === "root" ? "unknown" : who.role),
-					project,
+					requestingAgent: effectiveAgent,
+					project: effectiveProject,
 					contextBudget: args.context_budget ?? 6_000,
 					mode: args.mode ?? "standard",
-					...(args.requested_projects === undefined ? {} : { requestedProjects: args.requested_projects }),
+					...(who.role === "root" && args.requested_projects !== undefined ? { requestedProjects: args.requested_projects } : {}),
 					...(args.task_type === undefined ? {} : { taskTypeHint: args.task_type }),
 				};
 				const deps: OrchestratorDeps = { adapters: foundations.adapters, scan: foundations.scan, tokenize: foundations.tokenize, redact: foundations.redact, session, traceRoot: foundations.traceRoot };

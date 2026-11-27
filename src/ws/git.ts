@@ -39,6 +39,8 @@ export type GitState = { kind: "none" } | { kind: "tree"; toplevel: string; gitD
 
 /** The config keys copied into a git Workspace; everything else (fsmonitor, hooksPath, filters, includes, credentials, the repository format) is dropped. */
 const CONFIG_KEYS = /^(?:core\.(?:bare|filemode|symlinks|ignorecase|precomposeunicode|autocrlf|eol|safecrlf|logallrefupdates|quotepath)|user\.(?:name|email)|remote\..+\.(?:url|fetch)|branch\..+\.(?:remote|merge))$/u;
+const GIT_RUN_TIMEOUT_MS = 60_000;
+const GIT_MAX_OUT_BYTES = 32 * 1024 * 1024;
 
 export class HostGit {
 	readonly home: string;
@@ -50,21 +52,43 @@ export class HostGit {
 	}
 
 	/** `feed` writes a large stdin itself (await `put` on each chunk); `input` is a small one. */
-	run(cwd: string, args: string[], options: { input?: string | Buffer; feed?: (stdin: Writable) => Promise<void>; literal?: boolean } = {}): Promise<GitResult> {
+	run(cwd: string, args: string[], options: { input?: string | Buffer; feed?: (stdin: Writable) => Promise<void>; literal?: boolean; timeoutMs?: number } = {}): Promise<GitResult> {
 		const env = gitEnv(options.literal ?? true);
 		const argv = [...safeGit(this.home), ...args];
 		this.spy?.({ args: argv, env, cwd });
 		return new Promise((resolve, reject) => {
 			const child = spawn("git", argv, { cwd, env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
 			const out: Buffer[] = [];
+			let outBytes = 0;
 			let err = "";
-			child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+			let timedOut = false;
+			let capped = false;
+			const timer = setTimeout(() => {
+				timedOut = true;
+				child.kill();
+			}, options.timeoutMs ?? GIT_RUN_TIMEOUT_MS);
+			timer.unref();
+			child.stdout.on("data", (chunk: Buffer) => {
+				outBytes += chunk.length;
+				if (outBytes > GIT_MAX_OUT_BYTES) {
+					capped = true;
+					child.kill();
+					return;
+				}
+				out.push(chunk);
+			});
 			child.stderr.setEncoding("utf8");
 			child.stderr.on("data", (text: string) => { if (err.length < 8_000) err += text; });
 			child.stdin.on("error", () => { /* git exited before reading its input */ });
-			child.on("error", (error: NodeJS.ErrnoException) => reject(error.code === "ENOENT" ? new WsRefusal("git is not installed or not on PATH, so a Workspace cannot be made; install git, or set workspace.enabled to false to run in place") : error));
+			child.on("error", (error: NodeJS.ErrnoException) => { clearTimeout(timer); reject(error.code === "ENOENT" ? new WsRefusal("git is not installed or not on PATH, so a Workspace cannot be made; install git, or set workspace.enabled to false to run in place") : error); });
 			let fed: unknown;
-			child.on("close", (code) => (fed !== undefined ? reject(fed) : resolve({ code, out: Buffer.concat(out), err })));
+			child.on("close", (code) => {
+				clearTimeout(timer);
+				if (fed !== undefined) { reject(fed); return; }
+				if (timedOut) { reject(new WsRefusal(`git timed out in ${cwd} after ${(options.timeoutMs ?? GIT_RUN_TIMEOUT_MS) / 1000}s`)); return; }
+				if (capped) { reject(new WsRefusal(`git output exceeded ${GIT_MAX_OUT_BYTES} bytes in ${cwd}`)); return; }
+				resolve({ code, out: Buffer.concat(out), err });
+			});
 			if (options.feed === undefined) { child.stdin.end(options.input); return; }
 			options.feed(child.stdin).then(() => child.stdin.end(), (error: unknown) => { fed = error; child.kill(); });
 		});
@@ -178,7 +202,18 @@ export class HostGit {
 				if (f.link !== undefined) { const text = Buffer.from(f.link); await add(`data ${text.length}\n`); await add(text); } else if (small(f)) {
 					if (bytes.length !== f.size) throw new Error(`${f.path} changed while it was committed`);
 					await add(`data ${f.size}\n`); await add(bytes);
-				} else { await add(`data ${f.size}\n`); await flush(); for await (const chunk of createReadStream(join(folder, f.path))) await put(w, chunk as Buffer); }
+				} else {
+					await add(`data ${f.size}\n`);
+					await flush();
+					let written = 0;
+					for await (const chunk of createReadStream(join(folder, f.path))) {
+						const buf = chunk as Buffer;
+						written += buf.length;
+						if (written > f.size) throw new Error(`${f.path} grew while it was committed`);
+						await put(w, buf);
+					}
+					if (written !== f.size) throw new Error(`${f.path} shrank while it was committed`);
+				}
 				await add("\n");
 			}
 			await add("done\n");

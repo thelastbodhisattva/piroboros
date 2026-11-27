@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, posix, resolve } from "node:path";
+import { delimiter, isAbsolute, posix, resolve } from "node:path";
 import { err, ExecutionError, type Result, type ShellExecResult } from "@earendil-works/pi-durable/env";
 import { ShellEnv } from "../durable.ts";
 import { checkRead, denyRoots, type GuardConfig } from "../guard.ts";
+import { canonicalize } from "../paths.ts";
 import { type DockerConf, dockerPick, execDocker } from "./docker.ts";
 import { WsRefusal } from "./git.ts";
 import { execWsl, SelfTestError, wslDeps, wslPick, type WslConf, type WslDeps, type WslPlan } from "./wsl.ts";
@@ -51,6 +52,18 @@ const DOWN = "confinement backend unavailable: ";
 const SYSTEM = ["/usr", "/etc", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/nix"];
 
 export const within =(root: string, path: string): boolean => path === root || path.startsWith(root === "/" ? "/" : `${root}/`);
+
+/** Validate mount subpaths shared by dockerPick and wslPick against CSV/flag/traversal injection. */
+export function validatePlaces(places: readonly string[]): void {
+	for (const place of places) {
+		if (place.length === 0 || place.startsWith("/") || place.includes("\\") || place.includes("\0") || /[,=:"\n\r]/u.test(place)) {
+			throw new Error(`unsafe workspace mount place: ${place}`);
+		}
+		if (place.split("/").some((seg) => seg === "" || seg === "." || seg === "..")) {
+			throw new Error(`unsafe workspace mount place: ${place}`);
+		}
+	}
+}
 
 export function nativeDeps(cfg: GuardConfig, wsRoot: string): ConfineDeps {
 	return {
@@ -103,13 +116,17 @@ export function bwrapArgs(d: ConfineDeps, c: { ws: string; cwd: string; net: boo
 	}
 	const binds: [string, string][] = [];
 	const refused: string[] = [];
-	const protectedRoots = [d.piroHome, d.wsRoot, ...d.deny, ...(c.project === undefined ? [] : [c.project])].map((root) => d.real(root) ?? root);
+	const protectedRoots = [d.piroHome, d.wsRoot, ...d.deny, ...(c.project === undefined ? [] : [c.project]), ...(c.wsl?.mounts ?? [])].map((root) => d.real(root) ?? root);
 	const need = (path: string): void => {
 		const r = d.real(path);
 		if (r === undefined || binds.some(([, dest]) => dest === r)) return;
-		// A path that is, or holds, a mask or a protected root never binds: that would put back what the mask hid.
+		// A path that holds a mask/protected root, or lies inside a protected root, never binds.
 		const holds = masks.some((m) => within(r, m));
-		if (holds || !d.allowed(r) || protectedRoots.some((root) => within(r, root))) { if (holds || masks.some((m) => within(m, r))) refused.push(path); return; }
+		const hitsProtected = protectedRoots.some((root) => within(r, root) || within(root, r));
+		if (holds || !d.allowed(r) || hitsProtected) {
+			if (holds || hitsProtected || masks.some((m) => within(m, r))) refused.push(path);
+			return;
+		}
 		binds.push([r, r]);
 	};
 	// The system folders that exist are all a command sees of the machine: a real folder is bound read-only, a link (merged /usr: /bin -> usr/bin) is made again.
@@ -121,9 +138,9 @@ export function bwrapArgs(d: ConfineDeps, c: { ws: string; cwd: string; net: boo
 	}
 	const inSystem = (p: string): boolean => system.some((s) => within(s, p));
 	for (const [target] of links) if (!inSystem(target)) need(target);
-	// A resolv.conf that is a link out of /etc (systemd-resolved, WSL) needs its target.
+	// A resolv.conf that is a link out of /etc (systemd-resolved, WSL) needs its target file (not the parent folder).
 	const resolv = c.net ? d.real("/etc/resolv.conf") : undefined;
-	if (resolv !== undefined && !inSystem(resolv)) need(c.wsl === undefined ? posix.dirname(resolv) : resolv);
+	if (resolv !== undefined && !inSystem(resolv)) need(resolv);
 	// PATH entries outside the system folders: the entry, and its parent only for `<parent>/bin` where the parent is neither the home, nor the root, nor a direct child of either.
 	const home = d.real(d.home) ?? d.home;
 	const shallow = (p: string): boolean => [home, "/"].some((top) => p === top || posix.dirname(p) === top);
@@ -191,12 +208,32 @@ export class ConfinedShellEnv extends ShellEnv {
 	constructor(options: ConstructorParameters<typeof ShellEnv>[0], lookup: (cwd: string) => Found | undefined) { super(options); this.lookup = lookup; }
 
 	override async exec(command: Parameters<ShellEnv["exec"]>[0], options: Parameters<ShellEnv["exec"]>[1], context: Parameters<ShellEnv["exec"]>[2]): Promise<Result<ShellExecResult, ExecutionError>> {
-		if (typeof command !== "string") return super.exec(command, options, context);
-		const cwd = resolve(this.cwd, options?.cwd ?? ".");
-		let w = this.lookup(cwd);
-		if (w?.upgrade !== undefined) { await w.upgrade(); w = this.lookup(cwd); }
-		if (w === undefined || w.confine.name === "none") return super.exec(command, options, context);
 		const unavailable = (reason: string): Result<ShellExecResult, ExecutionError> => err(new ExecutionError("spawn_error", `${DOWN}${reason}`));
+		let baseW: Found | undefined;
+		let cwd: string;
+		try {
+			baseW = this.lookup(canonicalize(this.cwd));
+			cwd = canonicalize(options?.cwd ?? ".", this.cwd);
+		} catch {
+			return unavailable("working directory could not be canonicalized");
+		}
+		let w = this.lookup(cwd);
+		const mustConfine = (baseW !== undefined && baseW.confine.name !== "none") || (w !== undefined && w.confine.name !== "none");
+		if (typeof command !== "string") {
+			if (mustConfine) return unavailable("argv commands cannot bypass string confinement");
+			return super.exec(command, options, context);
+		}
+		if (baseW !== undefined && baseW.confine.name !== "none") {
+			if (baseW.down !== undefined) return unavailable(baseW.down);
+			if (w === undefined || w.ws !== baseW.ws) {
+				return unavailable("working directory escapes confined Workspace");
+			}
+		}
+		if (w?.upgrade !== undefined) { await w.upgrade(); w = this.lookup(cwd); }
+		if (w === undefined || w.confine.name === "none") {
+			if (mustConfine) return unavailable(w?.down ?? w?.confine.why ?? "workspace confinement unavailable");
+			return super.exec(command, options, context);
+		}
 		// A Docker backend found unavailable stays so for the run: nothing spawns, nothing runs unconfined (bubblewrap has no such state: its start failure is per command).
 		if (w.down !== undefined) return unavailable(w.down);
 		const bytes = Buffer.byteLength(command);
@@ -205,7 +242,11 @@ export class ConfinedShellEnv extends ShellEnv {
 		if (w.confine.docker !== undefined) result = await execDocker(w, cwd, command, options, context, (argv, o) => super.exec(argv, o, context));
 		else if (w.confine.wsl !== undefined) result = await execWsl(w, cwd, command, options, context);
 		else {
-			const { args } = bwrapArgs(w.deps, { ws: w.ws, cwd, net: w.confine.net !== false, path: options?.env?.PATH ?? "", project: w.project }, ["bash", "-c", command]);
+			const relCheck = w.deps.platform === "win32" ? "" : posix.relative(w.ws, cwd);
+			if (relCheck === ".." || relCheck.startsWith("../") || isAbsolute(relCheck)) {
+				return unavailable("working directory escapes confined Workspace");
+			}
+			const { args } = bwrapArgs(w.deps, { ws: w.ws, cwd, net: w.confine.net !== false, path: options?.env?.PATH ?? "", project: w.project }, ["bash", "-c", "--", command]);
 			result = await super.exec(seccompExec(w.confine.bwrap!, args), options, context);
 			if (!result.ok && result.error.code === "spawn_error") result = unavailable(result.error.message);
 		}

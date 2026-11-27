@@ -1,6 +1,8 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import fsp from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { canonicalize, isInside } from "../paths.ts";
 import { BATCH_BYTES, Cas, OPEN_BATCH, pack, SNAPSHOT_MAX, type Packed } from "./cas.ts";
 
@@ -9,7 +11,7 @@ import { BATCH_BYTES, Cas, OPEN_BATCH, pack, SNAPSHOT_MAX, type Packed } from ".
 // record; each live file is replaced only after its bytes are checked against what the plan saw; the CAS is the only
 // source of pre bytes, so an old file is never needed to restore one. Not atomic across files or across a power loss.
 
-export type Fs = Pick<typeof fsp, "lstat" | "open" | "readdir" | "mkdir" | "rmdir" | "unlink" | "rename" | "link" | "copyFile" | "rm" | "statfs" | "symlink" | "readlink" | "readFile" | "writeFile">;
+export type Fs = Pick<typeof fsp, "lstat" | "open" | "readdir" | "mkdir" | "rmdir" | "unlink" | "rename" | "link" | "copyFile" | "rm" | "statfs" | "symlink" | "readlink" | "readFile" | "writeFile"> & { chmod?: typeof fsp.chmod };
 export const realFs: Fs = fsp;
 
 export type Op = "write" | "create" | "delete" | "rename" | "mkdir";
@@ -79,32 +81,53 @@ const WAITS = { win32: [100, 200, 400, 800, 1_600, 3_200], other: [50, 100, 200]
 
 type Live = { kind: "absent" } | { kind: "file"; hash: string; size: number; mode: number } | { kind: "dir" } | { kind: "other" };
 
+interface WriterPassState {
+	exhausted: boolean;
+	linkable: Map<string, boolean>;
+	listings: Map<string, string[]>;
+}
+
+const writerPassStore = new AsyncLocalStorage<WriterPassState>();
+
 export class Writer {
 	private readonly d: WriterDeps;
 	private readonly db: Cas["db"];
-	/** True once one call of the current pass used its whole retry budget: later calls get one attempt. */
-	private exhausted = false;
-	private linkable = new Map<string, boolean>();
-	private listings = new Map<string, string[]>();
+	private readonly fallbackPass: WriterPassState = {
+		exhausted: false,
+		linkable: new Map<string, boolean>(),
+		listings: new Map<string, string[]>(),
+	};
 
 	constructor(deps: WriterDeps) { this.d = deps; this.db = deps.cas.db; }
+
+	private passState(): WriterPassState {
+		return writerPassStore.getStore() ?? this.fallbackPass;
+	}
+
+	private runInPass<T>(fn: () => Promise<T>): Promise<T> {
+		return writerPassStore.run({ exhausted: false, linkable: new Map<string, boolean>(), listings: new Map<string, string[]>() }, fn);
+	}
 
 	/* --- io --------------------------------------------------------------------------------------------------- */
 
 	/** Drop the cached folder listings, so the next `name` reads the folder as it is now (a plan that follows the user's edits). */
-	forgetNames(): void { this.listings.clear(); }
-
-	private startPass(): void { this.exhausted = false; this.linkable.clear(); this.listings.clear(); }
+	forgetNames(): void { this.passState().listings.clear(); }
 
 	/** Link, rename, unlink and rmdir retry EBUSY, EPERM and EACCES with async waits; a wait past 1 s shows a notice. */
 	private async retry<T>(path: string, fn: () => Promise<T>): Promise<T> {
-		const waits = (this.d.platform ?? process.platform) === "win32" ? WAITS.win32 : WAITS.other;
+		const pass = this.passState();
+		const plat = this.d.platform ?? process.platform;
+		const waits = plat === "win32" ? WAITS.win32 : WAITS.other;
 		const sleep = this.d.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 		let waited = 0;
 		for (let i = 0; ; i += 1) {
 			try { return await fn(); } catch (error) {
 				if (!["EBUSY", "EPERM", "EACCES"].includes(code(error) ?? "")) throw error;
-				if (this.exhausted || i >= waits.length) { this.exhausted = true; throw error; }
+				if (plat === "win32" && i === 0) {
+					const st = await this.d.fs.lstat(path).catch(() => undefined);
+					if (st?.isFile()) await this.d.fs.chmod?.(path, 0o666).catch(() => undefined);
+				}
+				if (pass.exhausted || i >= waits.length) { pass.exhausted = true; throw error; }
 				if (waited + waits[i]! > 1_000 && waited <= 1_000) this.d.notice(`waiting for ${path}, which another program holds`);
 				waited += waits[i]!;
 				await sleep(waits[i]!);
@@ -120,8 +143,12 @@ export class Writer {
 		return { kind: "file", hash: await this.hashFile(abs, info.size), size: info.size, mode: info.mode & 0o777 };
 	}
 
-	/** `size`, when the caller has just stat-ed the file, starts a small file on a small read buffer (a full read grows it to 1 MiB); the hash does not depend on it. */
+	/** Hash a regular non-symlink file in bounded chunks. */
 	async hashFile(abs: string, size?: number): Promise<string> {
+		const info = await this.d.fs.lstat(abs);
+		if (info.isSymbolicLink() || !info.isFile()) {
+			throw new Error(`${abs} is a symbolic link or non-regular file`);
+		}
 		const fh = await this.d.fs.open(abs, "r");
 		try {
 			const hash = createHash("sha256");
@@ -181,10 +208,11 @@ export class Writer {
 	}
 
 	private async listing(dir: string): Promise<string[]> {
-		let names = this.listings.get(dir);
+		const pass = this.passState();
+		let names = pass.listings.get(dir);
 		if (names === undefined) {
 			try { names = await this.d.fs.readdir(dir); } catch (error) { if (code(error) !== "ENOENT" && code(error) !== "ENOTDIR") throw error; names = []; }
-			this.listings.set(dir, names);
+			pass.listings.set(dir, names);
 		}
 		return names;
 	}
@@ -196,8 +224,9 @@ export class Writer {
 
 	/** Whether hard links work on the volume of `dir`: one attempt, outside the retry wrapper, per volume and pass. */
 	private async canLink(dir: string, m: number, p: number): Promise<boolean> {
+		const pass = this.passState();
 		const dev = String((await this.d.fs.lstat(dir, { bigint: true } as never)).dev);
-		const known = this.linkable.get(dev);
+		const known = pass.linkable.get(dev);
 		if (known !== undefined) return known;
 		const probe = join(dir, `.piroboros-tmp-${m}-${p}-probe`);
 		let ok = true;
@@ -208,13 +237,13 @@ export class Writer {
 			await this.d.fs.unlink(`${probe}-link`).catch(() => undefined);
 			await this.d.fs.unlink(probe).catch(() => undefined);
 		}
-		this.linkable.set(dev, ok);
+		pass.linkable.set(dev, ok);
 		return ok;
 	}
 
 	/** Put a staged file at a name that must be absent: link then unlink, or lstat then rename on a volume without links. */
 	private async place(src: string, dst: string, m: number, p: number, lines: string[]): Promise<void> {
-		this.listings.delete(dirname(dst));
+		this.passState().listings.delete(dirname(dst));
 		if (await this.canLink(dirname(dst), m, p)) {
 			await this.retry(dst, () => this.d.fs.link(src, dst));
 			try { await this.retry(src, () => this.d.fs.unlink(src)); } catch (error) { lines.push(`left behind: ${src} (${message(error)})`); }
@@ -224,18 +253,37 @@ export class Writer {
 		}
 	}
 
-	/** Write bytes to a new name (exclusive create, the file's mode, fsync) and check their hash. */
+	/** Write bytes to a new name (exclusive create as 0o600, fsync, hash verify, then target mode on POSIX). */
 	private async stageBytes(tmp: string, bytes: Uint8Array, mode: number | null, hash: string): Promise<void> {
-		const fh = await this.d.fs.open(tmp, "wx", mode ?? 0o644);
+		const fh = await this.d.fs.open(tmp, "wx", 0o600);
 		try { await fh.writeFile(bytes); await fh.datasync(); } finally { await fh.close(); }
 		if (await this.hashFile(tmp) !== hash) throw new Error(`${tmp} does not hold the bytes it was written with`);
+		if (mode !== null && (this.d.platform ?? process.platform) !== "win32") await this.d.fs.chmod?.(tmp, mode);
 	}
 
-	private async stageCopy(src: string, tmp: string, mode: number | null, hash: string): Promise<void> {
-		const from = await this.d.fs.open(src, "r");
+	private async stageCopy(src: string, tmp: string, mode: number | null, hash: string, wsRoot?: string, relPath?: string): Promise<void> {
+		if (wsRoot !== undefined && relPath !== undefined) {
+			let cur = wsRoot;
+			for (const part of slash(relPath)) {
+				cur = join(cur, part);
+				const st = await this.d.fs.lstat(cur);
+				if (st.isSymbolicLink()) throw new Error(`${relPath} traverses a symbolic link inside the Workspace`);
+			}
+		} else {
+			const st = await this.d.fs.lstat(src);
+			if (st.isSymbolicLink() || !st.isFile()) throw new Error(`${src} is not a regular non-symlink file`);
+		}
+		const nofollowFlag = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+		let from;
+		try {
+			from = await this.d.fs.open(src, nofollowFlag as never);
+		} catch (error) {
+			if (code(error) === "ELOOP") throw new Error(`${src} is a symbolic link`);
+			from = await this.d.fs.open(src, "r");
+		}
 		let to;
 		try {
-			to = await this.d.fs.open(tmp, "wx", mode ?? 0o644);
+			to = await this.d.fs.open(tmp, "wx", 0o600);
 			const buf = Buffer.allocUnsafe(1 << 20);
 			const h = createHash("sha256");
 			for (;;) {
@@ -247,13 +295,14 @@ export class Writer {
 			await to.datasync();
 			if (h.digest("hex") !== hash) throw new Error(`${src} changed while it was staged`);
 		} finally { await from.close(); await to?.close(); }
+		if (mode !== null && (this.d.platform ?? process.platform) !== "win32") await this.d.fs.chmod?.(tmp, mode);
 	}
 
 	/* --- the merge -------------------------------------------------------------------------------------------- */
 
 	/** Pre-flight and snapshot, the record, staging, the apply and the finish. Throws HoldError or ConflictFound before any record exists. */
-	async merge(input: MergeInput): Promise<MergeResult> {
-		this.startPass();
+	merge(input: MergeInput): Promise<MergeResult> {
+		return this.runInPass(async () => {
 		const prepared = await this.prepare(input);
 		const { id } = prepared;
 		const rows = prepared.rows;
@@ -267,11 +316,11 @@ export class Writer {
 			for (const row of rows.filter((r) => r.op === "mkdir")) {
 				const abs = await this.name(input.project, row.path, input.caseless);
 				await this.d.fs.mkdir(abs);
-				this.listings.delete(dirname(abs));
+				this.passState().listings.delete(dirname(abs));
 			}
 			for (const row of rows.filter((r) => r.post !== null && r.op !== "mkdir")) { const abs = await this.target(input.project, row, input.caseless);
 				if (row.body !== undefined) await this.stageBytes(this.tmp(abs, id, 0), row.body, row.mode, row.post!);
-				else await this.stageCopy(join(input.folder, ...slash(row.path)), this.tmp(abs, id, 0), row.mode, row.post!);
+				else await this.stageCopy(join(input.folder, ...slash(row.path)), this.tmp(abs, id, 0), row.mode, row.post!, input.folder, row.path);
 			}
 			for (const row of rows.filter((r) => r.op !== "mkdir")) await this.canLink(dirname(await this.name(input.project, row.path, input.caseless)), id, 0);
 		} catch (error) { return cancelled(`staging failed: ${message(error)}`); }
@@ -282,12 +331,16 @@ export class Writer {
 				if (row.op === "rename") {
 					const a = await this.name(input.project, row.from!, input.caseless);
 					const b = await this.target(input.project, row, input.caseless); await this.displace(a, row.pre!, id, olds, lines);
-					this.listings.delete(dirname(a));
+					this.passState().listings.delete(dirname(a));
 					await this.place(this.tmp(b, id, 0), b, id, 0, lines);
+					if (row.mode !== null && (this.d.platform ?? process.platform) === "win32") await this.d.fs.chmod?.(b, row.mode).catch(() => undefined);
 					continue;
 				}
 				const abs = await this.target(input.project, row, input.caseless); if (row.pre !== null) await this.displace(abs, row.pre, id, olds, lines);
-				if (row.post !== null) await this.place(this.tmp(abs, id, 0), abs, id, 0, lines);
+				if (row.post !== null) {
+					await this.place(this.tmp(abs, id, 0), abs, id, 0, lines);
+					if (row.mode !== null && (this.d.platform ?? process.platform) === "win32") await this.d.fs.chmod?.(abs, row.mode).catch(() => undefined);
+				}
 			}
 			// Finish: an old file that changed since it was displaced held a write by a program that kept it open.
 			for (const o of olds) {
@@ -304,14 +357,20 @@ export class Writer {
 				break;
 			} catch (error) {
 				if (attempt >= 2) return cancelled(`the merge record could not be finished: ${message(error)}`);
-				await (this.d.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))))(1_000);
+				await new Promise((resolve) => setTimeout(resolve, 100));
 			}
 		}
-		let clean = true;
-		await this.cleanup(id, input.project, input.caseless, new Map(), true, lines).catch((error: unknown) => { clean = false; lines.push(`cleanup: ${message(error)}`); });
-		await this.d.removeFolder(input.folder).catch((error: unknown) => { clean = false; lines.push(`the Workspace folder could not be removed: ${message(error)}`); });
-		if (clean) try { this.db.prepare("UPDATE merges SET cleaned = 1 WHERE id = ?").run(id); } catch { /* recover cleans up again */ }
-		return { id, state: "done", summary: summary() };
+		// Cleanup runs after commit. Drop old backups unless the file changed; keep changed backups and report.
+		const cleanupLines: string[] = [];
+		const ended = new Map<number, Outcome>();
+		await this.cleanup(id, input.project, input.caseless, ended, true, cleanupLines);
+		if (cleanupLines.length === 0) this.db.prepare("UPDATE merges SET cleaned = 1 WHERE id = ?").run(id);
+		const outLines = [...lines, ...cleanupLines];
+		const outSummary = [input.head, ...outLines].join("\n");
+		this.db.prepare("UPDATE merges SET summary = ? WHERE id = ?").run(outSummary, id);
+		await this.d.removeFolder(input.folder).catch((error: unknown) => outLines.push(`Workspace folder not removed: ${message(error)}`));
+		return { id, state: "done", summary: outSummary };
+		});
 	}
 
 	/** Move a live path aside and check it is what the plan saw; put it back and stop when it is not. */
@@ -322,7 +381,7 @@ export class Writer {
 			if (code(error) === "ENOENT") throw new Error(`${abs} is gone: the live file changed during the merge`);
 			throw error;
 		}
-		this.listings.delete(dirname(abs));
+		this.passState().listings.delete(dirname(abs));
 		const hash = await this.hashFile(old);
 		if (hash !== expect) {
 			try { await this.place(old, abs, m, 0, lines); } catch (error) {
@@ -342,6 +401,10 @@ export class Writer {
 		for (const row of rows.filter((r) => r.op !== "mkdir")) {
 			const abs = await this.name(input.project, row.path, input.caseless);
 			await this.checkParents(input.project, canonicalProject, abs, row.path);
+			if (row.op === "rename" && row.from !== null) {
+				const fromAbs = await this.name(input.project, row.from, input.caseless);
+				await this.checkParents(input.project, canonicalProject, fromAbs, row.from);
+			}
 			if (row.pre !== null) {
 				try { await (await this.d.fs.open(abs, "r+")).close(); } catch (error) { if (code(error) !== "ENOENT") throw hold(`${row.path} cannot be opened for writing (${message(error)})`); }
 			}
@@ -416,12 +479,20 @@ export class Writer {
 	/** Why `abs` may not be touched, or undefined: a link or a non-folder among its parents, a canonical path outside the project, or the guard. Forward and reverse passes both use it. */
 	private async pathProblem(project: string, canonicalProject: string, abs: string): Promise<string | undefined> {
 		let cur = project;
-		for (const part of dirname(abs).slice(project.length).split(/[\\/]/u).filter((s) => s !== "")) {
+		const relDir = relative(project, dirname(abs));
+		if (relDir.startsWith("..")) return "it resolves outside the project";
+		for (const part of relDir.split(/[\\/]/u).filter((s) => s !== "" && s !== ".")) {
 			cur = join(cur, part);
 			let info;
 			try { info = await this.d.fs.lstat(cur); } catch (error) { if (code(error) === "ENOENT") break; throw error; }
 			if (info.isSymbolicLink()) return "a link lies in its path";
 			if (!info.isDirectory()) return "a parent is not a folder";
+		}
+		try {
+			const leafInfo = await this.d.fs.lstat(abs);
+			if (leafInfo.isSymbolicLink()) return "a link lies in its path";
+		} catch (error) {
+			if (code(error) !== "ENOENT") throw error;
 		}
 		if (!isInside(canonicalProject, canonicalize(abs))) return "it resolves outside the project";
 		if (!this.d.allowed(abs)) return "it is protected";
@@ -508,14 +579,15 @@ export class Writer {
 	}
 
 	/** What an undo would do, row by row (descending seq), without touching anything. */
-	async preview(id: number, project: string, caseless: boolean): Promise<{ row: Row; verdict: string; reason?: string }[]> {
-		this.startPass();
+	preview(id: number, project: string, caseless: boolean): Promise<{ row: Row; verdict: string; reason?: string }[]> {
+		return this.runInPass(async () => {
 		const out: { row: Row; verdict: string; reason?: string }[] = [];
 		for (const row of this.rowsOf(id)) {
 			const c = await this.classify(row, project, caseless);
 			out.push({ row, verdict: c.verdict === "act" ? (row.op === "create" || row.op === "mkdir" ? "remove" : "restore") : c.verdict, ...(c.reason === undefined ? {} : { reason: c.reason }) });
 		}
 		return out;
+		});
 	}
 
 	/** Take a live file in its post state aside, check it, and put it back when it is not what the merge wrote. */
@@ -523,7 +595,7 @@ export class Writer {
 		const old = this.old(abs, m, p);
 		await this.absent(old);
 		await this.retry(abs, () => this.d.fs.rename(abs, old));
-		this.listings.delete(dirname(abs));
+		this.passState().listings.delete(dirname(abs));
 		if (post !== null && await this.hashFile(old) === post) {
 			// The merge's own output: nothing is lost by deleting it, and a folder it sat in can be removed in this pass.
 			await this.retry(old, () => this.d.fs.unlink(old)).catch(() => undefined);
@@ -539,12 +611,13 @@ export class Writer {
 		const tmp = this.tmp(abs, m, p);
 		await this.stageBytes(tmp, bytes, row.mode, row.pre!);
 		await this.place(tmp, abs, m, p, lines);
+		if (row.mode !== null && (this.d.platform ?? process.platform) === "win32") await this.d.fs.chmod?.(abs, row.mode).catch(() => undefined);
 	}
 
 	/** One reverse pass: `pass` is incremented first, rows run in descending seq, and a failing row never stops the next. */
-	async reverse(id: number, project: string, caseless: boolean): Promise<{ results: RowResult[]; lines: string[] }> {
+	reverse(id: number, project: string, caseless: boolean): Promise<{ results: RowResult[]; lines: string[] }> {
+		return this.runInPass(async () => {
 		const pass = this.nextPass(id);
-		this.startPass();
 		const results: RowResult[] = [];
 		const lines: string[] = [];
 		for (const row of this.rowsOf(id)) {
@@ -563,7 +636,7 @@ export class Writer {
 					} catch (error) {
 						if (code(error) === "ENOTEMPTY" || code(error) === "EEXIST") { result.outcome = "kept"; result.reason = "kept: folder not empty"; } else throw error;
 					}
-					this.listings.delete(dirname(c.abs));
+					this.passState().listings.delete(dirname(c.abs));
 				} else if (row.op === "create") {
 					result.outcome = (await this.removeLive(c.abs, row.post, id, pass, lines)) ? "removed" : "changed";
 					if (result.outcome === "changed") result.reason = "the live file changed while it was being removed";
@@ -582,6 +655,7 @@ export class Writer {
 			}
 		}
 		return { results, lines };
+		});
 	}
 
 	/** Delete the record's tmp files, and its old files whose bytes the snapshot or the merge's output still holds; keep and list the rest. */
@@ -606,7 +680,8 @@ export class Writer {
 				if (tmpRe.test(name)) { await this.retry(abs, () => this.d.fs.unlink(abs)).catch((error: unknown) => lines.push(`left behind: ${abs} (${message(error)})`)); continue; }
 				const match = oldRe.exec(name);
 				if (match === null) continue;
-				const row = rows.find((r) => [r.path, r.from].some((p) => p !== null && basename(p).toLowerCase() === match[1]!.toLowerCase()));
+				const relCandidate = relative(project, join(dir, match[1]!)).replaceAll("\\", "/");
+				const row = rows.find((r) => [r.path, r.from].some((p) => p !== null && (caseless ? p.toLowerCase() === relCandidate.toLowerCase() : p === relCandidate)));
 				const hash = await this.live(abs).then((s) => (s.kind === "file" ? s.hash : undefined)).catch(() => undefined);
 				const outcome = row === undefined ? undefined : ended.get(row.seq);
 				const safe = hash !== undefined && row !== undefined && (hash === row.pre || hash === row.post) && (done || outcome === "unchanged" || outcome === "restored" || outcome === "removed");
@@ -649,7 +724,8 @@ export class Writer {
 	 * At startup, before the scheduler: a `planned` or `writing` record is rolled back, a `done` one is cleaned up and its
 	 * Workspace folder removed, an `undoing` one is run again. Returns one line per record.
 	 */
-	async recover(): Promise<string[]> {
+	recover(): Promise<string[]> {
+		return this.runInPass(async () => {
 		const out: string[] = [];
 		const records = this.db.prepare("SELECT m.id, m.state, m.workspace AS ws, m.project, w.folder, w.live_caseless AS caseless FROM merges m LEFT JOIN workspaces w ON w.id = m.workspace WHERE m.state IN ('planned', 'writing', 'undoing') OR (m.state = 'done' AND m.cleaned IS NULL) ORDER BY m.id").all() as { id: number; state: string; ws: number; project: string; folder: string | null; caseless: number }[];
 		for (const r of records) {
@@ -671,10 +747,12 @@ export class Writer {
 			} catch (error) { out.push(`merge record ${r.id} was not recovered: ${message(error)}`); }
 		}
 		return out;
+		});
 	}
 
 	/** `/conclave undo` over the newest record of a project: one reverse pass, the cleanup, and the end state. */
-	async finishUndo(id: number, project: string, caseless: boolean): Promise<{ state: "undone" | "undo failed"; text: string }> {
+	finishUndo(id: number, project: string, caseless: boolean): Promise<{ state: "undone" | "undo failed"; text: string }> {
+		return this.runInPass(async () => {
 		this.db.prepare("UPDATE merges SET state = 'undoing' WHERE id = ?").run(id);
 		const pass = await this.reverse(id, project, caseless);
 		const { failed, map } = this.ends(pass.results);
@@ -683,5 +761,6 @@ export class Writer {
 		this.db.prepare("UPDATE merges SET state = ? WHERE id = ?").run(state, id);
 		const text = [state === "undone" ? "Undo finished." : `Undo finished with ${failed.length} path${failed.length === 1 ? "" : "s"} skipped or failed; /conclave undo runs it again over every row.`, ...this.report(pass.results), ...pass.lines].join("\n");
 		return { state, text };
+		});
 	}
 }

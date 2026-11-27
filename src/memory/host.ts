@@ -57,9 +57,14 @@ export class MemoryHost {
 		this.paths = memoryPaths(options.home);
 		this.warn = options.warn ?? (() => {});
 		this.store = new AkashicStore(this.paths.db, this.paths.limits);
-		this.api = createMemoryApi(this.store);
-		this.vault = new VaultManager(this.store, undefined, this.paths.vaultConfig, options.runner, this.warn);
-		this.foundations = openFoundations(this.store, mnemosiaPaths(options.home), this.warn);
+		try {
+			this.api = createMemoryApi(this.store);
+			this.vault = new VaultManager(this.store, undefined, this.paths.vaultConfig, options.runner, this.warn);
+			this.foundations = openFoundations(this.store, mnemosiaPaths(options.home), this.warn);
+		} catch (error) {
+			this.store.close();
+			throw error;
+		}
 	}
 
 	/** The top memories for `cwd` as one framed, escaped block, or undefined when there is nothing to show. */
@@ -69,7 +74,14 @@ export class MemoryHost {
 	}
 
 	status(): MemoryStatus {
-		return { memories: this.store.countMemories(), vaultConfigured: this.vault.configured, pendingSync: this.vault.pendingSync, quarantined: this.store.countState("QUARANTINED"), proposed: this.store.countState("PROPOSED") };
+		const counts = this.store.statusCounts();
+		return {
+			memories: counts.memories,
+			vaultConfigured: this.vault.configured,
+			pendingSync: this.vault.pendingSync,
+			quarantined: counts.quarantined,
+			proposed: counts.proposed,
+		};
 	}
 
 	/** Change the state of a record the user accepted. Goes through the governed mutation, so the ledger has a row. */
@@ -151,7 +163,8 @@ export class MemoryHost {
 		].filter((line) => line !== "").join("\n");
 	}
 
-	close(): void {
+	async close(): Promise<void> {
+		await this.vault.close();
 		this.store.close();
 	}
 }

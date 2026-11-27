@@ -1,7 +1,7 @@
 // Ported from akashic-forge/vault.ts @ f0a8ad4 (MIT; see NOTICE)
 import { execFile, type ExecFileOptionsWithStringEncoding } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
 	MEMORY_GROUP_ID_RE,
@@ -21,6 +21,7 @@ import {
 	validateKind,
 	validateMemoryContent,
 } from "./store.ts";
+import { initialVaultSyncState, transitionVaultSync, type VaultSyncState } from "../../state/vault-sync-fsm.ts";
 
 // All vault child processes (gh/git) flow through this promisified execFile so every call awaits a
 // real child exit instead of blocking the event loop (P2-21).
@@ -43,10 +44,86 @@ export const VAULT_GATED_TAGS = ["source=archive", "source=compaction-extraction
 const VAULT_GATED_TAG_SET: ReadonlySet<string> = new Set(VAULT_GATED_TAGS);
 
 // Atomic vault write (A2-27): temp file in the same directory, then rename, so a crash never leaves a torn record.
-function writeFileAtomic(path: string, content: string): void {
-	const tmp = join(dirname(path), `.${basename(path)}.${process.pid}.tmp`);
-	writeFileSync(tmp, content, "utf8");
-	renameSync(tmp, path);
+function lstatOrNull(path: string): ReturnType<typeof lstatSync> | undefined {
+	try {
+		return lstatSync(path);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return undefined;
+		throw error;
+	}
+}
+
+function assertContainedDir(cloneRoot: string, dirPath: string, label: string): void {
+	const rootStat = lstatOrNull(cloneRoot);
+	if (rootStat?.isSymbolicLink()) throw new VaultError(`symbolic links are not allowed in the vault: ${cloneRoot}`);
+	const rel = relative(cloneRoot, dirPath);
+	if (rel.startsWith("..") || isAbsolute(rel)) throw new VaultError(`vault path escapes clone: ${label}`);
+	let cur = cloneRoot;
+	for (const part of rel.split(/[\\/]/u).filter(Boolean)) {
+		cur = join(cur, part);
+		const st = lstatOrNull(cur);
+		if (st === undefined) break;
+		if (st.isSymbolicLink()) throw new VaultError(`symbolic links are not allowed in the vault: ${label}`);
+		if (!st.isDirectory()) throw new VaultError(`invalid vault directory: ${label}`);
+	}
+	if (rootStat?.isDirectory()) {
+		const realRoot = realpathSync(cloneRoot);
+		let existing = dirPath;
+		while (!existsSync(existing) && dirname(existing) !== existing) existing = dirname(existing);
+		if (existsSync(existing)) {
+			const realParent = realpathSync(existing);
+			const realRel = relative(realRoot, realParent);
+			if (realRel.startsWith("..") || isAbsolute(realRel)) throw new VaultError(`vault path escapes clone: ${label}`);
+		}
+	}
+}
+
+function assertSafeVaultFile(cloneRoot: string, filePath: string, label: string): void {
+	assertContainedDir(cloneRoot, dirname(filePath), label);
+	const st = lstatOrNull(filePath);
+	if (st !== undefined && (st.isSymbolicLink() || st.isDirectory())) {
+		throw new VaultError(st.isSymbolicLink() ? `symbolic links are not allowed in the vault: ${label}` : `invalid vault file path: ${label}`);
+	}
+}
+
+function assertSafeVaultCategories(cloneRoot: string): void {
+	const rootStat = lstatOrNull(cloneRoot);
+	if (rootStat?.isSymbolicLink()) throw new VaultError(`symbolic links are not allowed in the vault: ${cloneRoot}`);
+	for (const directory of VAULT_DIRECTORIES) {
+		const dir = join(cloneRoot, directory);
+		const st = lstatOrNull(dir);
+		if (st === undefined) continue;
+		if (st.isSymbolicLink() || !st.isDirectory()) throw new VaultError(`invalid vault directory: ${directory}`);
+		if (rootStat?.isDirectory()) {
+			const realRel = relative(realpathSync(cloneRoot), realpathSync(dir));
+			if (realRel.startsWith("..") || isAbsolute(realRel)) throw new VaultError(`vault directory escapes clone: ${directory}`);
+		}
+	}
+}
+
+function writeFileAtomic(path: string, content: string, mode?: number): void {
+	const existing = lstatOrNull(path);
+	if (existing !== undefined && (existing.isSymbolicLink() || existing.isDirectory())) {
+		throw new VaultError(`refusing to overwrite non-file vault path: ${path}`);
+	}
+	const tmp = join(dirname(path), `.${basename(path)}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`);
+	try {
+		writeFileSync(tmp, content, mode === undefined ? "utf8" : { encoding: "utf8", mode });
+		try {
+			renameSync(tmp, path);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException | undefined)?.code;
+			if (process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY") && lstatOrNull(path)?.isFile()) {
+				chmodSync(path, 0o666);
+				renameSync(tmp, path);
+			} else {
+				throw error;
+			}
+		}
+	} catch (error) {
+		try { rmSync(tmp, { force: true }); } catch { /* ignore cleanup error */ }
+		throw error;
+	}
 }
 
 /** Exact tag match, fail-closed: tags that cannot be read count as gated — uncertainty never publishes. */
@@ -370,11 +447,18 @@ export function parseMemoryMarkdown(source: string, expectedPath?: string): Vaul
 }
 
 function walkMemoryFiles(root: string): Array<{ path: string; relativePath: string; kind: MemoryKind }> {
+	const rootStat = lstatOrNull(root);
+	if (rootStat?.isSymbolicLink()) throw new VaultError(`symbolic links are not allowed in the vault: ${root}`);
 	const files: Array<{ path: string; relativePath: string; kind: MemoryKind }> = [];
 	for (const directory of VAULT_DIRECTORIES) {
 		const dir = join(root, directory);
-		if (!existsSync(dir)) continue;
-		if (lstatSync(dir).isSymbolicLink() || !lstatSync(dir).isDirectory()) throw new VaultError(`invalid vault directory: ${directory}`);
+		const dirStat = lstatOrNull(dir);
+		if (dirStat === undefined) continue;
+		if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) throw new VaultError(`invalid vault directory: ${directory}`);
+		if (rootStat?.isDirectory()) {
+			const realRel = relative(realpathSync(root), realpathSync(dir));
+			if (realRel.startsWith("..") || isAbsolute(realRel)) throw new VaultError(`vault directory escapes clone: ${directory}`);
+		}
 		for (const entry of readdirSync(dir, { withFileTypes: true })) {
 			if (entry.isSymbolicLink()) throw new VaultError(`symbolic links are not allowed in the vault: ${directory}/${entry.name}`);
 			if (!entry.isFile() || !entry.name.endsWith(".md")) {
@@ -404,12 +488,16 @@ export function readVaultMemories(root: string): VaultMemoryRecord[] {
 }
 
 function ensureLayout(root: string): void {
+	const rootStat = lstatOrNull(root);
+	if (rootStat?.isSymbolicLink()) throw new VaultError(`symbolic links are not allowed in the vault: ${root}`);
 	mkdirSync(root, { recursive: true });
 	for (const directory of VAULT_DIRECTORIES) {
 		const path = join(root, directory);
-		if (existsSync(path) && (lstatSync(path).isSymbolicLink() || !lstatSync(path).isDirectory())) throw new VaultError(`invalid vault directory: ${directory}`);
+		const st = lstatOrNull(path);
+		if (st !== undefined && (st.isSymbolicLink() || !st.isDirectory())) throw new VaultError(`invalid vault directory: ${directory}`);
 		mkdirSync(path, { recursive: true });
 	}
+	assertSafeVaultCategories(root);
 }
 
 function safeRelativePath(path: string): void {
@@ -463,7 +551,7 @@ export function writeVaultConfig(config: VaultConfig, configPath: string): void 
 		autoPush: config.autoPush ?? false,
 	};
 	mkdirSync(dirname(configPath), { recursive: true });
-	writeFileSync(configPath, `${JSON.stringify(normalized, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+	writeFileAtomic(configPath, `${JSON.stringify(normalized, null, 2)}\n`, 0o600);
 }
 
 function errorText(error: unknown): string {
@@ -510,6 +598,9 @@ export class VaultManager {
 	// Promise-chain mutex: vault child processes are async now, so two interleaved vault flows could
 	// race the shared clone; serialized() queues each critical section behind the previous one.
 	private mutexTail: Promise<unknown> = Promise.resolve();
+	private closed = false;
+	private closePromise: Promise<void> | undefined;
+	private fsm: VaultSyncState;
 
 	constructor(store: AkashicStore, config: VaultConfig | undefined, configPath: string, runner: VaultChildRunner = execFileAsync, warn: (message: string) => void = () => {}) {
 		this.store = store;
@@ -517,12 +608,21 @@ export class VaultManager {
 		this.config = config ?? readVaultConfig(configPath);
 		this.runner = runner;
 		this.warn = warn;
+		this.fsm = initialVaultSyncState(this.config !== undefined);
 	}
 
 	private serialized<T>(fn: () => Promise<T>): Promise<T> {
+		if (this.closed || this.fsm.phase === "closed") return Promise.reject(new VaultError("vault manager is closed"));
 		const run = this.mutexTail.then(fn, fn);
 		this.mutexTail = run.then(() => undefined, () => undefined);
 		return run;
+	}
+
+	/** Drain any queued or in-flight vault operations before closing the underlying SQLite store. */
+	close(): Promise<void> {
+		this.closed = true;
+		this.fsm = transitionVaultSync(this.fsm, { type: "close" }).state;
+		return (this.closePromise ??= this.mutexTail.then(() => undefined, () => undefined));
 	}
 
 	get configured(): boolean {
@@ -558,7 +658,7 @@ export class VaultManager {
 			verifiedPrivateRepos.delete(slug);
 			let result: { stdout: string };
 			try {
-				result = await this.runner("gh", ["repo", "view", match[1], "--json", "isPrivate", "--jq", ".isPrivate"], {
+				result = await this.runner("gh", ["repo", "view", "--", match[1], "--json", "isPrivate", "--jq", ".isPrivate"], {
 					encoding: "utf8",
 					timeout: CHILD_TIMEOUT_MS,
 					killSignal: "SIGKILL",
@@ -602,10 +702,12 @@ export class VaultManager {
 
 	private writeRecord(record: MemoryRecord): string {
 		const config = this.requireConfig();
+		const rel = relativeMemoryPath(record);
 		const path = memoryPath(config.clonePath, record);
+		assertSafeVaultFile(config.clonePath, path, rel);
 		mkdirSync(dirname(path), { recursive: true });
 		writeFileAtomic(path, vaultFileText(record));
-		return relativeMemoryPath(record);
+		return rel;
 	}
 
 	/**
@@ -613,6 +715,8 @@ export class VaultManager {
 	 * file is exactly what the store would write for that record, or when a file is gone for a record the store no longer has.
 	 */
 	private async assertMirrorable(config: VaultConfig, byId: ReadonlyMap<string, MemoryRecord>): Promise<void> {
+		assertSafeVaultCategories(config.clonePath);
+		assertSafeVaultFile(config.clonePath, join(config.clonePath, "AGENTS.md"), "AGENTS.md");
 		const lines = await this.statusLines(config);
 		if (lines.length === 0) return;
 		if (lines.some((line) => /^(?:DD|AU|UD|UA|DU|AA|UU)/u.test(line))) throw new VaultError(`the vault clone has unmerged files; resolve them in ${config.clonePath}`, undefined, "VAULT_CONFLICT");
@@ -620,16 +724,18 @@ export class VaultManager {
 		for (const line of lines) {
 			const path = line.slice(3).replace(/^.* -> /u, "").replaceAll("\\", "/");
 			const file = join(config.clonePath, path);
+			const fileStat = lstatOrNull(file);
+			if (fileStat?.isSymbolicLink()) throw new VaultError(`symbolic links are not allowed in the vault: ${path}`);
 			if (path === "AGENTS.md") {
-				if (!existsSync(file) || readLf(file) !== AGENTS_CONTENT) foreign.push(path);
+				if (fileStat === undefined || !fileStat.isFile() || readLf(file) !== AGENTS_CONTENT) foreign.push(path);
 				continue;
 			}
 			const match = /^([a-z-]+)\/([0-9a-f-]{36})\.md$/iu.exec(path);
 			const record = match === null ? undefined : byId.get(match[2]!);
 			if (match === null || !(VAULT_DIRECTORIES as readonly string[]).includes(match[1]!)) {
 				foreign.push(path);
-			} else if (existsSync(file)) {
-				if (record === undefined || isVaultGated(record) || record.kind !== match[1] || readLf(file) !== vaultFileText(record)) foreign.push(path);
+			} else if (fileStat !== undefined) {
+				if (!fileStat.isFile() || record === undefined || isVaultGated(record) || record.kind !== match[1] || readLf(file) !== vaultFileText(record)) foreign.push(path);
 			} else if (record !== undefined && record.kind === match[1]) {
 				foreign.push(path);
 			}
@@ -639,14 +745,16 @@ export class VaultManager {
 
 	private removeRecord(record: Pick<MemoryRecord, "id" | "kind">): string {
 		const config = this.requireConfig();
+		const rel = relativeMemoryPath(record);
 		const path = memoryPath(config.clonePath, record);
-		if (existsSync(path)) {
-			const stat = lstatSync(path);
-			if (!stat.isFile()) throw new VaultError(`refusing to remove non-file vault path: ${relativeMemoryPath(record)}`);
+		assertSafeVaultFile(config.clonePath, path, rel);
+		const stat = lstatOrNull(path);
+		if (stat !== undefined) {
+			if (!stat.isFile()) throw new VaultError(`refusing to remove non-file vault path: ${rel}`);
 			// Keep deletion explicit and constrained to the UUID path.
 			unlinkSync(path);
 		}
-		return relativeMemoryPath(record);
+		return rel;
 	}
 
 	private async commitPaths(config: VaultConfig, paths: string[], message: string, forceCommit = false): Promise<boolean> {
@@ -771,7 +879,8 @@ export class VaultManager {
 		for (const memory of records.values()) {
 			if (isVaultGated(memory)) continue;
 			const file = memoryPath(config.clonePath, memory);
-			if (existsSync(file) && readLf(file) === vaultFileText(memory)) continue;
+			assertSafeVaultFile(config.clonePath, file, relativeMemoryPath(memory));
+			if (lstatOrNull(file)?.isFile() && readLf(file) === vaultFileText(memory)) continue;
 			this.writeRecord(memory);
 			written += 1;
 		}
@@ -779,7 +888,9 @@ export class VaultManager {
 		for (const item of this.removals()) {
 			const stale = records.get(item.id);
 			if (stale !== undefined && stale.kind === item.kind) continue;
-			if (existsSync(memoryPath(config.clonePath, item))) {
+			const target = memoryPath(config.clonePath, item);
+			assertSafeVaultFile(config.clonePath, target, relativeMemoryPath(item));
+			if (lstatOrNull(target) !== undefined) {
 				this.removeRecord(item);
 				removed += 1;
 			}
@@ -858,23 +969,34 @@ export class VaultManager {
 			await this.git(["clone", normalizedUrl, clonePath], dirname(clonePath));
 		}
 		const config: VaultConfig = { repoUrl: normalizedUrl, clonePath, autoCommit: options.autoCommit ?? true, autoPush: options.autoPush ?? false };
-		this.config = config;
-		ensureLayout(clonePath);
-		writeFileAtomic(join(clonePath, "AGENTS.md"), AGENTS_CONTENT);
-		// Vault boundary (R1): gated records are never published by init/migrate; only /akashic vault commit may.
-		const publishable = this.store.allMemories().filter((memory) => !isVaultGated(memory));
-		for (const memory of publishable) this.writeRecord(memory);
-		writeVaultConfig(config, this.configPath);
-		const paths = ["AGENTS.md", ...publishable.map(relativeMemoryPath)];
-		await this.commitPaths(config, paths, "chore(akashic): initialize memory vault", true);
-		this.store.setMeta(PENDING_SYNC_KEY, undefined);
-		this.store.setMeta(PENDING_REMOVALS_KEY, undefined);
-		return config;
+		const prevConfig = this.config;
+		this.fsm = transitionVaultSync(this.fsm, { type: "begin_init" }).state;
+		try {
+			this.config = config;
+			ensureLayout(clonePath);
+			writeFileAtomic(join(clonePath, "AGENTS.md"), AGENTS_CONTENT);
+			// Vault boundary (R1): gated records are never published by init/migrate; only /akashic vault commit may.
+			const publishable = this.store.allMemories().filter((memory) => !isVaultGated(memory));
+			for (const memory of publishable) this.writeRecord(memory);
+			writeVaultConfig(config, this.configPath);
+			const paths = ["AGENTS.md", ...publishable.map(relativeMemoryPath)];
+			await this.commitPaths(config, paths, "chore(akashic): initialize memory vault", true);
+			this.store.setMeta(PENDING_SYNC_KEY, undefined);
+			this.store.setMeta(PENDING_REMOVALS_KEY, undefined);
+			this.fsm = transitionVaultSync(this.fsm, { type: "finish_init", ok: true }).state;
+			return config;
+		} catch (error) {
+			this.config = prevConfig;
+			this.fsm = transitionVaultSync(this.fsm, { type: "finish_init", ok: false, error: error instanceof Error ? error.message : String(error) }).state;
+			throw error;
+		}
 	}
 
 	async diff(): Promise<string> {
-		const config = await this.requireRepo();
-		return this.git(["diff", "HEAD", "--"], config.clonePath);
+		return this.serialized(async () => {
+			const config = await this.requireRepo();
+			return this.git(["diff", "HEAD", "--"], config.clonePath);
+		});
 	}
 
 	async commit(message = "chore(akashic): review memory vault"): Promise<boolean> {
@@ -918,6 +1040,8 @@ export class VaultManager {
 			const config = await this.requireRepo();
 			const report: VaultImportReport = { inserted: [], exists: [], duplicates: [], outOfScope: [], invalid: [] };
 			try {
+				const origin = (await this.git(["remote", "get-url", "origin"], config.clonePath, true)).trim();
+				if (origin !== config.repoUrl) throw new VaultError(`origin is ${origin || "not set"}, not ${config.repoUrl}; pull refused`, undefined, "VAULT_DIRTY");
 				if ((await this.git(["rev-parse", "--abbrev-ref", "@{u}"], config.clonePath, true)).trim() !== "") await this.git(["pull", "--ff-only"], config.clonePath);
 			} catch (error) {
 				report.pullFailed = this.failureOf(error);
@@ -961,10 +1085,12 @@ export class VaultManager {
 	}
 
 	async status(): Promise<VaultStatus> {
-		if (!this.config) return { configured: false };
-		if (!existsSync(join(this.config.clonePath, ".git"))) return { configured: true, repoUrl: this.config.repoUrl, clonePath: this.config.clonePath, clean: false, changes: ["clone missing"] };
-		const changes = await this.statusLines(this.config);
-		const branch = (await this.git(["branch", "--show-current"], this.config.clonePath, true)).trim() || undefined;
-		return { configured: true, repoUrl: this.config.repoUrl, clonePath: this.config.clonePath, clean: changes.length === 0, changes, branch };
+		return this.serialized(async () => {
+			if (!this.config) return { configured: false };
+			if (!existsSync(join(this.config.clonePath, ".git"))) return { configured: true, repoUrl: this.config.repoUrl, clonePath: this.config.clonePath, clean: false, changes: ["clone missing"] };
+			const changes = await this.statusLines(this.config);
+			const branch = (await this.git(["branch", "--show-current"], this.config.clonePath, true)).trim() || undefined;
+			return { configured: true, repoUrl: this.config.repoUrl, clonePath: this.config.clonePath, clean: changes.length === 0, changes, branch };
+		});
 	}
 }

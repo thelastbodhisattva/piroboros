@@ -486,7 +486,8 @@ export function selectFinalRound(results: readonly OrchestrationResult[], status
  * the merge held and the delivery dropped.
  */
 export function runProgressiveRetrieval(orchestrateFn: (round: number, gapTerms?: string[], traversalTerms?: string[]) => OrchestrationResult, requirements: readonly KnowledgeRequirement[], config: ProgressiveConfig): ProgressiveRetrievalResult {
-	const maxRounds = Math.max(1, Math.floor(config.maxRounds));
+	const rawMax = Number.isFinite(config.maxRounds) ? Math.floor(config.maxRounds) : 1;
+	const maxRounds = Math.min(8, Math.max(1, rawMax));
 	const rounds: RetrievalRoundRecord[] = [];
 	const results: OrchestrationResult[] = [];
 	const statuses: EvidenceSufficiencyReport["overall_status"][] = [];
@@ -545,8 +546,8 @@ export function runProgressiveRetrieval(orchestrateFn: (round: number, gapTerms?
 		// gaps/partials/conflicts remain), so the loop stops here instead of buying another round.
 		else if (sufficiency.overall_status === "sufficient_with_caveats") reason = "SUFFICIENT_WITH_CAVEATS";
 		else if (result.gaps.some((gap) => gap.reason === "deadline")) reason = "DEADLINE_REACHED";
-		else if (round > 0 && roundInfoGain <= INFO_GAIN_FLOOR) reason = "NO_ADDITIONAL_INFORMATION_GAIN";
 		else if (round > 0 && newClaims === 0) reason = "SOURCE_EXHAUSTED";
+		else if (round > 0 && roundInfoGain <= INFO_GAIN_FLOOR) reason = "NO_ADDITIONAL_INFORMATION_GAIN";
 		else if (result.selection?.stats.stopReason === "budget") reason = "BUDGET_EXHAUSTED";
 		else if (round + 1 >= maxRounds) reason = undefined; // the caller's round bound, honestly unnamed
 		else shouldStop = false;
@@ -567,7 +568,15 @@ export function runProgressiveRetrieval(orchestrateFn: (round: number, gapTerms?
 	}
 
 	const finalResult = bestIndex >= 0 ? results[bestIndex] : selectFinalRound(results, statuses);
-	if (finalResult?.briefing == null) throw new Error("progressive retrieval produced no briefing in any round; nothing to return");
+	if (finalResult?.briefing == null) {
+		const fallbackSufficiency = evaluateSufficiency(requirements, [], finalResult?.conflicts ?? null);
+		return {
+			finalBriefing: null as unknown as NonNullable<OrchestrationResult["briefing"]>,
+			sufficiency: { ...fallbackSufficiency, rounds_completed: rounds.length, total_tokens_spent: totalTokensSpent },
+			rounds,
+			totalCandidates,
+		};
+	}
 	// **The report describes what was delivered, not what was merged.** The loop's stop policy runs on
 	// the cumulative merge (a later round is credited for the whole picture while deciding whether to
 	// continue), but the caller receives a single round's briefing — and reporting cumulative

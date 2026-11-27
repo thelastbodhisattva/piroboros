@@ -5,10 +5,11 @@
 import { Type } from "typebox";
 import { defineTool, type ToolExecutionApi, type ToolRegistration } from "../../durable.ts";
 import { StringEnum } from "../../models.ts";
+import { canonicalize, samePath } from "../../paths.ts";
 import type { MemoryHost } from "../host.ts";
 import { flatten } from "./snapshot.ts";
 import { MEMORY_KINDS, MemoryKind, validateMemorySafety, type MemoryInput, type MemoryRecord, type MemoryScope, type MemoryUsage, type ScopeFilter, type SearchResult } from "./store.ts";
-import type { VaultFailure } from "./vault.ts";
+import { isVaultGated, VAULT_GATED_TAGS, type VaultFailure } from "./vault.ts";
 
 export const ACTIONS = ["remember", "record", "search", "update", "forget", "recent", "group"] as const;
 const SCOPES = ["global", "project", "all"] as const;
@@ -92,7 +93,11 @@ export function createAkashicTool(host: MemoryHost, caller: WriterCaller): ToolR
 			try {
 				const who = await caller(api);
 				const actor = `piroboros:${who.role}`;
-					const given = args.project === undefined ? undefined : who.project?.(args.project) ?? args.project;
+				const rawGiven = args.project === undefined ? undefined : who.project?.(args.project) ?? args.project;
+				if (who.role !== "root" && rawGiven !== undefined && !samePath(canonicalize(rawGiven), canonicalize(who.cwd))) {
+					throw new Error("cross-project memory access is not allowed for subagents");
+				}
+				const given = who.role !== "root" ? who.cwd : rawGiven;
 				const stamp = [{ actor, at: Date.now() }];
 				switch (args.action) {
 					case "remember":
@@ -119,7 +124,13 @@ export function createAkashicTool(host: MemoryHost, caller: WriterCaller): ToolR
 					case "update": {
 						if (!args.id) throw new Error("id is required");
 						const old = store.getMemory(args.id);
-						const patch = { content: args.content, kind: args.kind, scope: args.scope === "all" ? undefined : args.scope, project: given, tags: args.tags, importance: args.importance, provenance: [...(old?.provenance ?? []), ...stamp] };
+						if (!old) throw new Error(`memory not found: ${args.id}`);
+						if (who.role !== "root" && old.scope === "project" && old.project !== null && !samePath(canonicalize(old.project), canonicalize(who.cwd))) {
+							throw new Error("cross-project memory update is not allowed for subagents");
+						}
+						const preservedGated = old.tags.filter((tag) => (VAULT_GATED_TAGS as readonly string[]).includes(tag));
+						const mergedTags = args.tags === undefined ? undefined : [...new Set([...args.tags, ...preservedGated])];
+						const patch = { content: args.content, kind: args.kind, scope: args.scope === "all" ? undefined : args.scope, project: given, tags: mergedTags, importance: args.importance, provenance: [...old.provenance, ...stamp] };
 						const { result: memory, vault } = await host.vault.write(() => store.transaction(() => {
 							const updated = store.updateMemory(args.id!, patch);
 							// F3: an edit made while the turn held only reports takes the record out of the snapshot until the user accepts it.
@@ -136,6 +147,10 @@ export function createAkashicTool(host: MemoryHost, caller: WriterCaller): ToolR
 					case "forget": {
 						if (!args.id) throw new Error("id is required");
 						if (who.reportOnly) throw new Error("this turn holds only member reports, so memories cannot be deleted in it; the user can ask for it in a message");
+						const old = store.getMemory(args.id);
+						if (who.role !== "root" && old?.scope === "project" && old.project !== null && !samePath(canonicalize(old.project), canonicalize(who.cwd))) {
+							throw new Error("cross-project memory deletion is not allowed for subagents");
+						}
 						const { result: forgotten, vault } = await host.vault.write(() => store.forgetMemory(args.id!));
 						return ok(`${forgotten ? "Forgotten" : "Not found"}: ${args.id}${vaultNote(vault)}`, { action: "forget", id: args.id, forgotten, ...(vault === undefined ? {} : { vault }) });
 					}

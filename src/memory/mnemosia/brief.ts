@@ -520,16 +520,18 @@ function buildAddendumBlocks(profile: AgentBriefingProfile, reserve: number, hea
 	return out;
 }
 
+const flattenBrief = (value: string): string => value.replace(/\r\n|[\r\n\u0085\u2028\u2029\s]+/gu, " ").replaceAll("<", "&lt;").replaceAll(">", "&gt;").trim();
+
 function addendumLines(block: AddendumBlock, briefing: Briefing, escalations: readonly EscalationRequest[], feedback: FeedbackRequest, filterStats: HardFilterStats | undefined, quarantined: readonly QuarantineEntry[]): string[] {
 	switch (block) {
 		case "decision_register":
 			// Samaela. Decisions, what was ruled out, and the standing rules — the three things her plan
 			// template requires and the three she must not re-derive from scratch.
-			return [...briefing.previous_decisions.map((item) => `- **decided** ${shorten(item.text, 150)} _(${new Date(item.effectiveAt).toISOString().slice(0, 10)})_`), ...briefing.rejected_approaches.map((item) => `- **ruled out** ${shorten(item.text, 150)}`), ...briefing.active_constraints.map((item) => `- **binds** ${shorten(item.text, 150)}`)];
+			return [...briefing.previous_decisions.map((item) => `- **decided** ${flattenBrief(shorten(item.text, 150))} _(${new Date(item.effectiveAt).toISOString().slice(0, 10)})_`), ...briefing.rejected_approaches.map((item) => `- **ruled out** ${flattenBrief(shorten(item.text, 150))}`), ...briefing.active_constraints.map((item) => `- **binds** ${flattenBrief(shorten(item.text, 150))}`)];
 
 		case "execution_ledger":
 			// Vesperia. Ordered failure-first: the expensive mistake for an executor is repeating one.
-			return [...briefing.known_failures.map((item) => `- **failed** ${shorten(item.text, 150)}`), ...briefing.rejected_approaches.map((item) => `- **do not retry** ${shorten(item.text, 150)}`), ...briefing.open_tasks.map((item) => `- **open** ${shorten(item.text, 150)}`), ...briefing.current_state.slice(0, 8).map((item) => `- **observed** ${shorten(item.text, 130)}`)];
+			return [...briefing.known_failures.map((item) => `- **failed** ${flattenBrief(shorten(item.text, 150))}`), ...briefing.rejected_approaches.map((item) => `- **do not retry** ${flattenBrief(shorten(item.text, 150))}`), ...briefing.open_tasks.map((item) => `- **open** ${flattenBrief(shorten(item.text, 150))}`), ...briefing.current_state.slice(0, 8).map((item) => `- **observed** ${flattenBrief(shorten(item.text, 130))}`)];
 
 		case "gap_register": {
 			// Nytheria. The sections most briefings treat as footnotes, plus the two numbers that name
@@ -1036,7 +1038,7 @@ function renderItems(items: readonly BriefingItem[], selection: SelectionResult)
 		// The rendered line is the one select.ts charged the budget for, so what the reader sees and
 		// what the meter counted cannot drift. Falling back to a plain line keeps the renderer usable
 		// on a briefing deserialized without its selection (a replay), rather than throwing.
-		return selected === undefined ? `- [${item.claim_type} · ${item.certainty}] ${item.text}` : renderContextItemLine({ ...selected, item, qualifications: item.qualifications });
+		return selected === undefined ? `- [${item.claim_type} · ${item.certainty}] ${flattenBrief(item.text)}` : renderContextItemLine({ ...selected, item, qualifications: item.qualifications });
 	});
 }
 
@@ -1055,7 +1057,7 @@ export function renderMarkdown(briefing: Briefing, input: RenderBriefingInput): 
 	push(`**agent** ${briefing.requesting_agent} · **policy** ${briefing.policy_version} · **schema** ${briefing.schema_version}`);
 	push(`**tokens** ${briefing.token_usage.used}/${briefing.token_usage.budget} (${Math.round(briefing.token_usage.utilization * 100)}% of budget: ${briefing.token_usage.items} evidence, ${briefing.token_usage.objective_echo} objective, ${briefing.token_usage.scaffolding} frame, ${briefing.token_usage.reserve} reserved) · **items** ${collectBriefingItems(briefing).length} · **excluded** ${briefing.excluded_candidate_summary.total}`, "");
 
-	push("## Objective", "", briefing.objective, "");
+	push("## Objective", "", flattenBrief(briefing.objective), "");
 	push("## Scope", "", `- authorized: ${briefing.scope.authorized.join(", ") || "none"}`, `- refused: ${briefing.scope.refused.join(", ") || "none"}`, `- represented in this briefing: ${briefing.scope.included_scopes.join(", ") || "none"}`, "");
 
 	// Everything from here to the closing fence is retrieved content. The preamble is inside the

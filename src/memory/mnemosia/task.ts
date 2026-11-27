@@ -328,7 +328,16 @@ const PURE_ARITHMETIC = /^[\s\d+\-*/().^%=]+\??$/u;
  * memory orchestrator exists to avoid. The word list is closed and short on purpose: one content
  * word anywhere in the task defeats it.
  */
-const BARE_REFERENT = /^(?:\s*(?:that|this|it|its|them|they|those|these|the|a|an|same|again|one|ones|thing|things|stuff|please|do|it's|now|too|also)\b[\s.,;?!]*)+$/iu;
+const BARE_REFERENT_WORDS = new Set([
+	"that", "this", "it", "its", "them", "they", "those", "these", "the", "a", "an",
+	"same", "again", "one", "ones", "thing", "things", "stuff", "please", "do", "it's", "now", "too", "also",
+]);
+
+function isBareReferent(objective: string): boolean {
+	const cleaned = objective.toLowerCase().replace(/[.,;?!\s]+/gu, " ").trim();
+	if (cleaned === "") return false;
+	return cleaned.split(" ").every((word) => BARE_REFERENT_WORDS.has(word));
+}
 
 /** Below this a "task" is a fragment, not a request. Chosen to admit `fix the CI` (10) and reject `?`. */
 export const MIN_TASK_CHARS = 8;
@@ -430,7 +439,7 @@ export function analyzeTask(request: BriefingRequest, deps: AnalyzeTaskDeps): Ta
 	} else if (TRIVIAL_TASK.test(objective) || PURE_ARITHMETIC.test(objective)) {
 		outcome = "NO_MEMORY_REQUIRED";
 		reasons.push("the task is self-contained (a social turn or a bare arithmetic expression); retrieval could only add noise");
-	} else if (BARE_REFERENT.test(objective)) {
+	} else if (isBareReferent(objective)) {
 		outcome = "CLARIFICATION_REQUIRED";
 		reasons.push("the task is a bare referent with no antecedent Mnemosia can resolve");
 	} else if (objective.length < MIN_TASK_CHARS) {

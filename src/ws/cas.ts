@@ -15,6 +15,7 @@ export const SNAPSHOT_MAX = 64 * 1024 * 1024;
 /** An object younger than this is never collected, referenced or not, so puts whose rows are not written yet survive a GC. */
 export const GC_GRACE = 60 * 60 * 1000;
 export const KEEP_RUNS = 3;
+export const CAS_MAX_OBJECT_BYTES = 128 * 1024 * 1024;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS objects(id TEXT PRIMARY KEY, size INTEGER, codec TEXT, data BLOB, at INTEGER);
@@ -29,6 +30,13 @@ CREATE TABLE IF NOT EXISTS merges(id INTEGER PRIMARY KEY, workspace INTEGER, run
 CREATE INDEX IF NOT EXISTS merges_run ON merges(workspace, run);
 CREATE TABLE IF NOT EXISTS merge_paths(merge INTEGER, seq INTEGER, path TEXT, from_path TEXT, op TEXT, pre TEXT, post TEXT, mode INTEGER, PRIMARY KEY(merge, seq));
 CREATE TABLE IF NOT EXISTS projects(project TEXT PRIMARY KEY, nested TEXT, at INTEGER);
+CREATE TABLE IF NOT EXISTS layer_projects(project TEXT PRIMARY KEY, active_branch TEXT NOT NULL, updated INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS layer_branches(project TEXT NOT NULL, name TEXT NOT NULL, head INTEGER, created INTEGER NOT NULL, PRIMARY KEY(project, name));
+CREATE TABLE IF NOT EXISTS layer_commits(id INTEGER PRIMARY KEY, project TEXT NOT NULL, branch TEXT NOT NULL, parent INTEGER, merge_parent INTEGER, kind TEXT NOT NULL, note TEXT, changed INTEGER NOT NULL, at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS layer_commits_project ON layer_commits(project, id DESC);
+CREATE TABLE IF NOT EXISTS layer_entries("commit" INTEGER NOT NULL, path TEXT NOT NULL, object TEXT, hash TEXT, size INTEGER NOT NULL, mode INTEGER NOT NULL, PRIMARY KEY("commit", path));
+CREATE INDEX IF NOT EXISTS layer_entries_object ON layer_entries(object);
+CREATE TABLE IF NOT EXISTS layer_stat(project TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, hash TEXT NOT NULL, PRIMARY KEY(project, path));
 `;
 
 /** An object ready to insert: its sha256 id, raw size and stored form. */
@@ -52,6 +60,7 @@ export function pack(bytes: Uint8Array): Packed {
 export class Cas {
 	readonly db: DatabaseSync;
 	private readonly now: () => number;
+	private readonly stmtCache = new Map<string, ReturnType<DatabaseSync["prepare"]>>();
 
 	/** `now` is injectable so a probe can age objects past GC_GRACE. */
 	constructor(path: string, now: () => number = Date.now) {
@@ -65,12 +74,26 @@ export class Cas {
 		// FULL flushes the WAL at each commit: a merge record and its snapshot are on disk before the first live change they cover.
 		this.db.exec("PRAGMA synchronous = FULL");
 		if (pragma("synchronous") !== 2) throw new Error(`workspace store ${path} is not synchronous=FULL`);
+		this.db.exec("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;");
 		this.db.exec(SCHEMA);
 		// 0.3.1: `cleaned` marks a done merge whose cleanup finished (recover skips it). A store from 0.3.0 gets the column, its done rows read NULL and are cleaned once more.
 		if (!(this.db.prepare("PRAGMA table_info(merges)").all() as { name: string }[]).some((c) => c.name === "cleaned")) this.db.exec("ALTER TABLE merges ADD COLUMN cleaned INTEGER");
+		const statCols = new Set((this.db.prepare("PRAGMA table_info(layer_stat)").all() as { name: string }[]).map((c) => c.name));
+		if (!statCols.has("mtime_ns")) this.db.exec("ALTER TABLE layer_stat ADD COLUMN mtime_ns TEXT");
+		if (!statCols.has("ino")) this.db.exec("ALTER TABLE layer_stat ADD COLUMN ino TEXT");
+	}
+
+	stmt(sql: string): ReturnType<DatabaseSync["prepare"]> {
+		let cached = this.stmtCache.get(sql);
+		if (cached === undefined) {
+			cached = this.db.prepare(sql);
+			this.stmtCache.set(sql, cached);
+		}
+		return cached;
 	}
 
 	close(): void {
+		this.stmtCache.clear();
 		this.db.close();
 	}
 
@@ -98,7 +121,7 @@ export class Cas {
 
 	/** Insert packed objects; statements only, so it runs inside `tx` or alone. A put of an id already stored refreshes `at` and writes nothing else. */
 	insert(objects: Packed[]): void {
-		const stmt = this.db.prepare("INSERT INTO objects VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET at = excluded.at");
+		const stmt = this.stmt("INSERT INTO objects VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET at = excluded.at");
 		const at = this.now();
 		for (const o of objects) stmt.run(o.id, o.size, o.codec, o.data, at);
 	}
@@ -112,15 +135,21 @@ export class Cas {
 
 	/** The bytes of an object, or undefined when it is not stored. */
 	get(id: string): Buffer | undefined {
-		const row = this.db.prepare("SELECT codec, data FROM objects WHERE id = ?").get(id) as { codec: string; data: Uint8Array } | undefined;
+		const row = this.stmt("SELECT codec, data FROM objects WHERE id = ?").get(id) as { codec: string; data: Uint8Array } | undefined;
 		if (!row) return undefined;
-		return row.codec === "zstd" ? zlib.zstdDecompressSync(row.data) : Buffer.from(row.data);
+		return row.codec === "zstd" ? zlib.zstdDecompressSync(row.data, { maxOutputLength: CAS_MAX_OBJECT_BYTES }) : Buffer.from(row.data);
 	}
 
 	/** The ids of the list that have no row in `objects`: one synchronous query, usable inside `tx` or outside it. */
 	missing(ids: string[]): string[] {
-		const rows = this.db.prepare("SELECT value FROM json_each(?) WHERE value NOT IN (SELECT id FROM objects)").all(JSON.stringify(ids)) as { value: string }[];
+		const rows = this.stmt("SELECT value FROM json_each(?) WHERE value NOT IN (SELECT id FROM objects)").all(JSON.stringify(ids)) as { value: string }[];
 		return rows.map((r) => r.value);
+	}
+
+	/** Refresh `at` timestamps on existing CAS objects inside a transaction so concurrent GC keeps them alive. */
+	touch(ids: string[]): void {
+		if (ids.length === 0) return;
+		this.stmt("UPDATE objects SET at = ? WHERE id IN (SELECT value FROM json_each(?))").run(this.now(), JSON.stringify(ids));
 	}
 
 	/**
@@ -140,6 +169,7 @@ export class Cas {
 			this.db.exec(`DELETE FROM merge_paths WHERE merge NOT IN (${keptMerges})`);
 			const r = this.db.prepare(`DELETE FROM objects WHERE at < ? AND id NOT IN (
 				SELECT object FROM entries WHERE object IS NOT NULL
+				UNION SELECT object FROM layer_entries WHERE object IS NOT NULL
 				UNION SELECT pre FROM merge_paths WHERE pre IS NOT NULL
 				UNION SELECT ours FROM conflicts WHERE ours IS NOT NULL AND workspace IN (${keptWs})
 				UNION SELECT theirs FROM conflicts WHERE theirs IS NOT NULL AND workspace IN (${keptWs}))`).run(this.now() - GC_GRACE);

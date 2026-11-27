@@ -11,6 +11,7 @@ import {
 	assertMemoryTransition,
 	validateState,
 } from "./store.ts";
+import { transitionMemoryRecord, type MemoryLifecycleState } from "../../state/memory-lifecycle-fsm.ts";
 
 /**
  * The in-process surface an orchestrator imports instead of calling the `akashic_memory` tool.
@@ -166,16 +167,13 @@ export function createMemoryApi(store: AkashicStore): MemoryApi {
 					throw new MemoryMutationError("version_conflict", `memory ${memoryId} is at version ${current.version}, not the expected ${request.expectedVersion}`, memoryId, current.version);
 				}
 				const toState = transition ?? current.state;
-				if (toState === current.state) {
-					if (MEMORY_STATE_TRANSITIONS[current.state].length === 0) {
-						throw new MemoryMutationError("invalid_transition", `invalid memory mutation on ${current.state}: ${current.state} is terminal`, memoryId, current.version);
-					}
-				} else {
-					try {
-						assertMemoryTransition(current.state, toState);
-					} catch (error) {
-						throw new MemoryMutationError("invalid_transition", error instanceof Error ? error.message : String(error), memoryId, current.version);
-					}
+				const fsmRes = transitionMemoryRecord(
+					{ status: current.state as MemoryLifecycleState, version: current.version, seenIdempotencyKeys: [] },
+					{ type: "mutate", toState: toState as MemoryLifecycleState, actor, idempotencyKey, expectedVersion: request.expectedVersion },
+				);
+				if (!fsmRes.ok) {
+					const code = fsmRes.reason?.startsWith("TerminalAbsorbing") || fsmRes.reason?.startsWith("invalid") ? "invalid_transition" : fsmRes.reason?.startsWith("DestructiveActor") ? "actor_required" : "version_conflict";
+					throw new MemoryMutationError(code, fsmRes.reason ?? "invalid memory mutation", memoryId, current.version);
 				}
 				const memory = store.updateMemory(memoryId, { ...patch, state: toState, version: current.version + 1 });
 				const mutation = store.recordMutation({

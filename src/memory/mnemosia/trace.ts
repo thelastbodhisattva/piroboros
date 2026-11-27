@@ -310,7 +310,10 @@ function specialistSeatOfEnvelope(envelope: ArtifactEnvelope): string | null {
 	for (const entry of envelope.provenance) {
 		if (entry === null || typeof entry !== "object") continue;
 		const actor = (entry as { actor?: unknown }).actor;
-		if (typeof actor === "string" && (CONCLAVE_AGENTS as readonly string[]).includes(actor.toLowerCase())) return actor.toLowerCase();
+		if (typeof actor === "string") {
+			const cleanActor = actor.toLowerCase().replace(/^piroboros:/u, "");
+			if ((CONCLAVE_AGENTS as readonly string[]).includes(cleanActor)) return cleanActor;
+		}
 	}
 	return taggedSeat;
 }

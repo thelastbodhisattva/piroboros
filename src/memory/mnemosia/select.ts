@@ -169,17 +169,19 @@ function itemIdFor(claimId: string, section: BriefingSection): string {
  *
  * It lives here rather than in brief.ts so that the renderer and the meter cannot drift apart.
  */
+const flattenXml = (text: string): string => text.replace(/\r\n|[\r\n\u0085\u2028\u2029\s]+/gu, " ").replaceAll("<", "&lt;").replaceAll(">", "&gt;").trim();
+
 export function renderContextItemLine(selected: SelectedItem): string {
 	const { item, candidate } = selected;
 	const label = `${candidate.claim.claimType} · ${candidate.claim.certainty} · ${candidate.basis.authorityClasses.join("/") || "unknown"}`;
-	const scope = item.scope.level === "global" ? "global" : `project ${item.scope.project ?? "-"}`;
+	const scope = item.scope.level === "global" ? "global" : `project ${flattenXml(item.scope.project ?? "-")}`;
 	const claims = item.claimIds.map((id) => id.slice(0, 12)).join(", ");
 	const evidence = item.evidenceIds.map((id) => id.slice(0, 12)).join(", ");
 	const lines = [
-		`- [${label}] ${item.text.replace(/\s+/gu, " ").trim()}`,
+		`- [${label}] ${flattenXml(item.text)}`,
 		`  ↳ claim ${claims} · evidence ${evidence} · ${scope} · effective ${new Date(item.effectiveAt).toISOString().slice(0, 10)} · utility ${candidate.score.utility.toFixed(3)}`,
 	];
-	for (const qualification of selected.qualifications) lines.push(`  ⚠ ${qualification}`);
+	for (const qualification of selected.qualifications) lines.push(`  ⚠ ${flattenXml(qualification)}`);
 	return lines.join("\n");
 }
 

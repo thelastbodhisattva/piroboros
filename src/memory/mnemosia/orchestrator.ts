@@ -715,8 +715,14 @@ function runSinglePass(request: BriefingRequest, deps: OrchestratorDeps, extraCu
 		trace.append({ state: "EXTRACT_OR_RESOLVE_CLAIMS", event: "validation", at: clock(), payload: { warning: "summary_grammar_drift", rate: unknownHeadingRate, threshold: SUMMARY_DRIFT_WARNING, headings: extraction.stats.unknownHeadings } });
 	}
 
-	/* --- DEDUPLICATE ---------------------------------------------------------------------------- */
-	const deduped = dedupeClaims(extraction.claims);
+	/* --- DEDUPLICATE (post-quarantine evidence pruning) ----------------------------------------- */
+	const safeExtractedClaims = extraction.claims
+		.map((c) => {
+			const cleanEv = c.evidence.filter((e) => !artifactScan.quarantined.has(e.artifactId));
+			return cleanEv.length === c.evidence.length ? c : { ...c, evidence: cleanEv };
+		})
+		.filter((c) => c.evidence.length > 0);
+	const deduped = dedupeClaims(safeExtractedClaims);
 	ctx.transition("DEDUPLICATE", { before: deduped.before, after: deduped.after, merged: deduped.merged, multiSourced: deduped.multiSourced });
 
 	/* --- APPLY_HARD_FILTERS --------------------------------------------------------------------- */
@@ -1114,6 +1120,8 @@ export function submitFeedback(entry: Omit<FeedbackEntry, "schemaVersion" | "at"
 	// The free-text fields come from a model and go to disk, so they pass through the same credential scrub as memories.
 	const rest = {
 		...raw,
+		...(raw.runId === undefined ? {} : { runId: redactSensitive(raw.runId) }),
+		...(raw.briefingId === undefined ? {} : { briefingId: redactSensitive(raw.briefingId) }),
 		...(raw.missingEvidence === undefined ? {} : { missingEvidence: redactSensitive(raw.missingEvidence) }),
 		...(raw.validatorDisagreement === undefined ? {} : { validatorDisagreement: redactSensitive(raw.validatorDisagreement) }),
 		...(raw.comment === undefined ? {} : { comment: redactSensitive(raw.comment) }),

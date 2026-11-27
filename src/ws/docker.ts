@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { posix, win32 } from "node:path";
 import { err, ExecutionError, type Result, type ShellExecResult } from "@earendil-works/pi-durable/env";
 import type { ShellEnv } from "../durable.ts";
-import { type Confine, type ConfineDeps, within } from "./confine.ts";
+import { type Confine, type ConfineDeps, validatePlaces, within } from "./confine.ts";
 import { call, posixOf, type Remote, resolveWsl, via, WRAPPER, WSLPATH, wslCommand, type WslPlan } from "./wsl.ts";
 
 // The Docker backend (P27e3): one container per Workspace, created at open and reopen, removed at merge, discard, hold and recovery. The handle is the 64-hex container ID.
@@ -27,6 +27,7 @@ const last = (out: string): string => out.trim().split("\n").at(-1) ?? "";
 
 /** Choose Docker for the Workspace folder `ws`: the checks, the container and its self-test. A refusal throws with the reason. */
 export async function dockerPick(s: { network: boolean; distro?: string; image: string }, d: ConfineDeps, ws: string, p: WslPlan): Promise<{ confine: Confine; label: string; notice: string[] }> {
+	validatePlaces(p.places);
 	const win = d.platform === "win32";
 	const P = win ? win32 : posix;
 	const hash = P.basename(P.dirname(ws));
@@ -73,11 +74,11 @@ export async function dockerPick(s: { network: boolean; distro?: string; image: 
 	if ((await docker(d, c, ["image", "inspect", "--format", "{{.Id}}", s.image])).code !== 0) throw new Error(`image ${s.image} is not present; run docker pull ${s.image} in ${where}`);
 	if (p.prevDocker !== undefined) await docker(d, c, ["rm", "-f", p.prevDocker.container]);
 	const mount = (src: string, dst: string): string[] => {
-		if (!/^[^,:"\n]+$/u.test(src)) throw new Error(`${src} holds a character a Docker mount cannot take`);
+		if (!/^[^,="\n\r\0:]+$/u.test(src) || !/^[^,="\n\r\0:]+$/u.test(dst)) throw new Error(`${src} holds a character a Docker mount cannot take`);
 		return ["--mount", `type=bind,source=${src},target=${dst}`];
 	};
 	const name = `piroboros-ws-${hash}-${id}-${Date.now().toString(36)}`;
-	r = await docker(d, c, ["run", "-d", "--pull", "never", "--init", "--name", name, "--label", `piroboros.home=${hash}`, "--label", `piroboros.ws=${id}`, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "1024",
+	r = await docker(d, c, ["run", "-d", "--pull", "never", "--init", "--entrypoint", "", "--memory", "4g", "--name", name, "--label", `piroboros.home=${hash}`, "--label", `piroboros.ws=${id}`, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "1024",
 		"--network", s.network ? "bridge" : "none", "-e", "HOME=/tmp", ...mount(host, "/work"), ...nm.flatMap(([src, dst]) => mount(src!, dst!)), "-w", "/work", ...user, s.image, "sleep", "infinity"], 30_000);
 	const container = /^[0-9a-f]{64}$/mu.exec(r.out)?.[0];
 	if (r.code !== 0 || container === undefined) throw new Error(`docker run failed (${last(r.out) || "no container ID"})`);
@@ -110,6 +111,9 @@ export async function dockerSweep(d: ConfineDeps, c: DockerConf, hash: string, o
 export async function execDocker(w: { ws: string; confine: Confine; deps: ConfineDeps }, cwd: string, command: string, options: Parameters<ShellEnv["exec"]>[1], context: Parameters<ShellEnv["exec"]>[2], run: (argv: string[], o: Parameters<ShellEnv["exec"]>[1]) => Promise<Result<ShellExecResult, ExecutionError>>): Promise<Result<ShellExecResult, ExecutionError>> {
 	const c = w.confine.docker!;
 	const rel = c.remote === undefined ? posix.relative(w.ws, cwd) : posixOf(win32.relative(w.ws, cwd));
+	if (rel === ".." || rel.startsWith("../") || rel.startsWith("/")) {
+		return err(new ExecutionError("spawn_error", "confinement backend unavailable: working directory escapes confined Workspace"));
+	}
 	const wd = rel === "" ? "/work" : `/work/${rel}`;
 	// A plain Workspace's ceiling is the container root, whatever the host guard computed.
 	const ceiling = options?.env?.GIT_CEILING_DIRECTORIES !== undefined;
@@ -118,7 +122,7 @@ export async function execDocker(w: { ws: string; confine: Confine; deps: Confin
 	if (c.remote === undefined) {
 		const env = { ...options?.env, ...(ceiling ? { GIT_CEILING_DIRECTORIES: "/" } : {}) };
 		const names = Object.keys(env).filter((n) => !["PATH", "HOME", "TMPDIR"].includes(n));
-		result = await run([c.cli, "--config", c.config, "exec", "-w", wd, ...names.flatMap((n) => ["-e", n]), c.container, "bash", "-c", command], { ...options, env });
+		result = await run([c.cli, "--config", c.config, "exec", "-w", wd, ...names.flatMap((n) => ["-e", n]), c.container, "bash", "-c", "--", command], { ...options, env });
 		if (!result.ok && (result.error.code === "timeout" || result.error.code === "aborted")) await stop();
 	} else {
 		const args = via(c.remote, ["/usr/bin/env", "NO_COLOR=1", "TERM=dumb", "LANG=C.UTF-8", ...(ceiling ? ["GIT_CEILING_DIRECTORIES=/"] : []), "/usr/bin/docker", "--config", c.config, "-H", SOCK, "exec", "-i", "-w", wd,

@@ -12,6 +12,7 @@ import { BATCH_BYTES, Cas, OPEN_BATCH, pack, SNAPSHOT_MAX, type Packed } from ".
 import { HostGit, WsRefusal, type GitSpy, type GitState } from "./git.ts";
 import { lwwMatch, lwwRules, type LwwRule } from "./lww.ts";
 import { decide, hasBlock, TEXT_MAX, type ConflictKind, type Side } from "./merge.ts";
+import { isWorkspaceSweepKeepContainer, isWorkspaceSweepKeepDir, transitionWorkspace, type WorkspaceFsmState, type WorkspacePhase } from "../state/workspace-fsm.ts";
 
 // Workspaces for Vesperia: one private copy of the git-visible files of a project per run, checkpointed into the CAS, merged
 // back three-way when her run ends `done`. The merge writes through ./apply.ts. Unconfined in P27d1: the Workspace keeps her
@@ -28,11 +29,16 @@ export interface WsRow {
 }
 
 export const LINK_NAMES = ["node_modules"];
+const stripDotsSpaces = (name: string): string => name.replace(/[. ]+$/u, "");
+const isLinkName = (name: string): boolean => LINK_NAMES.includes(stripDotsSpaces(name).toLowerCase());
+const isGitName = (name: string): boolean => stripDotsSpaces(name).toLowerCase() === ".git";
+const hasLinkSegment = (rel: string): boolean => rel.split("/").some(isLinkName);
+const hasGitOrLinkSegment = (rel: string): boolean => rel.split("/").some((part) => isGitName(part) || isLinkName(part));
 export const FILE_BOUND = 25_000;
 export const BYTE_BOUND = 2 * 1024 ** 3;
 export const BULK_DELETE = 20;
 const SHELL_ACTIVE = [/\.lnk$/iu, /\.url$/iu, /\.scf$/iu, /^desktop\.ini$/iu, /^autorun\.inf$/iu, /\.library-ms$/iu, /\.searchConnector-ms$/iu];
-const RESERVED = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/iu;
+const RESERVED = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9]|conin\$|conout\$)(?:\s*(?:\..*)?)?$/iu;
 // ponytail: a scan walks every file; about 0.6 s at 25,000 files. fs.watch when a scan measures over 1 s.
 
 const sha = (data: string | Uint8Array): string => createHash("sha256").update(data).digest("hex");
@@ -64,7 +70,7 @@ export interface WsOptions {
 /** The files of a Workspace as the merge and the scan see them: path to hash, object (when stored), size and kind. */
 interface Ent { path: string; hash: string | null; object: string | null; size: number; kind: "file" | "link" | "skipped" }
 
-interface PlanConflict { path: string; kind: ConflictKind | "case"; ours: Buffer | null; oursSize: number; theirsHash: string | null; theirs: Buffer | null; liveSize: number; wsPath: string; text?: string; lines?: number[] }
+interface PlanConflict { path: string; kind: ConflictKind | "case"; ours: Buffer | null; oursPresent?: boolean; oursError?: string; oursSize: number; theirsHash: string | null; theirs: Buffer | null; liveSize: number; wsPath: string; text?: string; lines?: number[] }
 interface Plan {
 	rows: Row[];
 	conflicts: PlanConflict[];
@@ -221,7 +227,10 @@ export class Workspaces {
 	row(id: number): WsRow | undefined { return this.rows("id = ?", id)[0]; }
 	byKey(key: string): WsRow | undefined { return this.rows("key = ?", key)[0]; }
 	/** The newest Workspace of a project that is still in play. */
-	forProject(project: string): WsRow | undefined { return this.rows("project = ? AND state IN ('open', 'held', 'conflicted')", canonicalize(project))[0]; }
+	forProject(project: string, alreadyCanonical = false): WsRow | undefined {
+		const target = alreadyCanonical ? project : canonicalize(project);
+		return (this.cas.stmt("SELECT * FROM workspaces WHERE project = ? AND state IN ('open', 'held', 'conflicted') ORDER BY created DESC, id DESC").all(target) as unknown as WsRow[])[0];
+	}
 
 	private set(id: number, patch: Partial<Pick<WsRow, "state" | "hold" | "hold_detail" | "key" | "conv" | "head">>): void {
 		const entries = Object.entries(patch);
@@ -235,8 +244,37 @@ export class Workspaces {
 		if (row?.conv != null) { if (["open", "held", "conflicted"].includes(row.state)) this.byConv.set(row.conv, row); else this.byConv.delete(row.conv); }
 	}
 
+	private syncByConv(): void {
+		this.byConv.clear();
+		for (const row of this.rows("state IN ('open', 'held', 'conflicted')")) {
+			if (row.conv !== null) this.byConv.set(row.conv, row);
+		}
+	}
+
+	private rowFsm(row: WsRow): WorkspaceFsmState {
+		const phase: WorkspacePhase = row.state === "held" && row.hold === "parked" ? "parked" : row.state;
+		return {
+			phase,
+			runKey: row.key,
+			hasContainer: row.state === "open" || (row.state === "held" && row.hold === "parked"),
+			folderExists: true,
+			holdCode: row.hold,
+			convId: row.conv,
+			inByConv: row.conv !== null && this.byConv.has(row.conv),
+			activeMergeId: null,
+		};
+	}
+
 	/** A hold removes the Workspace's container (best effort; the startup sweep finishes it). A parked task keeps it: `reopenParked` does not reopen through `open`. */
 	private hold(id: number, code: string, detail: string | null = null, state: WsState = "held"): void {
+		const current = this.row(id);
+		if (current !== undefined) {
+			const fsmRes = transitionWorkspace(this.rowFsm(current), state === "conflicted" ? { type: "mark_conflicted" } : { type: "hold", code });
+			if (fsmRes.ok && fsmRes.state.hasContainer) {
+				this.set(id, { state, hold: code, hold_detail: detail });
+				return;
+			}
+		}
 		this.set(id, { state, hold: code, hold_detail: detail });
 		const c = code === "parked" ? undefined : (JSON.parse(this.row(id)?.confine ?? "{}") as Confine).docker;
 		if (c !== undefined) void dockerRemove(this.confineDeps(), c).catch(() => undefined);
@@ -333,7 +371,24 @@ export class Workspaces {
 		const project = canonicalize(projectIn);
 		return this.chained(project, async () => {
 			const known = this.byKey(key);
-			if (known !== undefined && ["open", "held", "conflicted"].includes(known.state)) { this.set(known.id, { state: "open", hold: null, hold_detail: null }); return { folder: known.folder, notice: [] }; }
+			if (known !== undefined && known.state === "open") { return { folder: known.folder, notice: [] }; }
+			if (known !== undefined && (known.state === "held" || known.state === "conflicted")) {
+				const sameConfine = JSON.parse(known.confine) as Confine;
+				if (sameConfine.docker !== undefined) {
+					await this.quiet(known);
+					const prior = sameConfine.docker;
+					const picked = await this.pick(known.folder, { places: prior.places ?? ["node_modules"], project, files: 0, prevDocker: prior });
+					this.down.delete(known.id);
+					this.cas.tx(() => {
+						this.cas.db.prepare("UPDATE workspaces SET state = 'open', hold = NULL, hold_detail = NULL, confine = ? WHERE id = ?").run(JSON.stringify(picked.confine), known.id);
+					});
+					this.refresh(known.id);
+					return { folder: known.folder, notice: [] };
+				}
+				this.down.delete(known.id);
+				this.set(known.id, { state: "open", hold: null, hold_detail: null });
+				return { folder: known.folder, notice: [] };
+			}
 			await this.endedRule(project);
 			const same = this.rows("project = ? AND state IN ('open', 'held', 'conflicted')", project)[0];
 			if (same !== undefined) {
@@ -368,16 +423,17 @@ export class Workspaces {
 		const deleted: string[] = [];
 		const wsPath = (p: string): string => join(row.folder, ...p.split("/"));
 		const denied = readRefuser(row.project, this.o.guard());
-		const todo = [...this.baseOf(row.id)].filter(([p, b]) => b.kind === "file" && b.hash !== null && head.get(p)?.hash === b.hash && !p.split("/").some((part) => LINK_NAMES.includes(part)));
+		const todo = [...this.baseOf(row.id)].filter(([p, b]) => b.kind === "file" && b.hash !== null && head.get(p)?.hash === b.hash && !hasGitOrLinkSegment(p));
 		const refused: string[] = [];
 		await this.pool(todo, 16, async ([p, b]) => {
 			// Every write below goes through the link-safe helpers: Vesperia may have replaced a folder of the Workspace with a link. A path refused there is skipped.
 			try {
-				const live = await this.liveInfo(await this.writer.name(row.project, p, row.live_caseless === 1));
+				const liveAbs = await this.writer.name(row.project, p, row.live_caseless === 1);
+				const live = await this.liveInfo(liveAbs);
 				if (live.kind === "absent") { await wsUnlink(this.fs, row.folder, p).catch((error: unknown) => { if (error instanceof WsRefusal) throw error; }); deleted.push(p); return; }
 				if (live.kind !== "file" || live.hash === b.hash) return;
 				if (denied(p)) return;
-				await wsPut(this.fs, row.folder, p, live.bytes !== undefined ? { bytes: live.bytes } : { file: join(row.project, ...p.split("/")) });
+				await wsPut(this.fs, row.folder, p, live.bytes !== undefined ? { bytes: live.bytes } : { file: liveAbs });
 				changed.push({ path: p, hash: live.hash, size: live.size, mtime: Math.floor((await this.fs.lstat(wsPath(p))).mtimeMs), link: false });
 			} catch (error) { if (!(error instanceof WsRefusal)) throw error; refused.push(msg(error)); }
 		});
@@ -418,8 +474,8 @@ export class Workspaces {
 		const denied = readRefuser(project, cfg);
 		await this.pool(listed, 16, async (path) => {
 			if (WIDE_SECRET.some((p) => p.test(basename(path)))) { secrets.push(path); return; }
-			// A path with a node_modules component starts empty (the scan never looks there, so a copied file would read as deleted); a path guard.deny holds stays out.
-			if (path.split("/").some((part) => LINK_NAMES.includes(part))) { skipped.push(`${path} (inside a folder that starts empty)`); return; }
+			// A path with a node_modules or .git component is skipped; a path guard.deny holds stays out.
+			if (hasGitOrLinkSegment(path)) { skipped.push(`${path} (inside a folder that starts empty)`); return; }
 			if (denied(path)) { skipped.push(`${path} (protected)`); return; }
 			try {
 				const info = await this.fs.lstat(join(project, path));
@@ -432,14 +488,44 @@ export class Workspaces {
 			}
 		});
 		// Case folding: probe the Workspace volume and the live folder without writing to the live one.
-		// The live folder's case sensitivity: lstat a case-swapped form of a path with a letter and compare inodes; nothing is written.
-		const first = items.find((i) => /[a-z]/iu.test(i.path));
-		const inode = async (path: string): Promise<bigint | undefined> => ((await this.fs.lstat(join(project, path), { bigint: true } as never).catch(() => undefined)) as unknown as { ino: bigint } | undefined)?.ino;
-		const liveCaseless = first !== undefined && (await inode(first.path.replace(/[a-z]/giu, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase())))) === (await inode(first.path)) && (await inode(first.path)) !== undefined;
 		const id = this.nextId++;
 		const folder = join(rootDir, String(id));
 		await this.fs.mkdir(folder, { recursive: true, mode: 0o700 } as never);
 		const wsCaseless = await this.probeCaseless(folder);
+		const first = items.find((i) => /[a-z]/iu.test(i.path));
+		const statBig = async (abs: string) => (await this.fs.lstat(abs, { bigint: true } as never).catch(() => undefined)) as unknown as { ino: bigint; dev: bigint } | undefined;
+		const swapCase = (s: string): string => s.replace(/[a-z]/giu, (c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase()));
+		let liveCaseless: boolean;
+		if (first !== undefined) {
+			const a = (await statBig(join(project, first.path)))?.ino;
+			const b = (await statBig(join(project, swapCase(first.path))))?.ino;
+			liveCaseless = a !== undefined && a === b;
+		} else {
+			const projStat = await statBig(project);
+			let resolvedCaseless: boolean | undefined;
+			let cur = project;
+			while (projStat !== undefined) {
+				const st = await statBig(cur);
+				if (st === undefined || st.dev !== projStat.dev) break;
+				const base = basename(cur);
+				const parent = dirname(cur);
+				if (parent === cur) break;
+				if (/[a-z]/iu.test(base)) {
+					const sw = await statBig(join(parent, swapCase(base)));
+					if (sw !== undefined && sw.dev === projStat.dev) {
+						resolvedCaseless = sw.ino === st.ino;
+						break;
+					}
+				}
+				cur = parent;
+			}
+			if (resolvedCaseless !== undefined) liveCaseless = resolvedCaseless;
+			else {
+				const wsStat = await statBig(folder);
+				const plat = this.o.platform ?? process.platform;
+				liveCaseless = projStat !== undefined && wsStat !== undefined && projStat.dev === wsStat.dev ? wsCaseless : (plat === "win32" || plat === "darwin");
+			}
+		}
 		if (wsCaseless) {
 			const groups = new Map<string, string[]>();
 			for (const i of items) groups.set(i.path.toLowerCase(), [...(groups.get(i.path.toLowerCase()) ?? []), i.path]);
@@ -452,7 +538,7 @@ export class Workspaces {
 			if (total > FILE_BOUND) refuse(`${project} has ${total} files to copy, over the limit of ${FILE_BOUND}; set workspace.enabled to false to run in place`);
 			if (bytes > BYTE_BOUND) refuse(`${project} has ${bytes} bytes to copy, over the limit of 2 GiB; set workspace.enabled to false to run in place`);
 			if (state.kind === "tree") {
-				for (const dir of await this.git.ignoredDirs(project)) if (LINK_NAMES.includes(basename(dir.replace(/\/$/u, "")))) links.push(dir.replace(/\/$/u, ""));
+				for (const dir of await this.git.ignoredDirs(project)) if (isLinkName(basename(dir.replace(/\/$/u, "")))) links.push(dir.replace(/\/$/u, ""));
 			}
 			const objects: Packed[] = [];
 			let held = 0;
@@ -554,8 +640,8 @@ export class Workspaces {
 		const walk = async (dir: string, rel: string): Promise<void> => {
 			for (const e of await this.fs.readdir(dir, { withFileTypes: true } as never) as unknown as import("node:fs").Dirent[]) {
 				const path = rel === "" ? e.name : `${rel}/${e.name}`;
-				if (e.name === ".git") continue;
-				if (e.isDirectory() && LINK_NAMES.includes(e.name)) { links.push(path); continue; }
+				if (isGitName(e.name)) continue;
+				if (e.isDirectory() && isLinkName(e.name)) { links.push(path); continue; }
 				if (e.isDirectory()) await walk(join(dir, e.name), path); else out.push(path);
 			}
 		};
@@ -566,8 +652,46 @@ export class Workspaces {
 	/** The Workspace's repository does not read the host's system and global config (Linux git in a sandbox never does): copy the live repository's effective core.autocrlf and core.eol into its own config, before the base commit. */
 	private async liveLineEndings(project: string, folder: string): Promise<void> {
 		const lines: string[] = [];
-		for (const name of ["autocrlf", "eol"]) { const r = await this.git.run(project, ["config", "--get", `core.${name}`]); if (r.code === 0 && r.out.toString("utf8").trim() !== "") lines.push(`\t${name} = ${JSON.stringify(r.out.toString("utf8").trim())}`); }
+		for (const name of ["autocrlf", "eol"]) { const r = await this.git.run(project, ["config", "--no-includes", "--get", `core.${name}`]); if (r.code === 0 && r.out.toString("utf8").trim() !== "") lines.push(`\t${name} = ${JSON.stringify(r.out.toString("utf8").trim())}`); }
 		if (lines.length > 0) await this.fs.writeFile(join(folder, ".git", "config"), `${await this.fs.readFile(join(folder, ".git", "config"), "utf8")}[core]\n${lines.join("\n")}\n`);
+	}
+
+	/** Verify all parent segments of `rel` inside `folder` are non-symlink directories, verify the leaf is a non-symlink regular file, and read via O_NOFOLLOW when supported. */
+	private async wsAssertSafeParents(folder: string, rel: string): Promise<string> {
+		const parts = rel.split("/").filter(Boolean);
+		let cur = folder;
+		for (let i = 0; i < parts.length - 1; i += 1) {
+			cur = join(cur, parts[i]!);
+			const st = await this.fs.lstat(cur);
+			if (st.isSymbolicLink() || !st.isDirectory()) throw new WsRefusal(`${rel} traverses a symlinked or non-directory parent inside Workspace`);
+		}
+		return join(cur, parts.at(-1) ?? "");
+	}
+
+	private async wsReadSafe(folder: string, rel: string): Promise<Buffer> {
+		const abs = await this.wsAssertSafeParents(folder, rel);
+		const st = await this.fs.lstat(abs);
+		if (st.isSymbolicLink() || !st.isFile()) throw new WsRefusal(`${rel} is a symlink or non-regular file inside Workspace`);
+		const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+		if (!constants.O_NOFOLLOW) {
+			return await this.fs.readFile(abs);
+		}
+		let fh;
+		try {
+			fh = await this.fs.open(abs, flags as never);
+		} catch (error) {
+			if (code(error) === "ELOOP") throw new WsRefusal(`${rel} is a symlink inside Workspace`);
+			fh = await this.fs.open(abs, "r");
+		}
+		try {
+			if (typeof (fh as { stat?: () => Promise<{ isFile(): boolean }> }).stat === "function") {
+				const fst = await (fh as unknown as { stat(): Promise<{ isFile(): boolean }> }).stat();
+				if (!fst.isFile()) throw new WsRefusal(`${rel} is not a regular file inside Workspace`);
+			}
+			return await fh.readFile();
+		} finally {
+			await fh.close();
+		}
 	}
 
 	/* --- manifests, scan and checkpoints ------------------------------------------------------------------------ */
@@ -600,7 +724,7 @@ export class Workspaces {
 			}
 			for (const e of list) {
 				const path = rel === "" ? e.name : `${rel}/${e.name}`;
-				if (e.name === ".git" || (e.name !== undefined && LINK_NAMES.includes(e.name) && (e.isDirectory() || e.isSymbolicLink()))) continue;
+				if (isGitName(e.name) || (e.name !== undefined && isLinkName(e.name) && (e.isDirectory() || e.isSymbolicLink()))) continue;
 				if (e.isDirectory()) await walk(join(dir, e.name), path); else out.set(path, e.isFile() ? "file" : "other");
 			}
 		};
@@ -622,9 +746,16 @@ export class Workspaces {
 		await this.pool(candidates, 16, async (path) => {
 			// A full scan decides presence by the exact names the walk listed: lstat would find `Readme.md` under `README.md` on a case-insensitive folder.
 			if (only === undefined && !onDisk.has(path)) { if (stat.has(path) && !unreadable.some((dir) => path.startsWith(`${dir}/`))) deleted.push(path); return; }
+			if (only !== undefined) {
+				try { await this.wsAssertSafeParents(row.folder, path); } catch {
+					if (stat.has(path)) deleted.push(path);
+					return;
+				}
+			}
 			let info;
 			try { info = await this.fs.lstat(join(row.folder, path)); } catch (error) {
 				if (code(error) === "ENOENT" || code(error) === "ENOTDIR") { if (stat.has(path)) deleted.push(path); return; }
+				if (code(error) === "EACCES" || code(error) === "EPERM") { unreadable.push(path); return; }
 				throw error;
 			}
 			if (info.isDirectory()) { if (stat.has(path)) deleted.push(path); return; }
@@ -632,7 +763,18 @@ export class Workspaces {
 			const known = stat.get(path);
 			const mtime = Math.floor(info.mtimeMs);
 			if (known !== undefined && !force && known.size === info.size && known.mtime === mtime) return;
-			const hash = link ? sha(await this.fs.readlink(join(row.folder, path)).catch(() => "")) : await this.writer.hashFile(join(row.folder, path), info.size);
+			let hash: string;
+			if (link) {
+				hash = sha(await this.fs.readlink(join(row.folder, path)).catch(() => ""));
+			} else {
+				try {
+					hash = await this.writer.hashFile(join(row.folder, path), info.size);
+				} catch (error) {
+					if (code(error) === "ENOENT" || code(error) === "ENOTDIR") { if (stat.has(path)) deleted.push(path); return; }
+					if (code(error) === "EACCES" || code(error) === "EPERM") { unreadable.push(path); return; }
+					throw error;
+				}
+			}
 			if (known === undefined) fresh.push({ path, hash, size: info.size, mtime, link });
 			else if (known.hash === hash) touch.push({ path, size: info.size, mtime, hash });
 			else changed.push({ path, hash, size: info.size, mtime, link });
@@ -648,15 +790,16 @@ export class Workspaces {
 				adds = adds.filter((a) => !hit.has(a.path));
 			} catch (error) { ignoreFailed = true; this.o.notice(`the live ignore rules could not be read (${msg(error)}); the merge will hold`); }
 		}
-		await this.checkpoint(row, [...changed, ...adds], deleted, touch);
-		return { ignoredNew, ignoreFailed, unreadable };
+		const cpUnreadable = await this.checkpoint(row, [...changed, ...adds], deleted, touch);
+		return { ignoredNew, ignoreFailed, unreadable: [...new Set([...unreadable, ...cpUnreadable])] };
 	}
 
 	/** Insert the changed paths as `checkpoint` commits, in batches by the CAS rule, each batch with its objects in one transaction. */
-	private async checkpoint(row: WsRow, changed: { path: string; hash: string; size: number; mtime: number; link: boolean }[], deleted: string[], touch: { path: string; size: number; mtime: number; hash: string }[], kind: "checkpoint" | "refresh" = "checkpoint"): Promise<void> {
+	private async checkpoint(row: WsRow, changed: { path: string; hash: string; size: number; mtime: number; link: boolean }[], deleted: string[], touch: { path: string; size: number; mtime: number; hash: string }[], kind: "checkpoint" | "refresh" = "checkpoint"): Promise<string[]> {
 		if (touch.length > 0) this.cas.tx(() => { const st = this.cas.db.prepare("UPDATE ws_stat SET size = ?, mtime = ? WHERE workspace = ? AND path = ?"); for (const t of touch) st.run(t.size, t.mtime, row.id, t.path); });
 		let batch: { c: (typeof changed)[number]; p?: Packed }[] = [];
 		let held = 0;
+		const unreadable: string[] = [];
 		const commit = (list: typeof batch, gone: string[]): void => {
 			this.cas.tx(() => {
 				this.cas.insert(list.flatMap((b) => (b.p === undefined ? [] : [b.p])));
@@ -673,7 +816,15 @@ export class Workspaces {
 		for (const c of changed) {
 			let p: Packed | undefined;
 			if (!c.link && c.size <= TEXT_MAX) {
-				const data = await this.fs.readFile(join(row.folder, c.path));
+				let data: Buffer;
+				try {
+					data = await this.wsReadSafe(row.folder, c.path);
+				} catch (error) {
+					if (error instanceof WsRefusal) { unreadable.push(c.path); continue; }
+					if (code(error) === "ENOENT" || code(error) === "ENOTDIR") { deleted.push(c.path); continue; }
+					if (code(error) === "EACCES" || code(error) === "EPERM") { unreadable.push(c.path); continue; }
+					throw error;
+				}
 				if (sha(data) !== c.hash) { c.hash = sha(data); c.size = data.length; }
 				if (held + data.length > BATCH_BYTES && batch.length > 0) { commit(batch, []); batch = []; held = 0; }
 				p = pack(data);
@@ -683,6 +834,7 @@ export class Workspaces {
 			if (batch.length >= OPEN_BATCH) { commit(batch, []); batch = []; held = 0; }
 		}
 		if (batch.length > 0 || deleted.length > 0) commit(batch, deleted);
+		return unreadable;
 	}
 
 	/** After a tool call of a Workspace conversation: write and edit checkpoint their one path, bash starts a coalesced scan. */
@@ -693,13 +845,22 @@ export class Workspaces {
 			if (tool === "bash") {
 				if (this.queued.has(row.id)) return;
 				this.queued.add(row.id);
-				void this.chained(row.project, async () => { this.queued.delete(row.id); await this.scanNow(row); }).catch((error: unknown) => this.o.notice(`checkpoint: ${msg(error)}`));
+				void this.chained(row.project, async () => {
+					this.queued.delete(row.id);
+					const current = this.row(row.id);
+					if (current === undefined || current.state !== "open") return;
+					await this.scanNow(current);
+				}).catch((error: unknown) => this.o.notice(`checkpoint: ${msg(error)}`));
 				return;
 			}
 			if (typeof path !== "string") return;
 			const rel = posix(relative(canonicalize(row.folder), canonicalize(path, cwd)));
-			if (rel.startsWith("..") || rel === "" || rel.split("/").some((part) => part === ".git" || LINK_NAMES.includes(part))) return;
-			await this.chained(row.project, () => this.scanNow(row, [rel], true));
+			if (rel.startsWith("..") || rel === "" || hasGitOrLinkSegment(rel)) return;
+			await this.chained(row.project, async () => {
+				const current = this.row(row.id);
+				if (current === undefined || current.state !== "open") return;
+				return this.scanNow(current, [rel], true);
+			});
 		} catch (error) { this.o.notice(`checkpoint: ${msg(error)}`); }
 	}
 
@@ -731,9 +892,11 @@ export class Workspaces {
 		let done = this.upgrades.get(id);
 		if (done === undefined) {
 			done = (async () => {
-				const row = this.row(id);
-				if (row === undefined) return;
-				await this.chained(row.project, async () => {
+				const initial = this.row(id);
+				if (initial === undefined) return;
+				await this.chained(initial.project, async () => {
+					const row = this.row(id);
+					if (row === undefined || row.state !== "open") return;
 					const old = JSON.parse(row.confine) as Confine;
 					try {
 						// The stored WSL argv and the Docker mounts hold the object binds, so the backend is picked again as a reopen does (a Docker container is removed and a fresh one made first).
@@ -748,7 +911,9 @@ export class Workspaces {
 						if (history) this.o.notice("Git history is no longer available in this Workspace; its files are unchanged.");
 					} catch (error) { this.down.set(id, `this Workspace's stored sandbox is out of date and could not be replaced (${msg(error)}); approve the run again to reopen it`); }
 				});
-			})();
+			})().finally(() => {
+				this.upgrades.delete(id);
+			});
 			this.upgrades.set(id, done);
 		}
 		return done;
@@ -760,7 +925,8 @@ export class Workspaces {
 			if (row.state !== "open") continue;
 			try {
 				const confine = JSON.parse(row.confine) as Confine;
-				if (confine.name !== "none" && isInside(canonicalize(row.folder), canonicalize(cwd))) return { ws: row.folder, project: row.project, confine, deps: this.confineDeps(), down: this.down.get(row.id), mark: (reason) => { this.down.set(row.id, reason); }, ...(needsRepick(confine) && !this.down.has(row.id) ? { upgrade: () => this.upgradeOld(row.id) } : {}) };
+				const canonWs = canonicalize(row.folder);
+				if (confine.name !== "none" && isInside(canonWs, canonicalize(cwd))) return { ws: canonWs, project: row.project, confine, deps: this.confineDeps(), down: this.down.get(row.id), mark: (reason) => { this.down.set(row.id, reason); }, ...(needsRepick(confine) && !this.down.has(row.id) ? { upgrade: () => this.upgradeOld(row.id) } : {}) };
 			} catch { /* not this row */ }
 		}
 		return undefined;
@@ -803,10 +969,19 @@ export class Workspaces {
 	/** The rules of the project folder's root `.lww` and its `%include` files (regular files inside the project, at most 64 KiB each). */
 	// ponytail: read with node:fs, not the injected fs; the file is small and only matched against paths.
 	private lwwFor(project: string): LwwRule[] {
+		const canonicalProject = canonicalize(project);
+		const cfg = this.o.guard();
 		const read = (file: string): string | undefined => {
 			try {
 				const p = resolve(project, file);
-				if (!isInside(project, p) || !lstatSync(p).isFile()) return undefined;
+				if (!isInside(project, p)) return undefined;
+				let cur = project;
+				for (const part of relative(project, p).split(/[\\/]/u).filter(Boolean)) {
+					cur = join(cur, part);
+					if (lstatSync(cur).isSymbolicLink()) return undefined;
+				}
+				const c = canonicalize(p);
+				if (!isInside(canonicalProject, c) || !checkRead(c, project, cfg).allowed || !lstatSync(p).isFile()) return undefined;
 				const b = readFileSync(p);
 				return b.length <= 65_536 ? b.toString("utf8") : undefined;
 			} catch { return undefined; }
@@ -840,15 +1015,17 @@ export class Workspaces {
 			if (e === undefined) return undefined;
 			if (e.size > TEXT_MAX) return this.big(n);
 			if (source === "base") return e.object === null ? this.big(n) : this.cas.get(e.object) ?? this.big(n);
-			return await this.fs.readFile(join(row.folder, path)).catch(() => this.big(n));
+			return await this.wsReadSafe(row.folder, path).catch(() => this.big(n));
 		};
 		const refuseReason = (p: string, e: Ent | undefined, b: Ent | undefined): string | undefined => {
 			if (b?.kind === "skipped") return "skipped at open";
-			if (p.split("/").some((part) => LINK_NAMES.includes(part))) return "inside node_modules";
+			const parts = p.split("/");
+			if (parts.some(isGitName)) return "inside .git";
+			if (hasLinkSegment(p)) return "inside node_modules";
 			if (e?.kind === "link") return "link";
-			if (/[\\:*?"<>|-]/u.test(basename(p)) || /[. ]$/u.test(basename(p))) return "name not portable";
+			if (parts.some((part) => /[\\:*?"<>|\uF000-\uF0FF]/u.test(part) || /[. ]$/u.test(part))) return "name not portable";
 			if (WIDE_SECRET.some((x) => x.test(basename(p)))) return "secret name";
-			if (p.split("/").some((part) => RESERVED.test(part))) return "reserved name";
+			if (parts.some((part) => RESERVED.test(stripDotsSpaces(part)))) return "reserved name";
 			if (e !== undefined && SHELL_ACTIVE.some((x) => x.test(basename(p)))) return "shell-active name";
 			if (!checkPath(join(row.project, p), row.project, this.o.guard(), true).allowed) return "protected";
 			return undefined;
@@ -863,7 +1040,7 @@ export class Workspaces {
 			let over: Buffer | undefined;
 			const c = old.get(p);
 			if (c !== undefined && (c.kind === "content" || c.kind === "add/add") && c.theirs !== null) {
-				const mine = ours === undefined ? undefined : await this.fs.readFile(wsAbs(p)).catch(() => undefined);
+				const mine = ours === undefined ? undefined : await this.wsReadSafe(row.folder, p).catch(() => undefined);
 				const stored = c.ours === null ? undefined : this.cas.get(c.ours);
 				const recorded = this.cas.get(c.theirs);
 				if (mine !== undefined && stored !== undefined && hasBlock(mine.toString("utf8"), row.id)) over = stored;
@@ -935,8 +1112,8 @@ export class Workspaces {
 			const abs = await this.writer.name(row.project, t.path, caseless);
 			const theirs = await this.liveInfo(abs);
 			items.set(t.path, { ours: t.ours, base: t.base, ...(t.over === undefined ? {} : { over: t.over }) });
-			// A new path equal under case folding to a different live path is a case conflict.
-			if (caseless && t.ours !== undefined && t.base === undefined && !renames.has(t.path) && theirs.kind !== "absent" && relative(row.project, abs).replaceAll("\\", "/") !== t.path) { conflict(t.path, "case", t.ours, { hash: theirs.kind === "file" ? theirs.hash : null, size: 0 }); continue; }
+			// A new path equal under case folding to a different live path (or existing parent folder) is a case conflict.
+			if (caseless && t.ours !== undefined && t.base === undefined && !renames.has(t.path) && relative(row.project, abs).replaceAll("\\", "/") !== t.path) { conflict(t.path, "case", t.ours, { hash: theirs.kind === "file" ? theirs.hash : null, size: 0 }); continue; }
 			const outcome = await decideFor(t.path, t.ours, t.base, theirs, t.over);
 			if (typeof outcome !== "string") rows.push(outcome);
 		}
@@ -962,7 +1139,23 @@ export class Workspaces {
 		// Ours bytes for the conflicts, stored before anything else can change them.
 		for (const c of conflicts) {
 			const e = entryOf(c.path);
-			if (e !== undefined) c.ours = items.get(c.path)?.over ?? await this.fs.readFile(wsAbs(c.path)).catch(() => null);
+			c.oursPresent = e !== undefined;
+			if (e !== undefined) {
+				const over = items.get(c.path)?.over;
+				if (over !== undefined) {
+					c.ours = over;
+				} else if (e.size > SNAPSHOT_MAX) {
+					c.ours = null;
+					c.liveSize = Math.max(c.liveSize, e.size);
+				} else {
+					try {
+						c.ours = await this.wsReadSafe(row.folder, c.path);
+					} catch (error) {
+						c.ours = null;
+						c.oursError = msg(error);
+					}
+				}
+			}
 		}
 		const plan: Plan = {
 			rows: ordered, conflicts, left, oversize, deletes: ordered.filter((r) => r.op === "delete").length, ignored: scan.ignoredNew, ignoreFailed: scan.ignoreFailed, unreadable: scan.unreadable, lww,
@@ -1037,8 +1230,11 @@ export class Workspaces {
 			this.cas.insert([...puts, ...theirs].filter((p): p is Packed => p !== undefined));
 			const stmt = this.cas.db.prepare("INSERT OR REPLACE INTO conflicts VALUES (?, ?, ?, ?, ?)");
 			plan.conflicts.forEach((c, i) => stmt.run(row.id, c.path, c.kind, puts[i]?.id ?? null, c.theirsHash));
-			this.hold(row.id, "conflicts", String(plan.conflicts.length), "conflicted");
+			this.cas.db.prepare("UPDATE workspaces SET state = 'conflicted', hold = 'conflicts', hold_detail = ? WHERE id = ?").run(String(plan.conflicts.length), row.id);
 		});
+		this.refresh(row.id);
+		const conflictDocker = (JSON.parse(this.row(row.id)?.confine ?? "{}") as Confine).docker;
+		if (conflictDocker !== undefined) void dockerRemove(this.confineDeps(), conflictDocker).catch(() => undefined);
 		// Markers go in after the store holds her version. A block the user is editing stays while the live text is the one it was made against.
 		for (const [i, c] of plan.conflicts.entries()) {
 			if (c.text === undefined || before[i] === c.theirsHash) continue;
@@ -1077,7 +1273,10 @@ export class Workspaces {
 		const w = this.byKey(key);
 		if (w === undefined) return { text: "the Workspace record for this run is missing; nothing was merged", merge: { state: "held" } };
 		return this.chained(w.project, async () => {
-			const row = this.row(w.id)!;
+			const row = this.row(w.id);
+			if (row === undefined || row.key !== key) {
+				return { text: "the Workspace record for this run changed; nothing was merged", merge: { state: row?.state ?? "held" } };
+			}
 			const r = this.record(row.id, key);
 			const out = (text: string, extra: Partial<ExecMerge> = {}): { text: string; merge: ExecMerge } => { const now = this.row(row.id)!; return { text, merge: { state: now.state, ...(r === undefined ? {} : { record: r.id }), ...(now.hold === null ? {} : { code: now.hold }), ...extra } }; };
 			if (r !== undefined && ["planned", "writing", "undoing"].includes(r.state)) {
@@ -1085,6 +1284,8 @@ export class Workspaces {
 				return out(`merge record ${r.id} is still ${r.state}; restart piroboros to recover it`);
 			}
 			if (row.state === "open" && r === undefined) {
+				const tr = transitionWorkspace(this.rowFsm(row), { type: "begin_settle", runKey: key, mergeId: 0 });
+				if (!tr.ok) return out(tr.reason);
 				if (verdict !== "done") { this.hold(row.id, "verdict", failure ?? (verdict === "unknown" ? "without a verdict" : verdict)); return out(holdText("verdict", failure ?? (verdict === "unknown" ? "without a verdict" : verdict))); }
 				const down = this.down.get(row.id);
 				if (down !== undefined) { this.hold(row.id, "backend", down); return out(holdText("backend", down)); }
@@ -1119,15 +1320,34 @@ export class Workspaces {
 		if (force) {
 			// Force: her version stored before the markers replaces the live path; her deletions delete. type and case rows are never forced.
 			const extra: Row[] = [];
+			const extraMkdirs: Row[] = [];
+			const existingDirs = new Set(rows.filter((r) => r.op === "mkdir").map((r) => r.path));
+			const needDirs = async (rel: string): Promise<void> => {
+				const parts = rel.split("/").slice(0, -1);
+				let acc = "";
+				for (const part of parts) {
+					acc = acc === "" ? part : `${acc}/${part}`;
+					if (existingDirs.has(acc)) continue;
+					const infoDir = await this.liveInfo(await this.writer.name(row.project, acc, row.live_caseless === 1));
+					if (infoDir.kind === "absent") {
+						existingDirs.add(acc);
+						extraMkdirs.push({ seq: 0, path: acc, from: null, op: "mkdir", pre: null, post: null, mode: null });
+					}
+				}
+			};
 			for (const c of plan.conflicts) {
 				if (c.kind === "type" || c.kind === "case") continue;
 				if (c.liveSize > SNAPSHOT_MAX) { plan.left.push({ path: c.path, reason: "over 64 MiB" }); continue; }
+				if (c.ours === null && c.oursPresent) { plan.left.push({ path: c.path, reason: c.oursError ?? "could not read Workspace file" }); continue; }
 				const live = await this.liveInfo(await this.writer.name(row.project, c.path, row.live_caseless === 1));
+				if (live.kind === "file" && live.size > SNAPSHOT_MAX) { plan.left.push({ path: c.path, reason: "over 64 MiB" }); continue; }
+				if (live.kind === "dir" || live.kind === "link") { plan.left.push({ path: c.path, reason: `${live.kind} appeared live` }); continue; }
 				const pre = live.kind === "file" ? live.hash : null;
 				if (c.ours === null) { if (pre !== null) extra.push({ seq: 0, path: c.path, from: null, op: "delete", pre, post: null, mode: null, preSize: live.kind === "file" ? live.size : 0 }); continue; }
+				if (pre === null) await needDirs(c.path);
 				extra.push({ seq: 0, path: c.path, from: null, op: pre === null ? "create" : "write", pre, post: sha(c.ours), mode: null, preSize: live.kind === "file" ? live.size : 0, postSize: c.ours.length, body: c.ours });
 			}
-			rows = [...rows.filter((r) => r.op === "mkdir"), ...rows.filter((r) => r.op === "delete" || r.op === "rename"), ...extra.filter((r) => r.op === "delete"), ...rows.filter((r) => r.op === "write" || r.op === "create"), ...extra.filter((r) => r.op !== "delete")];
+			rows = [...rows.filter((r) => r.op === "mkdir"), ...extraMkdirs.sort((a, b) => a.path.split("/").length - b.path.split("/").length), ...rows.filter((r) => r.op === "delete" || r.op === "rename"), ...extra.filter((r) => r.op === "delete"), ...rows.filter((r) => r.op === "write" || r.op === "create"), ...extra.filter((r) => r.op !== "delete")];
 			rows.forEach((r, i) => { r.seq = i + 1; });
 		}
 		const out = await this.execMerge(row, plan, run, rows);
@@ -1169,10 +1389,10 @@ export class Workspaces {
 	/** Remove folders of the own home hash that no open, held or conflicted Workspace names. */
 	async sweep(): Promise<void> {
 		const dir = join(this.wsRoot, this.hash);
-		const keep = new Set(this.rows("state IN ('open', 'held', 'conflicted')").map((r) => String(r.id)));
+		const keep = new Set(this.rows("state IN ('open', 'held', 'conflicted')").filter((r) => isWorkspaceSweepKeepDir(r.state)).map((r) => String(r.id)));
 		let names: string[];
 		try { names = await this.fs.readdir(dir); } catch { return; }
-		for (const name of names) if (!keep.has(name)) await this.removeFolder(join(dir, name)).catch((error: unknown) => this.o.notice(`could not remove ${join(dir, name)}: ${msg(error)}`));
+		for (const name of names) if (/^\d+$/u.test(name) && !keep.has(name)) await this.removeFolder(join(dir, name)).catch((error: unknown) => this.o.notice(`could not remove ${join(dir, name)}: ${msg(error)}`));
 		// The ext4 folders of each distro a Workspace of this store used: ids with no open, held or conflicted row go (only the own home-hash folder is listed).
 		const deps = this.confineDeps();
 		const used = new Map<string, Remote>();
@@ -1184,8 +1404,8 @@ export class Workspaces {
 			if (confine.docker !== undefined) engines.set(`${confine.docker.cli}/${confine.docker.remote?.distro}/${confine.docker.remote?.user}`, confine.docker);
 		}
 		if (deps.wsl !== undefined) for (const c of used.values()) await wslSweep(deps.wsl, c, keep).catch((error: unknown) => this.o.notice(`could not sweep the sandbox folders in ${c.distro}: ${msg(error)}`));
-		// Containers of this home hash with no `open` row. ponytail: an orphan is found only through an engine some row of this store used.
-		const open = new Set(this.rows("state = 'open'").map((r) => String(r.id)));
+		// Containers of this home hash with no `open` or `parked` row. ponytail: an orphan is found only through an engine some row of this store used.
+		const open = new Set(this.rows("state = 'open' OR (state = 'held' AND hold = 'parked')").filter((r) => isWorkspaceSweepKeepContainer(r.state, r.hold)).map((r) => String(r.id)));
 		for (const c of engines.values()) await dockerSweep(deps, c, this.hash, open).catch((error: unknown) => this.o.notice(`could not sweep the containers: ${msg(error)}`));
 	}
 
@@ -1193,7 +1413,14 @@ export class Workspaces {
 	async removeFolder(dir: string, known?: Confine): Promise<void> {
 		const walk = async (d: string): Promise<void> => {
 			let list: import("node:fs").Dirent[];
-			try { list = await this.fs.readdir(d, { withFileTypes: true } as never) as unknown as import("node:fs").Dirent[]; } catch { return; }
+			try { list = await this.fs.readdir(d, { withFileTypes: true } as never) as unknown as import("node:fs").Dirent[]; } catch (err) {
+				if (code(err) === "EACCES" || code(err) === "EPERM") {
+					await this.fs.chmod?.(d, 0o700).catch(() => undefined);
+					try { list = await this.fs.readdir(d, { withFileTypes: true } as never) as unknown as import("node:fs").Dirent[]; } catch { return; }
+				} else {
+					return;
+				}
+			}
 			for (const e of list) {
 				const p = join(d, e.name);
 				if (e.isSymbolicLink()) await this.fs.unlink(p).catch(() => this.fs.rmdir(p));
@@ -1237,7 +1464,7 @@ export class Workspaces {
 			if (plan.conflicts.length > 0) {
 				const stored = await this.storeConflicts(row, plan);
 				if (plan.conflicts.some((c) => c.kind === "type" || c.kind === "case")) return { text: `${stored.text}\nForce is not offered while a type or case conflict is unresolved.`, ended: false };
-				const lines = LIMITED(plan.conflicts.map((c) => `${c.kind} ${c.path}: ${c.liveSize > SNAPSHOT_MAX ? `not merged: over 64 MiB (her version: ${c.wsPath}); copy it yourself first: the Workspace is removed after the merge` : c.ours === null ? "her deletion deletes the live file" : "her version replaces the live file"}`));
+				const lines = LIMITED(plan.conflicts.map((c) => `${c.kind} ${c.path}: ${c.liveSize > SNAPSHOT_MAX ? `not merged: over 64 MiB (her version: ${c.wsPath}); copy it yourself first: the Workspace is removed after the merge` : c.ours === null && c.oursPresent ? `not merged: ${c.oursError ?? "could not read Workspace file"}` : c.ours === null ? "her deletion deletes the live file" : "her version replaces the live file"}`));
 				return { question: [...reasons, ...lines, `Replace your version of these ${plan.conflicts.length} paths with Vesperia's? (her version from before the markers; her deletions delete)`].join("\n"), no: { text: `${stored.text}\nmerge not run; nothing was changed`, ended: false }, go: async (r) => finish(await this.mergeNow(r, null, confirmed, true, shown(plan))) };
 			}
 			const question = over ? "Merge the other paths? The Workspace, with Vesperia's version of these files, is removed after the merge." : "Merge Vesperia's changes?";
@@ -1275,21 +1502,36 @@ export class Workspaces {
 	}
 
 	/** `/conclave retry` on a parked task: a `parked` hold goes back to `open` first. */
-	reopenParked(id: number): void { const row = this.row(id); if (row?.state === "held" && row.hold === "parked") this.set(id, { state: "open", hold: null, hold_detail: null }); }
+	async reopenParked(id: number): Promise<void> {
+		const first = this.row(id);
+		if (first === undefined) return;
+		await this.chained(first.project, async () => {
+			const row = this.row(id);
+			if (row?.state === "held" && row.hold === "parked") {
+				const tr = transitionWorkspace(this.rowFsm(row), { type: "reopen_parked" });
+				if (tr.ok) this.set(id, { state: "open", hold: null, hold_detail: null });
+			}
+		});
+	}
 
 	/** The abort handler: hold an `open` Workspace as cancelled, and say what the Workspace state is. */
-	cancelled(key: string): { text: string; verdict: "failed" | "done"; merge: ExecMerge } | undefined {
-		const row = this.byKey(key);
-		if (row === undefined) return undefined;
-		if (row.state === "open") this.hold(row.id, "cancelled");
-		const w = this.row(row.id)!;
-		const r = this.record(w.id, key);
-		const merge: ExecMerge = { state: w.state, ...(r === undefined ? {} : { record: r.id }), ...(w.hold === null ? {} : { code: w.hold }) };
-		if (row.state === "open") return { text: "", verdict: "failed", merge };
-		if (w.state === "held" || w.state === "conflicted") return { text: `Vesperia's run was cancelled; its Workspace stays ${w.state}: ${w.state === "conflicted" ? holdText("conflicts", w.hold_detail) : holdText(w.hold, w.hold_detail)}`, verdict: "failed", merge };
-		if (w.state === "merged" && r !== undefined && r.state === "done") return { text: `Vesperia's run was cancelled after its merge: ${r.summary}`, verdict: "done", merge };
-		if (w.state === "merged") return { text: `ended after /conclave merge: ${(this.cas.db.prepare("SELECT summary FROM merges WHERE workspace = ? ORDER BY id DESC LIMIT 1").get(w.id) as { summary: string } | undefined)?.summary ?? "nothing was merged"}`, verdict: "failed", merge };
-		return { text: w.hold_detail === "nothing left to merge" ? "ended after /conclave merge, which had nothing left to merge" : "ended after /conclave discard", verdict: "failed", merge };
+	async cancelled(key: string): Promise<{ text: string; verdict: "failed" | "done"; merge: ExecMerge } | undefined> {
+		const first = this.byKey(key);
+		if (first === undefined) return undefined;
+		return this.chained(first.project, async () => {
+			const row = this.byKey(key);
+			if (row === undefined) return undefined;
+			const initialState = row.state;
+			if (row.state === "open") this.hold(row.id, "cancelled");
+			const w = this.row(row.id)!;
+			const r = this.record(w.id, key);
+			const merge: ExecMerge = { state: w.state, ...(r === undefined ? {} : { record: r.id }), ...(w.hold === null ? {} : { code: w.hold }) };
+			if (initialState === "open") return { text: "", verdict: "failed", merge };
+			if (w.state === "held" || w.state === "conflicted") return { text: `Vesperia's run was cancelled; its Workspace stays ${w.state}: ${w.state === "conflicted" ? holdText("conflicts", w.hold_detail) : holdText(w.hold, w.hold_detail)}`, verdict: "failed", merge };
+			if (w.state === "merged" && r !== undefined && r.state === "done") return { text: `Vesperia's run was cancelled after its merge: ${r.summary}`, verdict: "done", merge };
+			if (w.state === "merged") return { text: `ended after /conclave merge: ${(this.cas.db.prepare("SELECT summary FROM merges WHERE workspace = ? ORDER BY id DESC LIMIT 1").get(w.id) as { summary: string } | undefined)?.summary ?? "nothing was merged"}`, verdict: "failed", merge };
+			return { text: w.hold_detail === "nothing left to merge" ? "ended after /conclave merge, which had nothing left to merge" : "ended after /conclave discard", verdict: "failed", merge };
+		});
 	}
 
 	/** `/conclave status`: the Workspace state, hold text, mode and its source, folder, checkpoints and confinement. */
@@ -1298,6 +1540,21 @@ export class Workspaces {
 		if (w === undefined) return [];
 		const commits = Number((this.cas.db.prepare("SELECT COUNT(*) AS n FROM commits WHERE workspace = ? AND kind = 'checkpoint'").get(w.id) as { n: number }).n);
 		return [`Workspace ${w.id}: ${w.state}${w.hold === null ? "" : ` (${holdText(w.hold, w.hold_detail)})`}${parked ? " [task parked]" : ""}`, `  mode ${w.mode}${from === undefined ? "" : ` (${from})`}, folder ${w.folder}, ${commits} checkpoint${commits === 1 ? "" : "s"}`, (() => { const c = JSON.parse(w.confine) as Confine; return c.name !== "none" ? `  shell confinement: ${c.name}${c.docker === undefined ? "" : ` (${c.docker.image})`}${c.wsl === undefined && c.docker?.remote === undefined ? "" : ` in WSL (${(c.wsl ?? c.docker!.remote!).distro})`}, network ${c.net === false ? "off" : "on"}` : `  shell confinement: none; commands are not confined${c.why === undefined ? "" : ` (${c.why})`}`; })()];
+	}
+
+	/** Compact status of any open, held, or conflicted Conclave Workspace for `project`. */
+	summary(project: string, alreadyCanonical = false): { id: number; state: WsState; hold: string | null; holdLabel: string | null; changedCount: number; checkpoints: number } | undefined {
+		const w = this.forProject(project, alreadyCanonical);
+		if (w === undefined) return undefined;
+		const checkpoints = Number((this.cas.stmt("SELECT COUNT(*) AS n FROM commits WHERE workspace = ? AND kind = 'checkpoint'").get(w.id) as { n: number }).n);
+		return {
+			id: w.id,
+			state: w.state,
+			hold: w.hold,
+			holdLabel: w.hold === null ? null : holdText(w.hold, w.hold_detail),
+			changedCount: this.changedPaths(w.id).length,
+			checkpoints,
+		};
 	}
 
 	/* --- undo -------------------------------------------------------------------------------------------------- */
@@ -1311,24 +1568,41 @@ export class Workspaces {
 	/** `/conclave undo` of the newest merge record of a project. Returns the reply and whether files were restored. */
 	async undoCommand(projectIn: string, ask: (question: string) => Promise<boolean>): Promise<{ text: string; restored: boolean } | undefined> {
 		const project = canonicalize(projectIn);
-		const r = this.latestRecord(project);
-		if (r === undefined) return undefined;
-		return this.chained(project, async () => {
-			const rec = this.latestRecord(project)!;
-			if (rec.state === "undone") return { text: "already undone", restored: false };
-			if (rec.state === "rolled back") return { text: "the last merge was rolled back; nothing to undo", restored: false };
-			if (["planned", "writing", "undoing"].includes(rec.state)) return { text: "a merge or undo was interrupted; restart piroboros to recover it", restored: false };
+		const initial = this.latestRecord(project);
+		if (initial === undefined) return undefined;
+		const step = await this.chained<
+			| { reply: { text: string; restored: boolean } }
+			| { id: number; question: string; hasActions: boolean }
+		>(project, async () => {
+			const rec = this.latestRecord(project);
+			if (rec === undefined) return { reply: { text: "nothing to undo", restored: false } };
+			if (rec.state === "undone") return { reply: { text: "already undone", restored: false } };
+			if (rec.state === "rolled back") return { reply: { text: "the last merge was rolled back; nothing to undo", restored: false } };
+			if (["planned", "writing", "undoing"].includes(rec.state)) return { reply: { text: "a merge or undo was interrupted; restart piroboros to recover it", restored: false } };
 			const verdicts = await this.writer.preview(rec.id, project, rec.caseless);
 			const pick = (v: string): string[] => verdicts.filter((x) => x.verdict === v).map((x) => `  ${x.row.path}${x.reason === undefined ? "" : ` (${x.reason})`}`);
 			const list = (title: string, lines: string[]): string[] => (lines.length === 0 ? [] : [`${title} (${lines.length}):`, ...lines]);
 			const preview = ["Undo of the last Vesperia merge.", ...list("Files to restore", pick("restore")), ...list("Files and folders to remove (created by the merge)", pick("remove")), ...list("Skipped, changed since the merge", pick("changed")), ...list("Skipped, protected", pick("protected")), ...list("Already as before the merge", pick("unchanged")), "Changes made through bash are covered: the merge applied them."].join("\n");
-			if (!(await ask(`${preview}\nRestore these files?`))) return { text: "undo cancelled; nothing was changed", restored: false };
+			return { id: rec.id, question: `${preview}\nRestore these files?`, hasActions: verdicts.some((v) => v.verdict === "restore" || v.verdict === "remove") };
+		});
+		if ("reply" in step) return step.reply;
+		if (!(await ask(step.question))) return { text: "undo cancelled; nothing was changed", restored: false };
+		return this.chained(project, async () => {
+			const rec = this.latestRecord(project);
+			if (rec === undefined || rec.id !== step.id) return { text: "the latest merge changed while you answered; nothing was changed. Run /conclave undo again.", restored: false };
+			if (rec.state === "undone") return { text: "already undone", restored: false };
+			if (rec.state === "rolled back") return { text: "the last merge was rolled back; nothing to undo", restored: false };
+			if (["planned", "writing", "undoing"].includes(rec.state)) return { text: "a merge or undo was interrupted; restart piroboros to recover it", restored: false };
 			const out = await this.writer.finishUndo(rec.id, project, rec.caseless);
 			this.gc();
-			return { text: out.text, restored: out.state === "undone" || verdicts.some((v) => v.verdict === "restore" || v.verdict === "remove") };
+			return { text: out.text, restored: out.state === "undone" || step.hasActions };
 		});
 	}
 
 	/** Startup: roll back or finish every merge record the last run left behind, before the scheduler starts. */
-	recover(): Promise<string[]> { return this.writer.recover(); }
+	async recover(): Promise<string[]> {
+		const out = await this.writer.recover();
+		this.syncByConv();
+		return out;
+	}
 }
