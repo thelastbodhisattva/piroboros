@@ -300,14 +300,16 @@ export class PiroborosCodemodeSandbox {
 				this.activeWorkers.delete(activeHandle);
 				cancelInFlight();
 				const drainTools = activePromises.size > 0
-					? Promise.race([
-						Promise.allSettled([...activePromises]).then(() => undefined),
-						new Promise<void>((r) => { const t = setTimeout(r, 50); t.unref(); }),
-					])
+					? new Promise<void>((r) => {
+						const t = setTimeout(r, 50);
+						void Promise.allSettled([...activePromises]).then(() => {
+							clearTimeout(t);
+							r();
+						});
+					})
 					: Promise.resolve();
 				if (terminateWorker && worker) {
 					if (!terminatePromise) {
-						worker.unref();
 						terminatePromise = worker.terminate().then(() => undefined, () => undefined);
 					}
 					return Promise.all([terminatePromise, drainTools]).then(() => undefined);
