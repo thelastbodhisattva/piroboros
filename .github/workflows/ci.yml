@@ -56,7 +56,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/tlaplus
-          key: tla2tools-v1.8.0
+          key: tla2tools-v1.8.0-67f9575c3b9e
 
       - name: Download pinned tla2tools.jar
         if: steps.cache-tla.outputs.cache-hit != 'true'
@@ -66,7 +66,7 @@ jobs:
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
 
       - name: Verify tla2tools.jar SHA-256
-        run: echo "fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713  .cache/tlaplus/tla2tools.jar" | sha256sum -c -
+        run: echo "67f9575c3b9ef7a0787b1bded34812862ffe79d711298e5a75b1a77720b19928  .cache/tlaplus/tla2tools.jar" | sha256sum -c -
 
       - name: Run TLC across all specs/*.tla
         run: TLA2TOOLS_JAR="$PWD/.cache/tlaplus/tla2tools.jar" npm run verify:tla

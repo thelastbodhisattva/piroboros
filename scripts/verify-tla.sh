@@ -48,7 +48,7 @@ if [[ -z "$JAR" || ! -f "$JAR" ]]; then
   exit 2
 fi
 
-EXPECTED_SHA256="${TLA2TOOLS_SHA256:-fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713}"
+EXPECTED_SHA256="${TLA2TOOLS_SHA256:-67f9575c3b9ef7a0787b1bded34812862ffe79d711298e5a75b1a77720b19928}"
 if command -v sha256sum >/dev/null 2>&1; then
   ACTUAL_SHA256="$(sha256sum "$JAR" | awk '{print $1}')"
 elif command -v shasum >/dev/null 2>&1; then
