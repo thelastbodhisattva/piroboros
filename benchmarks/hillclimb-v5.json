@@ -1,0 +1,519 @@
+{
+  "label": "hillclimb-v5",
+  "recordedAt": "2026-11-27T00:49:01.141Z",
+  "nodeVersion": "v26.12.1",
+  "http": {
+    "GET / (br)": {
+      "samples": 40,
+      "p50": 0.717,
+      "p95": 1.057,
+      "p99": 5.131,
+      "mean": 0.864,
+      "min": 0.608,
+      "max": 5.131,
+      "status": 200,
+      "reqBytes": 293,
+      "resWireBytes": 27448,
+      "encoding": "br"
+    },
+    "GET / (304 ETag)": {
+      "samples": 40,
+      "p50": 0.458,
+      "p95": 0.535,
+      "p99": 0.717,
+      "mean": 0.465,
+      "min": 0.38,
+      "max": 0.717,
+      "status": 304,
+      "reqBytes": 331,
+      "resWireBytes": 0,
+      "encoding": "identity"
+    },
+    "GET /api/state": {
+      "samples": 40,
+      "p50": 0.484,
+      "p95": 0.639,
+      "p99": 0.788,
+      "mean": 0.503,
+      "min": 0.392,
+      "max": 0.788,
+      "status": 200,
+      "reqBytes": 308,
+      "resWireBytes": 618,
+      "encoding": "br"
+    },
+    "GET /api/state (304 ETag)": {
+      "samples": 40,
+      "p50": 0.421,
+      "p95": 0.507,
+      "p99": 0.63,
+      "mean": 0.426,
+      "min": 0.317,
+      "max": 0.63,
+      "status": 304,
+      "reqBytes": 346,
+      "resWireBytes": 0,
+      "encoding": "identity"
+    },
+    "GET /api/suggest (/layer )": {
+      "samples": 40,
+      "p50": 0.43,
+      "p95": 0.594,
+      "p99": 0.616,
+      "mean": 0.452,
+      "min": 0.373,
+      "max": 0.616,
+      "status": 200,
+      "reqBytes": 324,
+      "resWireBytes": 137,
+      "encoding": "br"
+    },
+    "GET /api/suggest (304 ETag)": {
+      "samples": 40,
+      "p50": 0.403,
+      "p95": 0.521,
+      "p99": 0.564,
+      "mean": 0.419,
+      "min": 0.327,
+      "max": 0.564,
+      "status": 304,
+      "reqBytes": 362,
+      "resWireBytes": 0,
+      "encoding": "identity"
+    },
+    "GET /api/layers": {
+      "samples": 20,
+      "p50": 8.923,
+      "p95": 9.622,
+      "p99": 9.867,
+      "mean": 8.5,
+      "min": 4.426,
+      "max": 9.867,
+      "status": 200,
+      "reqBytes": 309,
+      "resWireBytes": 170,
+      "encoding": "br"
+    },
+    "GET /api/layers (304 ETag)": {
+      "samples": 20,
+      "p50": 8.371,
+      "p95": 9.744,
+      "p99": 10.82,
+      "mean": 8.361,
+      "min": 4.984,
+      "max": 10.82,
+      "status": 304,
+      "reqBytes": 347,
+      "resWireBytes": 0,
+      "encoding": "identity"
+    },
+    "POST /api/input (/status)": {
+      "samples": 20,
+      "p50": 0.731,
+      "p95": 0.831,
+      "p99": 0.917,
+      "mean": 0.739,
+      "min": 0.606,
+      "max": 0.917,
+      "status": 200,
+      "reqBytes": 379,
+      "resWireBytes": 11,
+      "encoding": "identity"
+    }
+  },
+  "wireSession": {
+    "turns": 20,
+    "fullSnapshotRawBytes": 30044,
+    "fullSnapshotBrBytes": 1938,
+    "avgAppendPatchRawBytes": 621,
+    "avgAppendPatchBrBytes": 314,
+    "avgMetaPatchRawBytes": 132,
+    "session20TurnOutboundRawBytes": 45103,
+    "session20TurnOutboundBrBytes": 10858,
+    "snapshotIndexLatency": {
+      "samples": 40,
+      "p50": 0.093,
+      "p95": 0.164,
+      "p99": 0.402,
+      "mean": 0.108,
+      "min": 0.078,
+      "max": 0.402
+    },
+    "snapshotPatchLatency": {
+      "samples": 40,
+      "p50": 0.015,
+      "p95": 0.031,
+      "p99": 0.314,
+      "mean": 0.024,
+      "min": 0.012,
+      "max": 0.314
+    }
+  },
+  "tui": {
+    "cold60": {
+      "samples": 15,
+      "p50": 0.622,
+      "p95": 3.872,
+      "p99": 3.872,
+      "mean": 0.852,
+      "min": 0.468,
+      "max": 3.872,
+      "totalRows": 284,
+      "firstSampleMs": 3.872
+    },
+    "cold60WarmJit": {
+      "samples": 20,
+      "p50": 0.438,
+      "p95": 0.491,
+      "p99": 0.547,
+      "mean": 0.443,
+      "min": 0.386,
+      "max": 0.547,
+      "totalRows": 284
+    },
+    "steady60": {
+      "samples": 50,
+      "p50": 0.019,
+      "p95": 0.065,
+      "p99": 0.254,
+      "mean": 0.031,
+      "min": 0.015,
+      "max": 0.254,
+      "totalRows": 284
+    },
+    "steady120": {
+      "samples": 30,
+      "p50": 0.023,
+      "p95": 0.056,
+      "p99": 0.059,
+      "mean": 0.027,
+      "min": 0.01,
+      "max": 0.059,
+      "totalRows": 569
+    },
+    "resize60": {
+      "samples": 30,
+      "p50": 0.024,
+      "p95": 0.035,
+      "p99": 0.927,
+      "mean": 0.055,
+      "min": 0.012,
+      "max": 0.927,
+      "totalRows": 299
+    },
+    "resizeSweep60": {
+      "samples": 61,
+      "p50": 0.353,
+      "p95": 0.766,
+      "p99": 3.37,
+      "mean": 0.448,
+      "min": 0.258,
+      "max": 3.37,
+      "totalWidths": 61,
+      "minRows": 269,
+      "maxRows": 299
+    },
+    "search60": {
+      "samples": 30,
+      "p50": 0.127,
+      "p95": 0.164,
+      "p99": 1.354,
+      "mean": 0.169,
+      "min": 0.106,
+      "max": 1.354,
+      "matchedEntries": 30
+    }
+  },
+  "layers": {
+    "briefLatency": {
+      "samples": 60,
+      "p50": 0.001,
+      "p95": 0.007,
+      "p99": 0.016,
+      "mean": 0.002,
+      "min": 0.001,
+      "max": 0.016
+    },
+    "statusLatency": {
+      "samples": 25,
+      "p50": 2.505,
+      "p95": 3.68,
+      "p99": 4.022,
+      "mean": 2.708,
+      "min": 2.13,
+      "max": 4.022
+    },
+    "diffLatency": {
+      "samples": 10,
+      "p50": 5.264,
+      "p95": 8.045,
+      "p99": 8.045,
+      "mean": 5.31,
+      "min": 4.262,
+      "max": 8.045
+    },
+    "checkpointLatency": {
+      "samples": 10,
+      "p50": 6.088,
+      "p95": 7.34,
+      "p99": 7.34,
+      "mean": 6.334,
+      "min": 5.147,
+      "max": 7.34
+    }
+  },
+  "infra": {
+    "openRuntimeMs": 247.89,
+    "startWebMs": 556.8,
+    "buildSnapshotMetaLatency": {
+      "samples": 15,
+      "p50": 0.216,
+      "p95": 0.533,
+      "p99": 0.533,
+      "mean": 0.269,
+      "min": 0.162,
+      "max": 0.533
+    },
+    "buildSnapshotDurableLatency": {
+      "samples": 15,
+      "p50": 0.611,
+      "p95": 0.903,
+      "p99": 0.903,
+      "mean": 0.617,
+      "min": 0.499,
+      "max": 0.903
+    },
+    "liveSse20TurnEncoding": "zstd",
+    "liveSse20TurnWireBytes": 1283,
+    "liveSseDeliveryLatency": {
+      "samples": 20,
+      "p50": 2.224,
+      "p95": 4.72,
+      "p99": 6.265,
+      "mean": 2.565,
+      "min": 1.673,
+      "max": 6.265
+    },
+    "thinkingParse30ParaLatency": {
+      "samples": 15,
+      "p50": 0.471,
+      "p95": 0.974,
+      "p99": 0.974,
+      "mean": 0.477,
+      "min": 0.199,
+      "max": 0.974
+    },
+    "highlightCold4SamplesLatency": {
+      "samples": 20,
+      "p50": 0.039,
+      "p95": 0.082,
+      "p99": 0.09,
+      "mean": 0.045,
+      "min": 0.037,
+      "max": 0.09
+    },
+    "akashic50InsertMs": 74.76,
+    "akashicSearchLatency": {
+      "samples": 30,
+      "p50": 0.689,
+      "p95": 0.887,
+      "p99": 0.893,
+      "mean": 0.709,
+      "min": 0.588,
+      "max": 0.893
+    },
+    "akashicListLatency": {
+      "samples": 30,
+      "p50": 0.327,
+      "p95": 0.429,
+      "p99": 0.461,
+      "mean": 0.334,
+      "min": 0.198,
+      "max": 0.461
+    }
+  },
+  "memoryBounds": {
+    "gcEnabled": true,
+    "sweepPassesPerWave": 3,
+    "distinctWidths": 61,
+    "turnsSimulated": 40,
+    "warmCapHeapMB": 41.86,
+    "wave1HeapMB": 41.77,
+    "wave2HeapMB": 41.77,
+    "steadyDeltaHeapMB": -0.09,
+    "warmCapRssMB": 187.67,
+    "wave1RssMB": 185.36,
+    "wave2RssMB": 185.91,
+    "steadyDeltaRssMB": -1.76
+  },
+  "eventLoopLag": {
+    "p50Ms": 0.888,
+    "p95Ms": 1.846,
+    "p99Ms": 3.42,
+    "maxMs": 3.42,
+    "meanMs": 1.164
+  },
+  "cacheTelemetry": {
+    "turns": 220,
+    "streamingTicksPerTurn": 5,
+    "overallHits": 169649,
+    "overallMisses": 4079,
+    "overallHitRatePct": 97.65,
+    "caches": [
+      {
+        "name": "web.lineJsonMemo",
+        "file": "src/web-perf.ts",
+        "policy": "LRU (full-field)",
+        "maxCap": 256,
+        "size": 220,
+        "hits": 14220,
+        "misses": 220,
+        "evictions": 0,
+        "hitRatePct": 98.48
+      },
+      {
+        "name": "chat.scrubMemo",
+        "file": "src/chat/outbound.ts",
+        "policy": "2-Gen Map (2x1024)",
+        "maxCap": 2048,
+        "size": null,
+        "hits": 2946,
+        "misses": 24,
+        "evictions": 0,
+        "hitRatePct": 99.19
+      },
+      {
+        "name": "tui.spanLinesCache",
+        "file": "src/tui/highlight.ts",
+        "policy": "SLRU (25/75)",
+        "maxCap": 256,
+        "size": 256,
+        "hits": 219,
+        "misses": 386,
+        "evictions": 131,
+        "hitRatePct": 36.2
+      },
+      {
+        "name": "tui.segmentsCache",
+        "file": "src/tui/highlight.ts",
+        "policy": "SLRU (25/75)",
+        "maxCap": 256,
+        "size": 256,
+        "hits": 0,
+        "misses": 220,
+        "evictions": 5,
+        "hitRatePct": 0
+      },
+      {
+        "name": "tui.messageRowsCache",
+        "file": "src/tui/highlight.ts",
+        "policy": "SLRU (25/75)",
+        "maxCap": 512,
+        "size": 512,
+        "hits": 0,
+        "misses": 660,
+        "evictions": 660,
+        "hitRatePct": 0
+      },
+      {
+        "name": "tui.linesOfMemo",
+        "file": "src/tui/app.ts",
+        "policy": "WeakMap (GC-bounded)",
+        "maxCap": "weak",
+        "size": null,
+        "hits": 0,
+        "misses": 880,
+        "evictions": 0,
+        "hitRatePct": 0
+      },
+      {
+        "name": "tui.entryLinesMemo",
+        "file": "src/tui/app.ts",
+        "policy": "WeakMap (GC-bounded)",
+        "maxCap": "weak",
+        "size": null,
+        "hits": 72710,
+        "misses": 660,
+        "evictions": 0,
+        "hitRatePct": 99.1
+      },
+      {
+        "name": "tui.labelPlanMemo",
+        "file": "src/tui/app.ts",
+        "policy": "WeakMap + prefix-reuse",
+        "maxCap": "weak",
+        "size": null,
+        "hits": 659,
+        "misses": 1,
+        "evictions": 0,
+        "hitRatePct": 99.85
+      },
+      {
+        "name": "tui.framedRowsMemo",
+        "file": "src/tui/app.ts",
+        "policy": "WeakMap + per-Line LRU(16)",
+        "maxCap": 16,
+        "size": null,
+        "hits": 72490,
+        "misses": 660,
+        "evictions": 0,
+        "hitRatePct": 99.1
+      },
+      {
+        "name": "layers.statMemo",
+        "file": "src/ws/layers.ts",
+        "policy": "Project LRU(16) x FileCap(10k)",
+        "maxCap": 16,
+        "size": 1,
+        "hits": 6251,
+        "misses": 109,
+        "evictions": 0,
+        "hitRatePct": 98.29
+      },
+      {
+        "name": "layers.treeMemo",
+        "file": "src/ws/layers.ts",
+        "policy": "LRU",
+        "maxCap": 64,
+        "size": 12,
+        "hits": 93,
+        "misses": 12,
+        "evictions": 0,
+        "hitRatePct": 88.57
+      },
+      {
+        "name": "layers.briefCache",
+        "file": "src/ws/layers.ts",
+        "policy": "LRU + 3s TTL",
+        "maxCap": 32,
+        "size": 1,
+        "hits": 28,
+        "misses": 16,
+        "evictions": 0,
+        "hitRatePct": 63.64
+      },
+      {
+        "name": "chat.prefixWarmGate",
+        "file": "src/chat/prefix-gate.ts",
+        "policy": "Single-Flight LRU + TTL",
+        "maxCap": 128,
+        "size": 11,
+        "hits": 33,
+        "misses": 11,
+        "evictions": 0,
+        "hitRatePct": 75
+      },
+      {
+        "name": "chat.nodeTextCache",
+        "file": "src/chat/tree.ts",
+        "policy": "SLRU (25/75)",
+        "maxCap": 4096,
+        "size": 220,
+        "hits": 0,
+        "misses": 220,
+        "evictions": 0,
+        "hitRatePct": 0
+      }
+    ]
+  }
+}

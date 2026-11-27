@@ -78,7 +78,7 @@ flowchart TD
   exec -.->|"/conclave undo"| undo["Restore your files from the snapshot taken before the merge"]
 ```
 
-The reports are held while the pipeline runs and reach the chat together when the review waits for approval or the execution ends. `/conclave cancel` stops a run, `/conclave status` shows the current member and `zoom("Name")` shows a member's whole chat. Vesperia works in a Workspace copy of your project, and her changes are merged back when her run ends `done`; `/conclave merge`, `/conclave discard` and `/conclave retry` handle a held Workspace (see docs/conclave.md).
+The reports are held while the pipeline runs and reach the chat together when the review waits for approval or the execution ends. `/conclave cancel` (or Escape / abort) stops a run and cancels all active child agents deterministically via the `AgentTree` state machine; `/conclave status` shows the current member; and `zoom("Name")` / `zoom(agentId, nodeId)` inspects a member or subagent's full trace while keeping the root chat compact. Vesperia works in an isolated Workspace copy of your project under a single-writer directory lease, and her changes are merged back when her run ends `done`; `/conclave merge`, `/conclave discard` and `/conclave retry` handle a held Workspace (see docs/conclave.md).
 
 Who can do what:
 
@@ -128,6 +128,31 @@ A compactor on a third-party provider needs your consent (`compactor.allowThirdP
 | Ctrl+T, Alt+T | Next thinking level, next thinking-steps view |
 | PgUp, PgDn, End | Scroll the chat, return to the newest line |
 
+## Architecture & performance
+
+Critical lifecycle, focus, SSE synchronization, and LayerFS workflows run on explicit discriminated-union state machines in `src/state/` paired with TLA+ specifications in `specs/`. Chat rendering uses granular row-level memoization (`framedRows`, `linesOf`, `labelPlan`) with printable-ASCII fast paths, web updates use single-pass snapshot serialization plus RFC 7396 SSE merge-patches (`m` + append-only `la`), and `LayerStore` scans use an in-memory `layer_stat` mirror with live `mtime`/`size` checks and in-flight coalescing.
+
+Measured highlights from `benchmarks/metrics.md` (`baseline` -> `blindspots-audit`, Node v22.23.5):
+
+| Area | Metric | Baseline | Current |
+| --- | --- | ---: | ---: |
+| TUI rendering | Steady-state 60-entry tick (p50 / p99) | 8.09 / 33.46 ms | 0.10 / 0.40 ms |
+| TUI rendering | Monotonic uncached resize `w=120→60` (p50 / p99) | — | 1.48 / 13.76 ms |
+| Wire protocol | Metadata-only SSE patch (raw) | 365 B | 132 B |
+| Wire protocol | 20-turn session outbound traffic (Brotli) | 15,592 B | 10,858 B |
+| Snapshot pipeline | `indexSnapshot` latency (p50 / p99) | 0.34 / 0.46 ms | 0.08 / 0.20 ms |
+| LayerFS scan | `GET /api/layers` latency (p50 / p99) | 14.83 / 38.42 ms | 4.74 / 9.33 ms |
+| Event loop | Mixed-burst event-loop lag (p50 / p99) | 9.09 / 24.81 ms | 1.25 / 2.52 ms |
+| Memory bounds | Post-GC `heapUsed` across 2×183 uncached resize frames | — | 47.00 -> 47.00 MB (+0.00 MB) |
+
+Developer verification and benchmark commands:
+
+```bash
+npm run test:fsm       # Exhaustive BFS & fuzz invariant tests for all 25 FSMs
+npm run verify:tla     # Run TLC across all specs/*.tla (requires Java 11+ & tla2tools.jar)
+npm run bench          # Run the full HTTP, SSE, TUI, LayerStore & memory benchmark suite
+```
+
 ## Documentation
 
 - [Configuration and commands](docs/configuration.md): `PIROBOROS_HOME`, `instructions.md`, `models.json`, command-line flags and exit codes, `/login`, `/settings`, `/reload`, `/status`
@@ -137,7 +162,9 @@ A compactor on a third-party provider needs your consent (`compactor.allowThirdP
 - [Web access](docs/web.md): `web_fetch` and `web_search` for Vaelia, URL rules, limits and providers
 - [Tools and skills](docs/tools.md): file search, the plan tool, loop limits, shell confinement and `SKILL.md` skills
 - [Privacy and limits](docs/privacy.md): what each provider receives, scrubbing, traces and shell limits
-- [Development](docs/development.md): typecheck, build and compactor prompt tuning
+- [State machines & formal verification](docs/state-machines.md): explicit FSMs, TLA+ specs, invariants and verification commands
+- [Performance & benchmarks](docs/performance.md): TUI memoization, SSE merge-patch protocol, LayerStore scanning, memory bounds and benchmark methodology
+- [Development](docs/development.md): typecheck, build, FSM tests, TLC verification, benchmarks and compactor prompt tuning
 
 ## License
 

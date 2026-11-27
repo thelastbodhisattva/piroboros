@@ -1,0 +1,205 @@
+{
+  "label": "baseline",
+  "recordedAt": "2026-11-23T22:51:40.272Z",
+  "nodeVersion": "v22.23.5",
+  "http": {
+    "GET / (br)": {
+      "samples": 40,
+      "p50": 1.164,
+      "p95": 2.858,
+      "p99": 3.813,
+      "mean": 1.367,
+      "min": 0.656,
+      "max": 3.813,
+      "status": 200,
+      "reqBytes": 67,
+      "resWireBytes": 23434,
+      "encoding": "br"
+    },
+    "GET / (304 ETag)": {
+      "samples": 40,
+      "p50": 0.689,
+      "p95": 1.133,
+      "p99": 1.817,
+      "mean": 0.745,
+      "min": 0.507,
+      "max": 1.817,
+      "status": 304,
+      "reqBytes": 102,
+      "resWireBytes": 0,
+      "encoding": "identity"
+    },
+    "GET /api/state (br)": {
+      "samples": 40,
+      "p50": 0.889,
+      "p95": 3.044,
+      "p99": 7.779,
+      "mean": 1.278,
+      "min": 0.543,
+      "max": 7.779,
+      "status": 200,
+      "reqBytes": 76,
+      "resWireBytes": 645,
+      "encoding": "br"
+    },
+    "GET /api/state (304 ETag)": {
+      "samples": 40,
+      "p50": 0.967,
+      "p95": 2.723,
+      "p99": 4.492,
+      "mean": 1.265,
+      "min": 0.648,
+      "max": 4.492,
+      "status": 304,
+      "reqBytes": 111,
+      "resWireBytes": 0,
+      "encoding": "identity"
+    },
+    "GET /api/suggest (/layer )": {
+      "samples": 40,
+      "p50": 0.731,
+      "p95": 1.06,
+      "p99": 1.662,
+      "mean": 0.787,
+      "min": 0.574,
+      "max": 1.662,
+      "status": 200,
+      "reqBytes": 92,
+      "resWireBytes": 137,
+      "encoding": "br"
+    },
+    "GET /api/layers": {
+      "samples": 20,
+      "p50": 14.826,
+      "p95": 32.519,
+      "p99": 38.418,
+      "mean": 18.944,
+      "min": 12.049,
+      "max": 38.418,
+      "status": 200,
+      "reqBytes": 77,
+      "resWireBytes": 301,
+      "encoding": "br"
+    },
+    "POST /api/input (/status)": {
+      "samples": 20,
+      "p50": 0.896,
+      "p95": 1.272,
+      "p99": 1.486,
+      "mean": 0.977,
+      "min": 0.727,
+      "max": 1.486,
+      "status": 200,
+      "reqBytes": 147,
+      "resWireBytes": 11,
+      "encoding": "identity"
+    }
+  },
+  "wireSession": {
+    "turns": 20,
+    "fullSnapshotRawBytes": 30044,
+    "fullSnapshotBrBytes": 1938,
+    "avgAppendPatchRawBytes": 853,
+    "avgAppendPatchBrBytes": 437,
+    "avgMetaPatchRawBytes": 365,
+    "session20TurnOutboundRawBytes": 54407,
+    "session20TurnOutboundBrBytes": 15592,
+    "snapshotIndexLatency": {
+      "samples": 40,
+      "p50": 0.335,
+      "p95": 0.395,
+      "p99": 0.455,
+      "mean": 0.337,
+      "min": 0.29,
+      "max": 0.455
+    },
+    "snapshotPatchLatency": {
+      "samples": 40,
+      "p50": 0.011,
+      "p95": 0.02,
+      "p99": 0.254,
+      "mean": 0.016,
+      "min": 0.005,
+      "max": 0.254
+    }
+  },
+  "tui": {
+    "cold60": {
+      "samples": 15,
+      "p50": 10.927,
+      "p95": 47.183,
+      "p99": 47.183,
+      "mean": 14.526,
+      "min": 7.643,
+      "max": 47.183,
+      "totalRows": 284
+    },
+    "steady60": {
+      "samples": 50,
+      "p50": 8.086,
+      "p95": 30.512,
+      "p99": 33.456,
+      "mean": 11.458,
+      "min": 6.908,
+      "max": 33.456,
+      "totalRows": 284
+    },
+    "steady120": {
+      "samples": 30,
+      "p50": 18.189,
+      "p95": 34.584,
+      "p99": 42.882,
+      "mean": 22.26,
+      "min": 13.99,
+      "max": 42.882,
+      "totalRows": 569
+    },
+    "resize60": {
+      "samples": 30,
+      "p50": 7.69,
+      "p95": 26.342,
+      "p99": 39.551,
+      "mean": 11.322,
+      "min": 6.487,
+      "max": 39.551,
+      "totalRows": 299
+    },
+    "search60": {
+      "samples": 30,
+      "p50": 8.118,
+      "p95": 22.708,
+      "p99": 23.375,
+      "mean": 10.91,
+      "min": 6.991,
+      "max": 23.375,
+      "matchedEntries": 30
+    }
+  },
+  "layers": {
+    "briefLatency": {
+      "samples": 60,
+      "p50": 0.016,
+      "p95": 0.03,
+      "p99": 0.063,
+      "mean": 0.019,
+      "min": 0.014,
+      "max": 0.063
+    },
+    "statusLatency": {
+      "samples": 25,
+      "p50": 3.178,
+      "p95": 5.084,
+      "p99": 8.873,
+      "mean": 3.484,
+      "min": 2.472,
+      "max": 8.873
+    }
+  },
+  "eventLoopLag": {
+    "p50Ms": 9.085,
+    "p95Ms": 17.924,
+    "p99Ms": 24.805,
+    "maxMs": 24.805,
+    "meanMs": 9.788
+  }
+}

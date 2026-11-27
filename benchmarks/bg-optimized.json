@@ -1,0 +1,80 @@
+{
+  "label": "bg-optimized",
+  "timestamp": "2026-11-24T00:07:30.585Z",
+  "node": "v22.23.5",
+  "viewport": "1440x900",
+  "image": "2560x1440 JPEG",
+  "getRootBrotli": {
+    "status": 200,
+    "encoding": "br",
+    "wireBytes": 24769
+  },
+  "domAudit": {
+    "hasCustomBg": true,
+    "chatBackdropFilter": "none",
+    "headerBackdropFilter": "none",
+    "bgLayerFilter": "none",
+    "bgLayerContain": "strict",
+    "bgCanvasSize": "360x225"
+  },
+  "scrollHistory": {
+    "childCount": 60,
+    "scrollHeight": 5656,
+    "clientHeight": 643
+  },
+  "chatScroll": {
+    "frames": 90,
+    "p50": 16.7,
+    "p95": 16.7,
+    "p99": 33.3,
+    "max": 33.3,
+    "mean": 16.85,
+    "droppedCount": 59,
+    "droppedPct": 65.6,
+    "cdp": {
+      "layoutDelta": 0,
+      "recalcStyleDelta": 0,
+      "taskDurationMs": 106.45,
+      "scriptDurationMs": 6.03,
+      "jsHeapMB": 3.5
+    }
+  },
+  "streamingTurn": {
+    "frames": 60,
+    "p50": 16.7,
+    "p95": 16.7,
+    "p99": 16.8,
+    "max": 16.8,
+    "mean": 16.67,
+    "droppedCount": 58,
+    "droppedPct": 96.7,
+    "cdp": {
+      "layoutDelta": 62,
+      "recalcStyleDelta": 62,
+      "taskDurationMs": 105.24,
+      "scriptDurationMs": 6.92,
+      "jsHeapMB": 3.52
+    }
+  },
+  "editorDrag": {
+    "frames": 59,
+    "p50": 16.7,
+    "p95": 16.8,
+    "p99": 33.4,
+    "max": 33.4,
+    "mean": 16.95,
+    "droppedCount": 44,
+    "droppedPct": 74.6,
+    "dragLsWrites": 0,
+    "dragApiPosts": 0,
+    "totalLsWritesAfterCommit": 1,
+    "totalApiPostsAfterCommit": 1,
+    "cdp": {
+      "layoutDelta": 60,
+      "recalcStyleDelta": 107,
+      "taskDurationMs": 165.42,
+      "scriptDurationMs": 27.42,
+      "jsHeapMB": 3.81
+    }
+  }
+}

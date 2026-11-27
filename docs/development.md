@@ -7,9 +7,16 @@ This page applies to a source checkout. `src/tune` is not in the npm package.
 ```
 npm run typecheck
 npm run build
+npm run test:fsm
+npm run verify:tla
+npm run bench
 ```
 
-`npm run build` writes `dist/`, the step `npm pack` runs before packing. The launcher never runs a `dist/` found in a checkout. The repository has no test suite.
+`npm run build` writes `dist/`, the step `npm pack` runs before packing. `bin/piroboros.mjs` prefers `dist/main.js` when present and falls back to `src/main.ts` in a source checkout.
+
+- `npm run test:fsm` runs the exhaustive BFS and randomized fuzz invariant tests for all 25 state machines in `src/state/`. See [State machines and formal verification](state-machines.md).
+- `npm run verify:tla` runs `scripts/verify-tla.sh` to invoke TLC against every specification in `specs/*.tla` (requires Java 11+ and `tla2tools.jar`).
+- `npm run bench` runs `benchmarks/bench.ts` with `--expose-gc` against a running local server on port `3000`. Pass `-- --record <label>` to append results to `benchmarks/metrics.md`. See [Performance architecture and benchmarks](performance.md).
 
 Versions follow semver. See `CHANGELOG.md`.
 
