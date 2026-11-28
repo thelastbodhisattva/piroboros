@@ -4,6 +4,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-28
+
 ### Added
 
 - Explicit discriminated-union state machines in `src/state/` with pure transition functions and 1:1 TLA+ specifications in `specs/` (25 verified specs total: 9 core UI/loop/storage/agent-tree specs + 16 newly formalized subsystem specs covering `ConclavePipeline`, `LearnPipeline`, `InPlaceUndo`, `SkillTrust`, `MemoryLifecycle`, `VaultSync`, `ConfigIntegrity`, `WebFetchLifecycle`, `SetupWizard`, `WorkspaceLifecycle`, `CodemodeExecution`, `SearchIndexLifecycle`, `StuckDetector`, `PrefixGate`, `ThinkingStreamCache`, and `UiDrawerSync`).
@@ -80,6 +82,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - Hardened `specs/*.tla` during SANY/TLC audit (`EXTENDS Integers` for `-1` sentinels in `SseClientSync.tla` and `LayerLifecycle.tla`, `queryId` tracking for `StableKeyPreserved` in `ChatSearch.tla`, finite-bound liveness guard in `LayerLifecycle.tla`, and standard disjunctions replacing primed `CASE` arms in `SseClientSync.tla`, `InputOwner.tla`, and `TurnLoop.tla`).
 - Fixed TUI `/theme <id>` switching (`src/tui/theme.ts`, `src/tui/appearance.ts`, `src/tui/highlight.ts`, `src/tui/app.ts`) where `THEME`, `SYNTAX`, and `ANSI_FG_MAP` were frozen at module load and Phase 3 memo caches (`framedRowsMemo`, `messageRowsCache`, `spanLinesCache`, `segmentsCache`) could serve stale palette colors after switching themes. Theme switches now update live palettes, flush highlight caches immediately, and evict stale-theme `framedRows` variants cleanly.
 - Fixed a single-block `<chat>` cache-anchor bug in `src/models.ts` (`markCache`), where `if (tail > 0)` skipped Slot 2 when the `<chat>` view fit inside a single content block (`tail === 0`), preventing forked-prefix scouts and single-block views from caching the `<chat>` prefix.
+- Cross-platform Linux/CI hardening: normalized trailing dots, ASCII spaces, and Unicode whitespace (`\u00A0`, `\u2000-\u200A`, `\u202F`, `\u205F`, `\u3000`) across `src/paths.ts`, `src/guard.ts`, `src/ws/layers.ts`, `src/ws/workspace.ts`, and `src/state/agent-tree-fsm.ts`; bound `SkillTrust` relative paths to `event.cwd`; kept `PiroborosCodemodeSandbox` drain timer and terminating worker ref'd until cleanup settles (fixing Node 22 premature `beforeExit` cancellation); restricted `Workspaces.wsReadSafe()` `O_NOFOLLOW` fallback to unsupported-flag errors and prevented false conflict rebasing on I/O errors; forced Ink `interactive: true` under `CI=true` and added cross-platform Chrome/Chromium resolution for UI tests; and updated the cryptographically verified `tlaplus/tlaplus` `v1.8.0` `tla2tools.jar` SHA-256 pin.
 
 ## [0.3.4] - 2026-10-29
 
