@@ -4,8 +4,8 @@ import fsp from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { registerCache, type CacheMetricHandle } from "../cache-telemetry.ts";
 import { lineDiff } from "../diff.ts";
-import { checkPath, checkRead, checkReadWithInnerDenyRootsAsync, WIDE_SECRET, type GuardConfig } from "../guard.ts";
-import { canonicalize, canonicalizeAsync, isInside } from "../paths.ts";
+import { checkPath, checkRead, checkReadWithInnerDenyRootsAsync, matchesSecretName, WIDE_SECRET, type GuardConfig } from "../guard.ts";
+import { canonicalize, canonicalizeAsync, isInside, stripTrailingDotsAndSpaces, TRAILING_DOTS_OR_SPACES } from "../paths.ts";
 import { LAYER_DEFAULT_BRANCH, transitionLayerModel, type LayerModelState } from "../state/layer-fsm.ts";
 import { BATCH_BYTES, Cas, OPEN_BATCH, pack, type Packed } from "./cas.ts";
 import { lwwMatch, lwwRules, type LwwRule } from "./lww.ts";
@@ -251,7 +251,7 @@ function assertSafeRelPath(rel: string): void {
 	}
 	const parts = rel.split("/");
 	if (parts.some((p) => {
-		const stripped = p.replace(/[. ]+$/u, "").toLowerCase();
+		const stripped = stripTrailingDotsAndSpaces(p).toLowerCase();
 		return (
 			p === "" ||
 			p === "." ||
@@ -262,13 +262,13 @@ function assertSafeRelPath(rel: string): void {
 			stripped === ".ssh" ||
 			stripped === ".gnupg" ||
 			/[\\:*?"<>|\uF000-\uF0FF]/u.test(p) ||
-			/[. ]$/u.test(p) ||
+			TRAILING_DOTS_OR_SPACES.test(p) ||
 			LAYER_RESERVED.test(stripped)
 		);
 	})) {
 		throw new LayerError(`Unsafe relative path segment: "${rel}"`);
 	}
-	if (WIDE_SECRET.some((rx) => rx.test(basename(rel)))) {
+	if (matchesSecretName(WIDE_SECRET, basename(rel))) {
 		throw new LayerError(`Refusing to touch secret filename: "${rel}"`);
 	}
 }
@@ -579,13 +579,14 @@ export class LayerStore {
 							if (entry.isSymbolicLink()) continue;
 							const name = entry.name;
 							if (entry.isDirectory()) {
-								if (SKIP_DIRS.has(name.toLowerCase())) continue;
+								if (SKIP_DIRS.has(stripTrailingDotsAndSpaces(name).toLowerCase())) continue;
 								pendingDirs += 1;
 								scanDir(`${dirPrefix}${name}`, `${relBase}${name}`);
 								continue;
 							}
 							if (!entry.isFile()) continue;
-							if (WIDE_SECRET_RE.test(name)) continue;
+							const trimmedName = stripTrailingDotsAndSpaces(name);
+							if (WIDE_SECRET_RE.test(name) || (trimmedName !== name && WIDE_SECRET_RE.test(trimmedName))) continue;
 							if (
 								name.includes(".piroboros-") &&
 								(name.includes(".piroboros-tmp-") || name.includes(".piroboros-old-") || name.includes(".piroboros-layer-tmp-"))

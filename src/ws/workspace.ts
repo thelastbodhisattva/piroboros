@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { constants, existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { checkPath, checkRead, denyRoots, WIDE_SECRET, type GuardConfig } from "../guard.ts";
-import { canonicalize, isInside, samePath } from "../paths.ts";
+import { checkPath, checkRead, denyRoots, matchesSecretName, WIDE_SECRET, type GuardConfig } from "../guard.ts";
+import { canonicalize, isInside, samePath, stripTrailingDotsAndSpaces, TRAILING_DOTS_OR_SPACES } from "../paths.ts";
 import { ConflictFound, HoldError, realFs, Writer, type Fs, type Row } from "./apply.ts";
 import { needsRepick, confineFor, nativeDeps, type Confine, type ConfineDeps, type Found } from "./confine.ts";
 import { dockerKill, dockerRemove, dockerSweep, type DockerConf } from "./docker.ts";
@@ -29,7 +29,7 @@ export interface WsRow {
 }
 
 export const LINK_NAMES = ["node_modules"];
-const stripDotsSpaces = (name: string): string => name.replace(/[. ]+$/u, "");
+const stripDotsSpaces = stripTrailingDotsAndSpaces;
 const isLinkName = (name: string): boolean => LINK_NAMES.includes(stripDotsSpaces(name).toLowerCase());
 const isGitName = (name: string): boolean => stripDotsSpaces(name).toLowerCase() === ".git";
 const hasLinkSegment = (rel: string): boolean => rel.split("/").some(isLinkName);
@@ -473,7 +473,7 @@ export class Workspaces {
 		const missing: string[] = [];
 		const denied = readRefuser(project, cfg);
 		await this.pool(listed, 16, async (path) => {
-			if (WIDE_SECRET.some((p) => p.test(basename(path)))) { secrets.push(path); return; }
+			if (matchesSecretName(WIDE_SECRET, basename(path))) { secrets.push(path); return; }
 			// A path with a node_modules or .git component is skipped; a path guard.deny holds stays out.
 			if (hasGitOrLinkSegment(path)) { skipped.push(`${path} (inside a folder that starts empty)`); return; }
 			if (denied(path)) { skipped.push(`${path} (protected)`); return; }
@@ -784,7 +784,7 @@ export class Workspaces {
 		// New paths: secret names are never checkpointed; paths the live repository ignores are kept in memory for the merge notice.
 		let ignoredNew: string[] = [];
 		let ignoreFailed = false;
-		let adds = fresh.filter((f) => !WIDE_SECRET.some((p) => p.test(basename(f.path))));
+		let adds = fresh.filter((f) => !matchesSecretName(WIDE_SECRET, basename(f.path)));
 		if (adds.length > 0 && row.git_head !== null) {
 			try {
 				const hit = await this.git.ignored(row.project, adds.map((a) => a.path));
@@ -1025,10 +1025,10 @@ export class Workspaces {
 			if (parts.some(isGitName)) return "inside .git";
 			if (hasLinkSegment(p)) return "inside node_modules";
 			if (e?.kind === "link") return "link";
-			if (parts.some((part) => /[\\:*?"<>|\uF000-\uF0FF]/u.test(part) || /[. ]$/u.test(part))) return "name not portable";
-			if (WIDE_SECRET.some((x) => x.test(basename(p)))) return "secret name";
+			if (parts.some((part) => /[\\:*?"<>|\uF000-\uF0FF]/u.test(part) || TRAILING_DOTS_OR_SPACES.test(part))) return "name not portable";
+			if (matchesSecretName(WIDE_SECRET, basename(p))) return "secret name";
 			if (parts.some((part) => RESERVED.test(stripDotsSpaces(part)))) return "reserved name";
-			if (e !== undefined && SHELL_ACTIVE.some((x) => x.test(basename(p)))) return "shell-active name";
+			if (e !== undefined && matchesSecretName(SHELL_ACTIVE, basename(p))) return "shell-active name";
 			if (!checkPath(join(row.project, p), row.project, this.o.guard(), true).allowed) return "protected";
 			return undefined;
 		};

@@ -9,7 +9,15 @@ import { fileURLToPath } from "node:url";
 const WINDOWS = process.platform === "win32";
 const CASE_INSENSITIVE = WINDOWS || process.platform === "darwin";
 const MAX_SYMLINK_HOPS = 40;
-const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/gu;
+export const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/gu;
+export const TRAILING_DOTS_OR_SPACES = /[. \u00A0\u2000-\u200A\u202F\u205F\u3000]+$/u;
+
+/** Strip trailing dots, ASCII spaces, and Unicode whitespace from a path segment for cross-platform safety checks. */
+export function stripTrailingDotsAndSpaces(component: string): string {
+	if (component === "." || component === ".." || component === "") return component;
+	const stripped = component.replace(TRAILING_DOTS_OR_SPACES, "");
+	return stripped.length === 0 ? component : stripped;
+}
 
 /** Names that make a path unsafe to evaluate. Returned instead of throwing so callers can fail closed. */
 export class PathRefused extends Error {
@@ -262,9 +270,7 @@ export function canonicalize(
 
 /** Windows ignores trailing dots and spaces on a path component. */
 function stripTrailing(component: string): string {
-	if (component === "." || component === ".." || component === "") return component;
-	const stripped = component.replace(/[. ]+$/u, "");
-	return stripped.length === 0 ? component : stripped;
+	return stripTrailingDotsAndSpaces(component);
 }
 
 function isLocalHost(name: string): boolean {

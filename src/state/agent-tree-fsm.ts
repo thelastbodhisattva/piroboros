@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { formatReport, REPORT_MAX } from "../conclave/report.ts";
+import { UNICODE_SPACES } from "../paths.ts";
 import { redactSensitive } from "../redact.ts";
 import { splitText } from "../chat/log.ts";
 
@@ -149,7 +150,7 @@ function existsSafe(path: string): boolean {
  * while preserving pure logical branch identifiers (e.g., `"main"`, `"feat/x"`) when not path-like.
  */
 export function canonicalizeBranchKey(input: string, cwd: string = process.cwd()): string {
-	const trimmed = input.trim();
+	const trimmed = input.replace(UNICODE_SPACES, " ").trim();
 	if (trimmed === "") return "";
 
 	const looksRelativePath = trimmed === "." || trimmed === ".." || trimmed.startsWith("./") || trimmed.startsWith("../") || trimmed.startsWith(".\\") || trimmed.startsWith("..\\");

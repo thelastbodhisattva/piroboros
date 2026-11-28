@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import fsp from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +8,7 @@ import { Type } from "typebox";
 import { ROOT, ctx, defineTool } from "./durable.ts";
 import { createCodemodeExtension } from "./codemode/tool.ts";
 import { PiroborosCodemodeSandbox } from "./codemode/sandbox.ts";
-import { createGuard, type GuardConfig } from "./guard.ts";
+import { checkRead, createGuard, shellPathRefusal, type GuardConfig } from "./guard.ts";
 import { canonicalize, isInside, PathRefused } from "./paths.ts";
 import { createSearch } from "./search.ts";
 import { normalizeConstraint } from "./search-format.ts";
@@ -319,4 +319,100 @@ test("L4-H5: ConfinedShellEnv refuses unconfined string[] commands when confinem
 	const res = await env.exec(["echo", "hi"] as never, undefined, ctx);
 	assert.equal(res.ok, false);
 	if (!res.ok) assert.match(res.error.message, /confined|string/i);
+});
+
+test("L4-C2b: trailing Unicode whitespace is blocked outside guard.ts across LayerStore, Workspaces, allowed SECRET_DIRS, and shellPathRefusal", async () => {
+	const root = mkdtempSync(join(tmpdir(), "piro-l4-c2b-"));
+	try {
+		const home = join(root, "home");
+		const wsRoot = join(root, "wsroot");
+		const layerProj = join(root, "layer-proj");
+		const wsProj = join(root, "ws-proj");
+		const allowRoot = join(root, "deny-root");
+		const allowProj = join(allowRoot, "allowed-proj");
+		mkdirSync(home, { recursive: true });
+		mkdirSync(wsRoot, { recursive: true });
+		mkdirSync(layerProj, { recursive: true });
+		mkdirSync(wsProj, { recursive: true });
+		mkdirSync(allowProj, { recursive: true });
+
+		// 1. LayerStore.scanProject & assertSafeRelPath
+		writeFileSync(join(layerProj, ".env\u00A0"), "SECRET=1\n", "utf8");
+		writeFileSync(join(layerProj, "auth.json\u00A0"), '{"k":"v"}\n', "utf8");
+		writeFileSync(join(layerProj, "ok.ts"), "export const ok = 1;\n", "utf8");
+
+		const cas = new Cas(join(root, "store.sqlite"));
+		try {
+			const layers = new LayerStore({ cas, guard: () => makeGuardConfig(home) });
+			const cp = await layers.checkpoint(layerProj, "init");
+			assert.ok(cp.commit !== undefined);
+			const trackedRows = cas.db
+				.prepare('SELECT path FROM layer_entries WHERE "commit" = ?')
+				.all(cp.commit.id) as Array<{ path: string }>;
+			const trackedPaths = trackedRows.map((r) => r.path);
+			assert.ok(trackedPaths.includes("ok.ts"), "ok.ts must be snapshotted");
+			assert.equal(trackedPaths.includes(".env\u00A0"), false, ".env\\u00A0 must not be snapshotted by LayerStore");
+			assert.equal(trackedPaths.includes("auth.json\u00A0"), false, "auth.json\\u00A0 must not be snapshotted by LayerStore");
+
+			for (const badPath of [".git\u00A0/config", ".ssh\u00A0/id_rsa", ".env\u00A0", "CON\u00A0"]) {
+				cas.db.prepare('INSERT INTO layer_entries("commit", path, object, hash, size, mode) VALUES (?, ?, ?, ?, ?, ?)').run(
+					cp.commit.id,
+					badPath,
+					"0".repeat(64),
+					"0".repeat(64),
+					1,
+					0o644,
+				);
+				const layersFresh = new LayerStore({ cas, guard: () => makeGuardConfig(home) });
+				await assert.rejects(() => layersFresh.rewind(layerProj, `#${cp.commit!.id}`), LayerError, `rewind must reject ${JSON.stringify(badPath)}`);
+				cas.db.prepare('DELETE FROM layer_entries WHERE "commit" = ? AND path = ?').run(cp.commit.id, badPath);
+			}
+		} finally {
+			cas.close();
+		}
+
+		// 2. Workspaces open & merge
+		writeFileSync(join(wsProj, "app.ts"), "export const a = 1;\n", "utf8");
+		writeFileSync(join(wsProj, ".env\u00A0"), "SECRET=1\n", "utf8");
+		writeFileSync(join(wsProj, "credentials.json\u00A0"), '{"secret":1}\n', "utf8");
+
+		const ws = new Workspaces({
+			home,
+			wsRoot,
+			guard: () => makeGuardConfig(home),
+			settings: () => ({ enabled: true, nested: "copy", confine: "none" }),
+			notice: () => undefined,
+			sleep: async () => undefined,
+		});
+		try {
+			const opened = await ws.open("run-nbsp", "plain", wsProj, "nbsp test");
+			assert.equal(existsSync(join(opened.folder, ".env\u00A0")), false, "Workspaces.open must exclude .env\\u00A0");
+			assert.equal(existsSync(join(opened.folder, "credentials.json\u00A0")), false, "Workspaces.open must exclude credentials.json\\u00A0");
+
+			writeFileSync(join(opened.folder, "ok2.ts"), "export const b = 2;\n", "utf8");
+			writeFileSync(join(opened.folder, "credentials.json\u00A0"), '{"secret":2}\n', "utf8");
+			mkdirSync(join(opened.folder, ".git\u00A0", "hooks"), { recursive: true });
+			writeFileSync(join(opened.folder, ".git\u00A0", "hooks", "pwn"), "exit 1\n", "utf8");
+			await ws.settle("run-nbsp", "done");
+
+			assert.equal(existsSync(join(wsProj, "ok2.ts")), true, "ok2.ts must merge cleanly");
+			assert.equal(existsSync(join(wsProj, ".git\u00A0", "hooks", "pwn")), false, ".git\\u00A0/hooks/pwn must never merge");
+			assert.notEqual(
+				await fsp.readFile(join(wsProj, "credentials.json\u00A0"), "utf8"),
+				'{"secret":2}\n',
+				"credentials.json\\u00A0 must not be merged into live project",
+			);
+		} finally {
+			ws.close();
+		}
+
+		// 3. guard allowedNameRefusal SECRET_DIRS and shellPathRefusal CREDENTIAL_NAME
+		const cfg: GuardConfig = { ...makeGuardConfig(home, [allowRoot]), allow: [allowProj] };
+		const sshNbsp = checkRead(join(allowProj, ".ssh\u00A0", "config"), allowProj, cfg);
+		assert.equal(sshNbsp.allowed, false, ".ssh\\u00A0/config under allowed folder must be blocked");
+		const shellCred = shellPathRefusal("cat auth.json.", allowProj, cfg);
+		assert.notEqual(shellCred, undefined, "shellPathRefusal must block auth.json.");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
 });

@@ -7,7 +7,7 @@ import {
 	AgentDoc, createEditTool, createReadTool, createWriteTool, createBashTool, ctx, defineExtension, hook, isTaskLive, ROOT, ToolTask, wrapTool,
 	type BashPrepare, type Context, type Extension, type HarnessType, type HookApi, type ToolRegistration,
 } from "./durable.ts";
-import { canonicalize, canonicalizeAsync, isInside, PathRefused, samePath, segments } from "./paths.ts";
+import { canonicalize, canonicalizeAsync, isInside, PathRefused, samePath, segments, stripTrailingDotsAndSpaces } from "./paths.ts";
 import { clipShellOutput } from "./shell.ts";
 import { capture, captureLost, countBash, recordPost } from "./undo.ts";
 import { canonicalizeBranchKey, isReadOnlyTool, SPAWN_TOOLS, type AgentTreeController } from "./state/agent-tree-fsm.ts";
@@ -180,7 +180,7 @@ export function shellPathRefusal(command: unknown, cwd: string | undefined, conf
 		}
 	}
 	const tokens = command.split(/[\s'"`;|&<>()=]+/u).filter(Boolean);
-	if (tokens.some((t) => CREDENTIAL_NAME.test(t.split(/[\\/]/u).pop() ?? ""))) return `the command names a credential file${hint}`;
+	if (tokens.some((t) => matchesSecretName([CREDENTIAL_NAME], t.split(/[\\/]/u).pop() ?? ""))) return `the command names a credential file${hint}`;
 	try {
 		const here = cwd ? canonicalize(cwd) : undefined;
 		const folder = here === undefined ? undefined : folders.find((f) => isInside(f.entry, here));
@@ -249,10 +249,10 @@ export function checkAllowEntries(config: GuardConfig): void {
 	allowedFolders(config);
 }
 
-const isGitSegment = (part: string): boolean => part.replace(/[. ]+$/u, "").toLowerCase() === ".git";
+const isGitSegment = (part: string): boolean => stripTrailingDotsAndSpaces(part).toLowerCase() === ".git";
 
-const matchesSecretName = (patterns: readonly RegExp[], base: string): boolean => {
-	const trimmed = base.replace(/[. ]+$/u, "");
+export const matchesSecretName = (patterns: readonly RegExp[], base: string): boolean => {
+	const trimmed = stripTrailingDotsAndSpaces(base);
 	return patterns.some((pattern) => pattern.test(base) || (trimmed.length > 0 && pattern.test(trimmed)));
 };
 
@@ -275,7 +275,7 @@ async function homeSkillsReadAsync(
 function allowedNameRefusal(entry: string, target: string, base: string, write: boolean): string | undefined {
 	const below = segments(relative(entry, target));
 	if (matchesSecretName(WIDE_SECRET, base)) return "that file name looks like a credential file";
-	if (below.some((part) => SECRET_DIRS.has(part.toLowerCase()))) return "that folder holds credentials";
+	if (below.some((part) => SECRET_DIRS.has(stripTrailingDotsAndSpaces(part).toLowerCase()))) return "that folder holds credentials";
 	if (write && below.some(isGitSegment)) return "the .git folder is not writable by tools";
 	return undefined;
 }
