@@ -4,6 +4,12 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-11-28
+
+### Fixed
+
+- Hardened headless Chrome/Chromium temporary profile teardown in `src/web-ui.test.ts` (`close` wait with `SIGKILL` escalation and `rmSync` retries) to prevent transient `ENOTEMPTY` races on Linux CI runners.
+
 ## [0.4.0] - 2026-11-28
 
 ### Added
