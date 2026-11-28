@@ -217,15 +217,30 @@ async function withChromePage(url: string, fn: (cdp: CdpSession) => Promise<void
 		await fn({ send, eval: evalJs, consoleErrors, consoleWarnings, pageErrors });
 	} finally {
 		ws?.close();
-		chrome.kill();
-		await new Promise<void>((resolve) => {
-			const t = setTimeout(() => resolve(), 2_000);
-			chrome.once("exit", () => {
-				clearTimeout(t);
-				resolve();
+		if (chrome.exitCode === null) {
+			chrome.kill();
+			await new Promise<void>((resolve) => {
+				const t = setTimeout(() => {
+					if (chrome.exitCode === null) {
+						try {
+							chrome.kill("SIGKILL");
+						} catch {
+							// Already exited.
+						}
+					}
+					resolve();
+				}, 2_000);
+				chrome.once("close", () => {
+					clearTimeout(t);
+					resolve();
+				});
 			});
-		});
-		rmSync(userDir, { recursive: true, force: true });
+		}
+		try {
+			rmSync(userDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+		} catch {
+			// Best-effort temp cleanup: Chrome helper processes may briefly race rmdir on tmpdir.
+		}
 	}
 }
 
