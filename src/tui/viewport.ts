@@ -195,10 +195,16 @@ export function clip(line: string, width: number): string {
 	return width <= 1 ? takeColumns(text, width)[0] : `${takeColumns(text, width - 1)[0]}…`;
 }
 
-/** Case-insensitive substring filter on the label. */
-export function filterByLabel<T extends { label: string }>(items: readonly T[], filter: string): T[] {
-	const needle = filter.toLowerCase();
-	return needle === "" ? [...items] : items.filter((item) => item.label.toLowerCase().includes(needle));
+/** Case-insensitive multi-token search across label, id, and optional keywords. Strips a single leading `/`. */
+export function filterByLabel<T extends { label: string; id?: string; keywords?: string }>(items: readonly T[], filter: string): T[] {
+	const trimmed = filter.trim();
+	const cleaned = trimmed.startsWith("/") ? trimmed.slice(1).trim() : trimmed;
+	if (cleaned === "") return [...items];
+	const tokens = cleaned.toLowerCase().split(/\s+/u).filter((t) => t !== "");
+	return items.filter((item) => {
+		const hay = `${item.label} ${item.id ?? ""} ${item.keywords ?? ""}`.toLowerCase();
+		return tokens.every((tok) => hay.includes(tok));
+	});
 }
 
 export interface Window {

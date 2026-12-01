@@ -1,7 +1,7 @@
 import { CONCLAVE_MEMBERS, SETTING_FIELDS, SettingsError, getSetting, previewSettings, securityChanges, settingDefault, settingPatch, type SettingApplies, type SettingField, type SettingsChange } from "../config.ts";
 import { DEFAULT_MAX_TURNS } from "../conclave/pipeline.ts";
 import type { Runtime } from "../runtime.ts";
-import { hasSearchKey, isLoopbackHost, pickModel, resolveBaseHost, webKeyStep, type Option, type SetupIO } from "../setup.ts";
+import { hasSearchKey, isLoopbackHost, pickModel, resolveBaseHost, webKeyStep, type Option, type SetupIO, type ThinkingLevel } from "../setup.ts";
 import { SEARCH_KEYS, type SearchProvider } from "../web.ts";
 
 // /settings: browse the keys of settings.json, edit one by its type, and save through rt.updateSettings (the checked
@@ -143,7 +143,20 @@ async function editField(rt: Runtime, io: SetupIO, signal: AbortSignal, f: Setti
 	}
 
 	if (f.type === "ref") {
-		const picked = await pickModel(rt.setupEnv(), io, f.role ?? "main", `Model for ${f.path}`, typeof stored === "string" ? stored : undefined, true, signal, resetLabel);
+		let customThinking: ThinkingLevel | undefined;
+		const picked = await pickModel(
+			rt.setupEnv(),
+			io,
+			f.role ?? "main",
+			`Model for ${f.path}`,
+			typeof stored === "string" ? stored : undefined,
+			true,
+			signal,
+			resetLabel,
+			(t) => {
+				customThinking = t;
+			},
+		);
 		if (picked === "keep") return `${f.path} not changed`;
 		if (picked === "skip") return commit(rt, io, f, unset);
 		let change = setTo(picked);
@@ -151,7 +164,18 @@ async function editField(rt: Runtime, io: SetupIO, signal: AbortSignal, f: Setti
 			const host = resolveBaseHost(rt.models, picked);
 			if (host !== undefined && !isLoopbackHost(host)) {
 				if (!(await io.confirm(`The compactor will send chat text to ${host}. Allow it?`, false))) return `${f.path} not changed`;
-				change = { set: { compactor: { model: picked, allowThirdParty: true } } };
+				change = { set: { compactor: { model: picked, allowThirdParty: true, ...(customThinking === undefined ? {} : { thinking: customThinking }) } } };
+			} else if (customThinking !== undefined) {
+				change = { set: { compactor: { model: picked, thinking: customThinking } } };
+			}
+		} else if (customThinking !== undefined) {
+			const memberMatch = /^conclave\.members\.([a-z]+)\.model$/u.exec(f.path);
+			if (f.path === "main") {
+				change = { set: { main: picked, thinking: customThinking } };
+			} else if (f.path === "learning.model") {
+				change = { set: { learning: { model: picked, thinking: customThinking } } };
+			} else if (memberMatch !== null) {
+				change = { set: { conclave: { members: { [memberMatch[1]!]: { model: picked, thinking: customThinking } } } } };
 			}
 		}
 		return commit(rt, io, f, change);

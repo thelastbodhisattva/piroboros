@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, extname, join, resolve, sep } from "node:path";
 import { readJsonFile, writeJsonFile } from "../config.ts";
-import { applyTuiPalette, DEFAULT_SYNTAX, DEFAULT_THEME } from "./theme.ts";
+import { applyTuiPalette, autoContrastFg, DEFAULT_SYNTAX, DEFAULT_THEME, type TuiSurface } from "./theme.ts";
 
 // Theme presets, appearance persistence, and secure .jpg/.jpeg/.png background storage.
 // Everything pure (validation, normalization, theme lookup) is separated from filesystem helpers.
@@ -62,6 +62,66 @@ export interface BackgroundSettings {
 	blur: number;
 	paneOpacity: number;
 	fit: BackgroundFit;
+	/** Native OSC 10/11 TUI background preset id or `#rrggbb` hex (`undefined` follows active theme). */
+	tuiBg?: string;
+}
+
+export interface TuiBgPreset {
+	id: string;
+	name: string;
+	description: string;
+	hex?: string;
+}
+
+export const TUI_BG_PRESETS: readonly TuiBgPreset[] = [
+	{ id: "theme", name: "Match active theme", description: "Follow the active theme preset background" },
+	{ id: "terminal", name: "Native terminal", description: "Reset to your terminal's own background / transparency" },
+	{ id: "obsidian", name: "Obsidian Black", description: "Deep low-glare studio black", hex: "#121214" },
+	{ id: "midnight", name: "Midnight Navy", description: "Deep cobalt slate surface", hex: "#0B1220" },
+	{ id: "forest", name: "Deep Forest", description: "Dark pine phosphor canvas", hex: "#0A1510" },
+	{ id: "crimson", name: "Crimson Shadow", description: "Subtle oxblood charcoal", hex: "#170B0F" },
+	{ id: "charcoal", name: "Warm Charcoal", description: "Soft espresso neutral", hex: "#1A1816" },
+	{ id: "indigo", name: "Twilight Indigo", description: "Muted plum-indigo dark surface", hex: "#12101E" },
+	{ id: "pitch", name: "True Pitch", description: "Pure OLED black (#000000)", hex: "#000000" },
+	{ id: "paper", name: "Editorial Paper", description: "Warm high-contrast daylight canvas", hex: "#F6F5F1" },
+];
+
+export const TUI_BG_PRESET_IDS: readonly string[] = TUI_BG_PRESETS.map((p) => p.id);
+export const HEX_COLOR_RE = /^#[0-9a-f]{6}$/iu;
+
+export function isValidTuiBg(value: unknown): value is string {
+	if (typeof value !== "string") return false;
+	const lower = value.trim().toLowerCase();
+	return TUI_BG_PRESET_IDS.includes(lower) || HEX_COLOR_RE.test(lower);
+}
+
+/** Normalize a TUI background setting: `"theme"` and invalid inputs normalize to `undefined`. */
+export function normalizeTuiBg(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const lower = value.trim().toLowerCase();
+	if (lower === "" || lower === "theme") return undefined;
+	if (TUI_BG_PRESET_IDS.includes(lower) || HEX_COLOR_RE.test(lower)) return lower;
+	return undefined;
+}
+
+/** Resolve the exact native OSC surface colors for the given appearance config. */
+export function resolveTuiSurface(appearance: Pick<AppearanceConfig, "theme" | "background">): TuiSurface {
+	const spec = normalizeTuiBg(appearance.background.tuiBg);
+	if (spec === "terminal") return { mode: "terminal" };
+	if (spec === undefined) {
+		const preset = getTheme(appearance.theme);
+		return { mode: "color", bg: preset.colors.bg, fg: preset.colors.fg };
+	}
+	if (HEX_COLOR_RE.test(spec)) {
+		const hex = spec.toUpperCase();
+		return { mode: "color", bg: hex, fg: autoContrastFg(hex) };
+	}
+	const bgPreset = TUI_BG_PRESETS.find((p) => p.id === spec);
+	if (bgPreset?.hex !== undefined) {
+		return { mode: "color", bg: bgPreset.hex, fg: autoContrastFg(bgPreset.hex) };
+	}
+	const preset = getTheme(appearance.theme);
+	return { mode: "color", bg: preset.colors.bg, fg: preset.colors.fg };
 }
 
 export interface AppearanceConfig {
@@ -73,240 +133,79 @@ export const MAX_BACKGROUND_BYTES = 8 * 1024 * 1024; // 8 MB
 export const ALLOWED_BACKGROUND_EXTS = [".jpg", ".jpeg", ".png"] as const;
 export const BACKGROUND_FITS: readonly BackgroundFit[] = ["cover", "contain", "center", "tile"];
 
+type ThemeColorsTuple = readonly [
+	string, string, string, string, string, string, string, string, string, string,
+	string, string, string, string, string, string, string, string, string,
+];
+type ThemeSyntaxTuple = readonly [
+	string, string, string, string, string, string, string, string, string, string, string, string,
+];
+
+function mkTheme(
+	id: ThemeId,
+	name: string,
+	mode: ThemePreset["mode"],
+	description: string,
+	c: ThemeColorsTuple,
+	s?: ThemeSyntaxTuple,
+): ThemePreset {
+	return {
+		id,
+		name,
+		mode,
+		description,
+		colors: {
+			bg: c[0], bgRgb: c[1], bgElev: c[2], bgHover: c[3], fg: c[4],
+			accent: c[5], accentText: c[6], accentFg: c[7], muted: c[8], border: c[9],
+			ok: c[10], warn: c[11], error: c[12], pillDarkFg: c[13],
+			codeBg: c[14], codeHeader: c[15], codeLineno: c[16], inlineBg: c[17], inlineFg: c[18],
+		},
+		syntax: s === undefined
+			? { ...DEFAULT_SYNTAX }
+			: {
+				keyword: s[0], string: s[1], number: s[2], type: s[3], function: s[4], comment: s[5],
+				operator: s[6], punctuation: s[7], diffAdd: s[8], diffDel: s[9], diffHunk: s[10], plain: s[11],
+			},
+	};
+}
+
 export const THEMES: readonly ThemePreset[] = [
-	{
-		id: "crimson",
-		name: "Crimson Obsidian",
-		mode: "dark",
-		description: "Signature piroboros obsidian and crimson",
-		colors: {
-			bg: "#1A1A1A",
-			bgRgb: "26, 26, 26",
-			bgElev: "#202020",
-			bgHover: "#282828",
-			fg: "#FFFFFF",
-			accent: DEFAULT_THEME.accent,
-			accentText: DEFAULT_THEME.accentText,
-			accentFg: "#FFFFFF",
-			muted: DEFAULT_THEME.muted,
-			border: DEFAULT_THEME.border,
-			ok: DEFAULT_THEME.ok,
-			warn: DEFAULT_THEME.warn,
-			error: DEFAULT_THEME.error,
-			pillDarkFg: "#1A1A1A",
-			codeBg: "#141414",
-			codeHeader: "#1D1D1D",
-			codeLineno: "#5C5C5C",
-			inlineBg: "#252525",
-			inlineFg: "#67D4F1",
-		},
-		syntax: { ...DEFAULT_SYNTAX },
-	},
-	{
-		id: "midnight",
-		name: "Midnight Slate",
-		mode: "dark",
-		description: "Cool cobalt accents on deep slate",
-		colors: {
-			bg: "#0F172A",
-			bgRgb: "15, 23, 42",
-			bgElev: "#162033",
-			bgHover: "#1E293B",
-			fg: "#F1F5F9",
-			accent: "#2563EB",
-			accentText: "#60A5FA",
-			accentFg: "#FFFFFF",
-			muted: "#94A3B8",
-			border: "#334155",
-			ok: "#34D399",
-			warn: "#FBBF24",
-			error: "#FB7185",
-			pillDarkFg: "#0F172A",
-			codeBg: "#0B1120",
-			codeHeader: "#131C30",
-			codeLineno: "#64748B",
-			inlineBg: "#1E293B",
-			inlineFg: "#7DD3FC",
-		},
-		syntax: {
-			keyword: "#C084FC",
-			string: "#34D399",
-			number: "#FBBF24",
-			type: "#38BDF8",
-			function: "#60A5FA",
-			comment: "#94A3B8",
-			operator: "#CBD5E1",
-			punctuation: "#94A3B8",
-			diffAdd: "#34D399",
-			diffDel: "#FB7185",
-			diffHunk: "#38BDF8",
-			plain: "#E2E8F0",
-		},
-	},
-	{
-		id: "emerald",
-		name: "Phosphor Matrix",
-		mode: "dark",
-		description: "Classic dark phosphor terminal palette",
-		colors: {
-			bg: "#0E1612",
-			bgRgb: "14, 22, 18",
-			bgElev: "#14201A",
-			bgHover: "#1B2B23",
-			fg: "#ECFDF5",
-			accent: "#059669",
-			accentText: "#34D399",
-			accentFg: "#FFFFFF",
-			muted: "#84A394",
-			border: "#263D32",
-			ok: "#4ADE80",
-			warn: "#FACC15",
-			error: "#FB7185",
-			pillDarkFg: "#0E1612",
-			codeBg: "#09100D",
-			codeHeader: "#111C16",
-			codeLineno: "#547364",
-			inlineBg: "#182921",
-			inlineFg: "#6EE7B7",
-		},
-		syntax: {
-			keyword: "#34D399",
-			string: "#A3E635",
-			number: "#FACC15",
-			type: "#2DD4BF",
-			function: "#67E8F9",
-			comment: "#7B9B8B",
-			operator: "#CBD5E1",
-			punctuation: "#84A394",
-			diffAdd: "#4ADE80",
-			diffDel: "#FB7185",
-			diffHunk: "#2DD4BF",
-			plain: "#E6F4ED",
-		},
-	},
-	{
-		id: "amber",
-		name: "Amber CRT",
-		mode: "dark",
-		description: "Warm charcoal with gilded amber glow",
-		colors: {
-			bg: "#171411",
-			bgRgb: "23, 20, 17",
-			bgElev: "#201B16",
-			bgHover: "#2A231C",
-			fg: "#FAF5EE",
-			accent: "#B45309",
-			accentText: "#F5B942",
-			accentFg: "#FFFFFF",
-			muted: "#A89B8C",
-			border: "#3D342B",
-			ok: "#4ADE80",
-			warn: "#FBBF24",
-			error: "#F87171",
-			pillDarkFg: "#171411",
-			codeBg: "#110F0C",
-			codeHeader: "#1C1813",
-			codeLineno: "#6F6255",
-			inlineBg: "#28211A",
-			inlineFg: "#FCD34D",
-		},
-		syntax: {
-			keyword: "#F5B942",
-			string: "#86EFAC",
-			number: "#FB923C",
-			type: "#7DD3FC",
-			function: "#FDE047",
-			comment: "#A89B8C",
-			operator: "#E7DFD5",
-			punctuation: "#A89B8C",
-			diffAdd: "#4ADE80",
-			diffDel: "#F87171",
-			diffHunk: "#7DD3FC",
-			plain: "#F5EFE6",
-		},
-	},
-	{
-		id: "violet",
-		name: "Amethyst Dusk",
-		mode: "dark",
-		description: "Deep twilight indigo with soft violet highlights",
-		colors: {
-			bg: "#14121D",
-			bgRgb: "20, 18, 29",
-			bgElev: "#1B1827",
-			bgHover: "#242034",
-			fg: "#F5F3FF",
-			accent: "#7C3AED",
-			accentText: "#C084FC",
-			accentFg: "#FFFFFF",
-			muted: "#9B93B2",
-			border: "#332D47",
-			ok: "#34D399",
-			warn: "#FBBF24",
-			error: "#FB7185",
-			pillDarkFg: "#14121D",
-			codeBg: "#0F0D16",
-			codeHeader: "#181523",
-			codeLineno: "#6A6282",
-			inlineBg: "#231F33",
-			inlineFg: "#D8B4FE",
-		},
-		syntax: {
-			keyword: "#C084FC",
-			string: "#34D399",
-			number: "#FBBF24",
-			type: "#67E8F9",
-			function: "#93C5FD",
-			comment: "#9B93B2",
-			operator: "#DDD6FE",
-			punctuation: "#9B93B2",
-			diffAdd: "#34D399",
-			diffDel: "#FB7185",
-			diffHunk: "#67E8F9",
-			plain: "#EDE9FE",
-		},
-	},
-	{
-		id: "paper",
-		name: "Editorial Paper",
-		mode: "light",
-		description: "High-contrast warm daylight canvas",
-		colors: {
-			bg: "#F6F5F1",
-			bgRgb: "246, 245, 241",
-			bgElev: "#FFFFFF",
-			bgHover: "#EAE7DF",
-			fg: "#18181B",
-			accent: "#BE123C",
-			accentText: "#9F1239",
-			accentFg: "#FFFFFF",
-			muted: "#52525B",
-			border: "#D4D2CA",
-			ok: "#15803D",
-			warn: "#B45309",
-			error: "#BE123C",
-			pillDarkFg: "#FFFFFF",
-			codeBg: "#EEECE6",
-			codeHeader: "#E4E1D8",
-			codeLineno: "#71717A",
-			inlineBg: "#E6E3DA",
-			inlineFg: "#0369A1",
-		},
-		syntax: {
-			keyword: "#BE123C",
-			string: "#15803D",
-			number: "#B45309",
-			type: "#0369A1",
-			function: "#1D4ED8",
-			comment: "#64748B",
-			operator: "#334155",
-			punctuation: "#52525B",
-			diffAdd: "#15803D",
-			diffDel: "#BE123C",
-			diffHunk: "#0369A1",
-			plain: "#18181B",
-		},
-	},
+	mkTheme("crimson", "Crimson Obsidian", "dark", "Signature piroboros obsidian and crimson", [
+		"#1A1A1A", "26, 26, 26", "#202020", "#282828", "#FFFFFF",
+		DEFAULT_THEME.accent, DEFAULT_THEME.accentText, "#FFFFFF", DEFAULT_THEME.muted, DEFAULT_THEME.border,
+		DEFAULT_THEME.ok, DEFAULT_THEME.warn, DEFAULT_THEME.error, "#1A1A1A",
+		"#141414", "#1D1D1D", "#5C5C5C", "#252525", "#67D4F1",
+	]),
+	mkTheme("midnight", "Midnight Slate", "dark", "Cool cobalt accents on deep slate", [
+		"#0F172A", "15, 23, 42", "#162033", "#1E293B", "#F1F5F9",
+		"#2563EB", "#60A5FA", "#FFFFFF", "#94A3B8", "#334155",
+		"#34D399", "#FBBF24", "#FB7185", "#0F172A",
+		"#0B1120", "#131C30", "#64748B", "#1E293B", "#7DD3FC",
+	], ["#C084FC", "#34D399", "#FBBF24", "#38BDF8", "#60A5FA", "#94A3B8", "#CBD5E1", "#94A3B8", "#34D399", "#FB7185", "#38BDF8", "#E2E8F0"]),
+	mkTheme("emerald", "Phosphor Matrix", "dark", "Classic dark phosphor terminal palette", [
+		"#0E1612", "14, 22, 18", "#14201A", "#1B2B23", "#ECFDF5",
+		"#059669", "#34D399", "#FFFFFF", "#84A394", "#263D32",
+		"#4ADE80", "#FACC15", "#FB7185", "#0E1612",
+		"#09100D", "#111C16", "#547364", "#182921", "#6EE7B7",
+	], ["#34D399", "#A3E635", "#FACC15", "#2DD4BF", "#67E8F9", "#7B9B8B", "#CBD5E1", "#84A394", "#4ADE80", "#FB7185", "#2DD4BF", "#E6F4ED"]),
+	mkTheme("amber", "Amber CRT", "dark", "Warm charcoal with gilded amber glow", [
+		"#171411", "23, 20, 17", "#201B16", "#2A231C", "#FAF5EE",
+		"#B45309", "#F5B942", "#FFFFFF", "#A89B8C", "#3D342B",
+		"#4ADE80", "#FBBF24", "#F87171", "#171411",
+		"#110F0C", "#1C1813", "#6F6255", "#28211A", "#FCD34D",
+	], ["#F5B942", "#86EFAC", "#FB923C", "#7DD3FC", "#FDE047", "#A89B8C", "#E7DFD5", "#A89B8C", "#4ADE80", "#F87171", "#7DD3FC", "#F5EFE6"]),
+	mkTheme("violet", "Amethyst Dusk", "dark", "Deep twilight indigo with soft violet highlights", [
+		"#14121D", "20, 18, 29", "#1B1827", "#242034", "#F5F3FF",
+		"#7C3AED", "#C084FC", "#FFFFFF", "#9B93B2", "#332D47",
+		"#34D399", "#FBBF24", "#FB7185", "#14121D",
+		"#0F0D16", "#181523", "#6A6282", "#231F33", "#D8B4FE",
+	], ["#C084FC", "#34D399", "#FBBF24", "#67E8F9", "#93C5FD", "#9B93B2", "#DDD6FE", "#9B93B2", "#34D399", "#FB7185", "#67E8F9", "#EDE9FE"]),
+	mkTheme("paper", "Editorial Paper", "light", "High-contrast warm daylight canvas", [
+		"#F6F5F1", "246, 245, 241", "#FFFFFF", "#EAE7DF", "#18181B",
+		"#BE123C", "#9F1239", "#FFFFFF", "#52525B", "#D4D2CA",
+		"#15803D", "#B45309", "#BE123C", "#FFFFFF",
+		"#EEECE6", "#E4E1D8", "#71717A", "#E6E3DA", "#0369A1",
+	], ["#BE123C", "#15803D", "#B45309", "#0369A1", "#1D4ED8", "#64748B", "#334155", "#52525B", "#15803D", "#BE123C", "#0369A1", "#18181B"]),
 ];
 
 export const THEME_IDS: readonly ThemeId[] = THEMES.map((t) => t.id);
@@ -365,6 +264,7 @@ export function normalizeAppearance(
 	const ext = trustMeta && (bgRaw.ext === ".jpg" || bgRaw.ext === ".png") ? bgRaw.ext : base.background.ext;
 	const filename = trustMeta ? (sanitizeDisplayFilename(bgRaw.filename) ?? base.background.filename) : base.background.filename;
 	const updatedAt = trustMeta && typeof bgRaw.updatedAt === "number" && Number.isFinite(bgRaw.updatedAt) ? Math.floor(bgRaw.updatedAt) : base.background.updatedAt;
+	const tuiBg = "tuiBg" in bgRaw ? normalizeTuiBg(bgRaw.tuiBg) : base.background.tuiBg;
 
 	return {
 		theme,
@@ -376,6 +276,7 @@ export function normalizeAppearance(
 			blur: clamp(bgRaw.blur, 0, 24, base.background.blur),
 			paneOpacity: clamp(bgRaw.paneOpacity, 0.55, 1, base.background.paneOpacity),
 			fit,
+			...(tuiBg === undefined ? {} : { tuiBg }),
 		},
 	};
 }
@@ -445,24 +346,18 @@ export function resolveConfinedBackgroundPath(home: string, ext: ".jpg" | ".png"
 	return target;
 }
 
+function withoutBackgroundImage(cfg: AppearanceConfig): AppearanceConfig {
+	const { ext: _e, filename: _f, updatedAt: _u, ...rest } = cfg.background;
+	return { theme: cfg.theme, background: rest };
+}
+
 export function loadAppearance(home: string): AppearanceConfig {
 	try {
 		const raw = readJsonFile(appearancePath(home));
 		const normalized = normalizeAppearance(raw);
 		// Verify referenced background file still exists on disk.
-		if (normalized.background.ext !== undefined) {
-			const file = resolveConfinedBackgroundPath(home, normalized.background.ext);
-			if (!existsSync(file)) {
-				return {
-					theme: normalized.theme,
-					background: {
-						opacity: normalized.background.opacity,
-						blur: normalized.background.blur,
-						paneOpacity: normalized.background.paneOpacity,
-						fit: normalized.background.fit,
-					},
-				};
-			}
+		if (normalized.background.ext !== undefined && !existsSync(resolveConfinedBackgroundPath(home, normalized.background.ext))) {
+			return withoutBackgroundImage(normalized);
 		}
 		return normalized;
 	} catch {
@@ -533,14 +428,5 @@ export function deleteBackgroundImage(home: string, current: AppearanceConfig): 
 		const target = resolveConfinedBackgroundPath(home, ext);
 		if (existsSync(target)) rmSync(target, { force: true });
 	}
-	const next: AppearanceConfig = {
-		theme: current.theme,
-		background: {
-			opacity: current.background.opacity,
-			blur: current.background.blur,
-			paneOpacity: current.background.paneOpacity,
-			fit: current.background.fit,
-		},
-	};
-	return saveAppearance(home, next);
+	return saveAppearance(home, withoutBackgroundImage(current));
 }

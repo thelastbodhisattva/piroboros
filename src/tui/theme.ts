@@ -1,3 +1,5 @@
+import { writeSync } from "node:fs";
+
 // The palette. Body text sets no color and uses the terminal default (white, set with OSC 10 in main.ts).
 // Labels, state words and the picker selection use accentText; borders, bars and the prompt use accent.
 // Contrast on #1A1A1A: accent 2.27 (decoration only), accentText 4.87, muted 5.18, ok 9.85, warn 9.36, error 5.85.
@@ -135,14 +137,82 @@ export function applyTuiPalette(id: string, colors: TuiThemeColors, syntax: TuiS
 	return true;
 }
 
+export type TuiSurface =
+	| { mode: "color"; bg: string; fg: string }
+	| { mode: "terminal" };
+
+/** Relative WCAG luminance for `#rrggbb` in [0, 1]. */
+function luminanceOf(hex: string): number {
+	const r = Number.parseInt(hex.slice(1, 3), 16) / 255;
+	const g = Number.parseInt(hex.slice(3, 5), 16) / 255;
+	const b = Number.parseInt(hex.slice(5, 7), 16) / 255;
+	const lin = (c: number): number => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+	return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+
+/** High-contrast foreground (`#18181B` or `#F4F4F5`) for a `#rrggbb` TUI surface. */
+export function autoContrastFg(hex: string): string {
+	return luminanceOf(hex) > 0.42 ? "#18181B" : "#F4F4F5";
+}
+
+/** Format `#RRGGBB` as OSC 10/11 `rgb:rr/gg/bb`. */
+export function hexToOscRgb(hex: string): string {
+	const h = hex.replace(/^#/u, "").toLowerCase();
+	return `rgb:${h.slice(0, 2)}/${h.slice(2, 4)}/${h.slice(4, 6)}`;
+}
+
+function wrapOsc(body: string, env: NodeJS.ProcessEnv): string {
+	const raw = `\u{1B}]${body}\u{7}`;
+	if (env.TMUX !== undefined && env.TMUX !== "") {
+		return `\u{1B}Ptmux;\u{1B}${raw}\u{1B}\\`;
+	}
+	return raw;
+}
+
+function colorsAllowed(env: NodeJS.ProcessEnv, tty: boolean): boolean {
+	if (!tty || env.FORCE_COLOR === "0" || env.FORCE_COLOR === "false") return false;
+	if (env.NO_COLOR !== undefined && env.NO_COLOR !== "" && env.FORCE_COLOR === undefined) return false;
+	return true;
+}
+
+/**
+ * Build a single zero-overhead native OSC 10/11 sequence for `surface`, or `undefined` when colors are disabled.
+ */
+export function tuiSurfaceSequence(env: NodeJS.ProcessEnv, tty: boolean, surface: TuiSurface): string | undefined {
+	if (!colorsAllowed(env, tty)) return undefined;
+	if (surface.mode === "terminal") return `${wrapOsc("110", env)}${wrapOsc("111", env)}`;
+	return `${wrapOsc(`10;${hexToOscRgb(surface.fg)}`, env)}${wrapOsc(`11;${hexToOscRgb(surface.bg)}`, env)}`;
+}
+
+/** Emit native OSC 10/11 TUI surface color (or terminal default reset) in a single atomic write. */
+export function applyTuiSurface(
+	env: NodeJS.ProcessEnv,
+	tty: boolean,
+	surface: TuiSurface,
+	write: (text: string) => void = (text) => writeSync(1, text),
+): boolean {
+	const seq = tuiSurfaceSequence(env, tty, surface);
+	if (seq === undefined) return false;
+	try {
+		write(seq);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 /**
  * The terminal default colors as OSC 10 (foreground) and OSC 11 (background), and the sequences that reset them.
  * Undefined when there is no terminal, or colors are off: the same rule as bin/piroboros.mjs (NO_COLOR with FORCE_COLOR unset,
  * or FORCE_COLOR 0 or false, which chalk reads as level 0).
  */
-export function themeSequences(env: NodeJS.ProcessEnv, tty: boolean): { start: string; end: string } | undefined {
-	if (!tty || env.FORCE_COLOR === "0" || env.FORCE_COLOR === "false") return undefined;
-	if (env.NO_COLOR !== undefined && env.NO_COLOR !== "" && env.FORCE_COLOR === undefined) return undefined;
-	const osc = (body: string): string => `\u{1B}]${body}\u{7}`;
-	return { start: `${osc("10;rgb:ff/ff/ff")}${osc("11;rgb:1a/1a/1a")}`, end: `${osc("110")}${osc("111")}` };
+export function themeSequences(
+	env: NodeJS.ProcessEnv,
+	tty: boolean,
+	surface: TuiSurface = { mode: "color", bg: "#1A1A1A", fg: "#FFFFFF" },
+): { start: string; end: string } | undefined {
+	if (!colorsAllowed(env, tty)) return undefined;
+	const end = `${wrapOsc("110", env)}${wrapOsc("111", env)}`;
+	const start = tuiSurfaceSequence(env, tty, surface)!;
+	return { start, end };
 }

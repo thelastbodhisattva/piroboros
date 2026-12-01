@@ -1,8 +1,8 @@
 // The slash commands: the single table, the parser, the "did you mean" check and the suggestion list for the
 // picker above the input. All pure; the Ink layer and runCommand call them.
 
-import { CONCLAVE_MEMBERS, SETTING_FIELDS } from "../config.ts";
-import { THEME_IDS } from "./appearance.ts";
+import { CONCLAVE_MEMBERS, SETTING_FIELDS, THINKING_LEVELS } from "../config.ts";
+import { THEME_IDS, TUI_BG_PRESET_IDS } from "./appearance.ts";
 
 export interface CommandInfo {
 	name: string;
@@ -12,11 +12,16 @@ export interface CommandInfo {
 }
 
 export const COMMANDS: readonly CommandInfo[] = [
-	{ name: "model", description: "show or set the main model", args: "[provider/model]" },
+	{ name: "model", description: "show, pick, or set the main model", args: "[provider/model]" },
+	{ name: "setup", description: "run the guided setup wizard" },
+	{ name: "thinking", description: "show or set main model thinking effort", args: "[off | minimal | low | medium | high | xhigh | max]" },
 	{ name: "reload", description: "reload settings.json and models.json" },
 	{ name: "login", description: "sign in to a provider", args: "[provider]" },
 	{ name: "settings", description: "show or change a setting", args: "[key]" },
 	{ name: "status", description: "show the chat and compactor status" },
+	{ name: "doctor", description: "run environment and configuration health checks" },
+	{ name: "update", description: "check for available piroboros updates" },
+	{ name: "help", description: "show commands and keyboard shortcuts", args: "[command]" },
 	{ name: "conclave", description: "run the review pipeline on a task", args: "<task> | approve | cancel | status | undo | merge | discard | retry" },
 	{ name: "akashic", description: "memory status, accept and vault", args: "[status | accept | vault ...]" },
 	{ name: "thinking-steps", description: "choose how thinking steps are shown", args: "[mode | global <mode | clear>]" },
@@ -24,6 +29,7 @@ export const COMMANDS: readonly CommandInfo[] = [
 	{ name: "learn", description: "the learning loop: status, proposals, undo", args: "[now | accept <name> | reject <name|all> | undo <name> | retry | skip]" },
 	{ name: "telemetry", description: "model requests, latency and cost of the last 24 hours" },
 	{ name: "theme", description: "switch theme or open appearance settings", args: "[crimson | midnight | emerald | amber | violet | paper]" },
+	{ name: "bg", description: "change TUI background color or preset", args: "[preset | #rrggbb | theme | terminal]" },
 	{ name: "codemode", description: "toggle, inspect or test Piroboros's independent codemode sandbox", args: "[on | off | status | tools | eval <code>]" },
 	{ name: "layer", description: "instant checkpoints, branches, diff, rewind and 3-way merge", args: "[status | save [note] | log | diff [ref] | branch [name] | switch <branch> | rewind <ref> | merge <branch> | delete <branch>]" },
 ];
@@ -146,7 +152,10 @@ export function suggest(value: string, models: readonly ModelOption[] = [], logi
 		return models.filter((model) => model.ref.toLowerCase().includes(needle)).map((model) => ({ complete: `/model ${model.ref}`, label: model.ref, ...(model.disabled === undefined ? {} : { disabled: model.disabled }) }));
 	}
 	if (name === "conclave") return tokens.length > 1 ? [] : words(lead, last, ["approve", "cancel", "status", "undo", "merge", "discard", "retry"]);
+	if (name === "thinking") return tokens.length > 1 ? [] : words(lead, last, THINKING_LEVELS);
 	if (name === "theme") return tokens.length > 1 ? [] : words(lead, last, THEME_IDS);
+	if (name === "bg") return tokens.length > 1 ? [] : words(lead, last, TUI_BG_PRESET_IDS);
+	if (name === "help") return tokens.length > 1 ? [] : words(lead, last, COMMANDS.map((c) => c.name));
 	if (name === "codemode") return tokens.length > 1 ? [] : words(lead, last, ["on", "off", "status", "tools", "eval"], ["eval"]);
 	if (name === "layer") return tokens.length > 1 ? [] : words(lead, last, ["status", "save", "log", "diff", "branch", "switch", "rewind", "merge", "delete"], ["save", "diff", "branch", "switch", "rewind", "merge", "delete"]);
 	if (name === "thinking-steps") {

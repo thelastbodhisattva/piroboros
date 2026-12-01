@@ -1,11 +1,11 @@
 import { BASH_HINT, findBash } from "./shell.ts";
 import { probeSearch } from "./search.ts";
 import { spawnSync } from "node:child_process";
-import { THINKING_STEP_MODES, ensureHome, homePaths, mergeSettings, profileDir, recordIntegrity, splitModelRef, ConfigError, type Settings } from "./config.ts";
+import { THINKING_LEVELS, THINKING_STEP_MODES, ensureHome, homePaths, mergeSettings, profileDir, readJsonFile, recordIntegrity, splitModelRef, writeJsonFile, ConfigError, type Settings } from "./config.ts";
 import { redactSensitive } from "./redact.ts";
 import { initialSetupWizardState, transitionSetupWizard } from "./state/setup-wizard-fsm.ts";
 import {
-	MODELS_JSON_EXAMPLE, apiKeyEnvName, contextCheck, hasAuth, loginAndStore, modelChoices, providerChoices, type AuthEvent, type AuthInteraction, type AuthPrompt, type AuthType, type CredentialStore, type CustomProviders, type ModelRole, type Models, type ProviderChoice, type ProviderMethod,
+	apiKeyEnvName, contextCheck, customProviders, deriveCustomProviderId, hasAuth, inferCustomModelLimits, loginAndStore, modelChoices, normalizeCustomBaseUrl, providerChoices, removeCustomModelConfig, removeCustomProviderConfig, upsertCustomModelConfig, type AuthEvent, type AuthInteraction, type AuthPrompt, type AuthType, type CredentialStore, type CustomModel, type CustomProviderDef, type CustomProviders, type ModelChoice, type ModelRole, type Models, type MutableModels, type ProviderChoice, type ProviderMethod,
 } from "./models.ts";
 import { safeAuthUrl } from "./tui/sanitize.ts";
 import { SEARCH_KEYS, isUsableKey, searchKey, type SearchProvider } from "./web.ts";
@@ -34,9 +34,13 @@ export class SetupError extends Error {
 export interface Option {
 	id: string;
 	label: string;
+	/** Optional searchable terms (e.g. provider id / model slug) used by filterByLabel. */
+	keywords?: string;
 	/** A disabled option is listed with its reason and cannot be picked. */
 	disabled?: string;
 }
+
+export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 
 export interface SetupIO {
 	/** Pick one option. Resolves with its id. Rejects with SetupCancelled on Esc or Ctrl+C. */
@@ -66,6 +70,14 @@ export interface SetupEnv {
 	env?: NodeJS.ProcessEnv;
 	/** models.json handle; the "create models.json" option reloads through it. */
 	custom?: CustomProviders;
+	/** Optional probe seam used when testing a custom endpoint connection. */
+	testCustomConnection?: (opts: {
+		baseUrl: string;
+		api: CustomModel["api"];
+		apiKey: string;
+		modelId: string;
+		signal?: AbortSignal;
+	}) => Promise<{ ok: true; detail: string } | { ok: false; error: string }>;
 }
 
 export type SetupResult = { status: "done"; settings: Settings } | { status: "cancelled" };
@@ -169,22 +181,469 @@ export function entriesFor(models: Models): Entry[] {
 }
 
 const MODELS_JSON = "models-json";
+const MANAGE_CUSTOM = "manage-custom-providers";
+const FIND_ALL_MODELS = "find-all-models";
+const BACK_TO_PROVIDERS = "back-to-providers";
 
-/** Show where models.json goes and an example, then wait until the user asks for a reload (or goes back). */
-async function addCustomProvider(env: SetupEnv, io: SetupIO): Promise<void> {
-	const path = homePaths(env.home).models;
-	io.notify("info", `Create ${path} with the providers you want, for example:\n${MODELS_JSON_EXAMPLE}\nThe API key is read from the environment variable <ID>_API_KEY (for example my-llm becomes MY_LLM_API_KEY, with every other character replaced by an underscore), or you can enter it here when you pick the provider.`);
+async function defaultTestCustomConnection(opts: {
+	baseUrl: string;
+	api: CustomModel["api"];
+	apiKey: string;
+	modelId: string;
+	signal?: AbortSignal;
+}): Promise<{ ok: true; detail: string } | { ok: false; error: string }> {
+	const base = opts.baseUrl.replace(/\/+$/u, "");
+	const endpoint = opts.api === "anthropic-messages" ? `${base}/v1/models` : `${base}/models`;
+	const headers: Record<string, string> = { accept: "application/json" };
+	if (opts.api === "anthropic-messages") {
+		headers["x-api-key"] = opts.apiKey;
+		headers["anthropic-version"] = "2023-06-01";
+	} else if (opts.apiKey !== "") {
+		headers.authorization = `Bearer ${opts.apiKey}`;
+	}
+	const timeoutSignal = AbortSignal.timeout(8_000);
+	const signal = opts.signal === undefined ? timeoutSignal : AbortSignal.any([opts.signal, timeoutSignal]);
+	try {
+		const res = await fetch(endpoint, { method: "GET", headers, signal });
+		if (!res.ok) {
+			return { ok: false, error: redactSensitive(`HTTP ${res.status} ${res.statusText} from ${new URL(endpoint).host}`) };
+		}
+		let foundModel: boolean | undefined;
+		try {
+			const payload = (await res.json()) as { data?: Array<{ id?: unknown }> };
+			if (Array.isArray(payload?.data)) {
+				const ids = payload.data.map((m) => (typeof m?.id === "string" ? m.id : "")).filter((s) => s !== "");
+				if (ids.length > 0) foundModel = ids.includes(opts.modelId);
+			}
+		} catch {
+			// Non-JSON or omitted list still indicates reachable HTTP 2xx endpoint.
+		}
+		const note =
+			foundModel === true
+				? `verified model "${opts.modelId}" in /models list`
+				: foundModel === false
+					? `endpoint reachable (HTTP ${res.status}), but "${opts.modelId}" was not listed in /models`
+					: `endpoint reachable (HTTP ${res.status})`;
+		return { ok: true, detail: note };
+	} catch (error) {
+		return { ok: false, error: redactSensitive(error instanceof Error ? error.message : String(error)) };
+	}
+}
+
+function builtInIdsExcluding(models: Models, customKeys: ReadonlySet<string>): Set<string> {
+	return new Set(models.getProviders().map((p) => p.id).filter((id) => !customKeys.has(id)));
+}
+
+function saveAndReloadCustomModels(env: SetupEnv, file: { providers: Record<string, CustomProviderDef> }): ReturnType<CustomProviders["reload"]> {
+	writeJsonFile(homePaths(env.home).models, file, 0o600);
+	recordIntegrity(env.home, ["models"]);
+	return reloadCustomProviders(env);
+}
+
+async function readyProviderMap(models: Models, providerIds: Iterable<string>): Promise<Map<string, boolean>> {
+	const ids = [...new Set(providerIds)];
+	const flags = await Promise.all(ids.map((id) => hasAuth(models, id)));
+	return new Map(ids.map((id, i) => [id, flags[i]!]));
+}
+
+function readCustomProvidersSummary(env: SetupEnv): { providers: Record<string, CustomProviderDef>; builtInIds: Set<string> } | undefined {
+	try {
+		const raw = readJsonFile(homePaths(env.home).models);
+		if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+		const rawProviders = (raw as { providers?: unknown }).providers;
+		if (typeof rawProviders !== "object" || rawProviders === null || Array.isArray(rawProviders)) return undefined;
+		const existingKeys = new Set(Object.keys(rawProviders));
+		if (existingKeys.size === 0) return undefined;
+		const builtInIds = builtInIdsExcluding(env.models, existingKeys);
+		const probe = upsertCustomModelConfig(raw, {
+			baseUrl: "https://probe.invalid/v1",
+			api: "openai-completions",
+			modelId: "__probe__",
+			reasoning: false,
+			contextWindow: 200_000,
+			maxTokens: 16_000,
+		}, builtInIds);
+		const providers: Record<string, CustomProviderDef> = {};
+		for (const id of existingKeys) {
+			if (probe.file.providers[id] !== undefined) providers[id] = probe.file.providers[id]!;
+		}
+		return Object.keys(providers).length === 0 ? undefined : { providers, builtInIds };
+	} catch {
+		return undefined;
+	}
+}
+
+async function manageCustomProviders(env: SetupEnv, io: SetupIO, signal: AbortSignal): Promise<void> {
+	const modelsPath = homePaths(env.home).models;
 	for (;;) {
-		const choice = await io.choose("models.json", [{ id: "reload", label: "I saved the file, reload it" }, { id: "back", label: "Back" }], "reload");
-		if (choice === "back") return;
-		const result = env.custom?.reload() ?? { ok: false as const, error: "custom providers are not available in this run" };
-		if (!result.ok) {
-			io.notify("error", result.error);
+		const summary = readCustomProvidersSummary(env);
+		if (summary === undefined) {
+			io.notify("info", `No custom providers configured in ${modelsPath}.`);
+			return;
+		}
+		const { providers, builtInIds } = summary;
+		const providerId = await io.choose("Manage custom provider", [
+			...Object.entries(providers).map(([id, def]) => ({
+				id,
+				label: `${def.name || id} (${def.models.length} model${def.models.length === 1 ? "" : "s"})`,
+				keywords: `${id} ${def.models.map((m) => m.id).join(" ")}`,
+			})),
+			{ id: BACK_TO_PROVIDERS, label: "← Back to providers", keywords: "back return" },
+		]);
+		if (providerId === BACK_TO_PROVIDERS) return;
+		const def = providers[providerId];
+		if (def === undefined) continue;
+
+		const action = await io.choose(`Custom provider: ${def.name || providerId}`, [
+			{ id: "test", label: "Test connection (/models)", keywords: "ping verify health test" },
+			{ id: "key", label: "Update API key", keywords: "secret token auth" },
+			{ id: "rm-model", label: "Remove a model", keywords: "delete model" },
+			{ id: "rm-provider", label: "Remove entire provider", keywords: "delete provider" },
+			{ id: BACK_TO_PROVIDERS, label: "← Back", keywords: "back" },
+		]);
+		if (action === BACK_TO_PROVIDERS) continue;
+
+		if (action === "test") {
+			const targetModelId =
+				def.models.length === 1
+					? def.models[0]!.id
+					: await io.choose(
+							"Test which model endpoint?",
+							def.models.map((m) => ({ id: m.id, label: m.id })),
+						);
+			const model = def.models.find((m) => m.id === targetModelId) ?? def.models[0]!;
+			const resolved = await env.models.getAuth(providerId).catch(() => undefined);
+			const credKey =
+				resolved !== undefined && typeof (resolved as { auth?: { apiKey?: unknown } }).auth?.apiKey === "string"
+					? (resolved as { auth: { apiKey: string } }).auth.apiKey
+					: "";
+			const tester = env.testCustomConnection ?? defaultTestCustomConnection;
+			const probeRes = await tester({ baseUrl: model.baseUrl, api: model.api, apiKey: credKey, modelId: model.id, signal });
+			if (probeRes.ok) io.notify("info", `${providerId}: ${probeRes.detail}`);
+			else io.notify("error", `${providerId}: connection check failed — ${probeRes.error}`);
 			continue;
 		}
-		recordIntegrity(env.home, ["models"]);
-		io.notify("info", result.ids.length === 0 ? `${path} lists no providers.` : `Loaded: ${result.ids.map((id) => `${id} (${apiKeyEnvName(id)})`).join(", ")}`);
-		return;
+
+		if (action === "key") {
+			const nextKey = (await io.secret(`New API key for ${providerId}`, signal)).trim();
+			if (!isValidCustomKey(nextKey)) {
+				io.notify("error", "API key must be 1 to 2048 printable non-whitespace characters.");
+				continue;
+			}
+			await env.store.modify(providerId, async () => ({ type: "api_key", key: nextKey }));
+			io.notify("info", `Updated API key for ${providerId}.`);
+			continue;
+		}
+
+		if (action === "rm-model") {
+			const modelId = await io.choose(
+				`Remove which model from ${providerId}?`,
+				[...def.models.map((m) => ({ id: m.id, label: m.id })), { id: BACK_TO_PROVIDERS, label: "← Cancel" }],
+			);
+			if (modelId === BACK_TO_PROVIDERS) continue;
+			const next = removeCustomModelConfig(readJsonFile(modelsPath), providerId, modelId, builtInIds);
+			if (next.removedProvider) await env.store.delete(providerId).catch(() => {});
+			const reloaded = saveAndReloadCustomModels(env, next.file);
+			if (!reloaded.ok) io.notify("error", reloaded.error);
+			else io.notify("info", next.removedProvider ? `Removed ${providerId}/${modelId} and empty provider ${providerId}.` : `Removed ${providerId}/${modelId}.`);
+			continue;
+		}
+
+		if (action === "rm-provider") {
+			if (!(await io.confirm(`Remove custom provider "${providerId}" and all ${def.models.length} model(s)?`, false))) continue;
+			const next = removeCustomProviderConfig(readJsonFile(modelsPath), providerId, builtInIds);
+			await env.store.delete(providerId).catch(() => {});
+			const reloaded = saveAndReloadCustomModels(env, next.file);
+			if (!reloaded.ok) io.notify("error", reloaded.error);
+			else io.notify("info", `Removed custom provider ${providerId}.`);
+		}
+	}
+}
+
+const fallbackCustomHandles = new WeakMap<object, CustomProviders>();
+
+function isMutableModels(models: Models): models is MutableModels {
+	const m = models as Partial<MutableModels>;
+	return typeof m.setProvider === "function" && typeof m.deleteProvider === "function";
+}
+
+function reloadCustomProviders(env: SetupEnv): ReturnType<CustomProviders["reload"]> {
+	if (env.custom !== undefined) return env.custom.reload();
+	if (isMutableModels(env.models)) {
+		let handle = fallbackCustomHandles.get(env.models);
+		if (handle === undefined) {
+			handle = customProviders(env.models, env.home);
+			fallbackCustomHandles.set(env.models, handle);
+		}
+		return handle.reload();
+	}
+	return { ok: false, error: "custom providers are not available in this run" };
+}
+
+function formatTokensShort(tokens: number): string {
+	if (tokens >= 1_000_000) {
+		const m = tokens / 1_000_000;
+		return Number.isInteger(m) ? `${m}M` : `${m.toFixed(1)}M`;
+	}
+	if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}k`;
+	return String(tokens);
+}
+
+function formatModelLabel(choice: ModelChoice, showProvider = false): string {
+	const name = choice.model.name ?? choice.model.id;
+	const slug = showProvider ? choice.ref : choice.model.id;
+	const base = name.toLowerCase() === slug.toLowerCase() ? slug : `${name} (${slug})`;
+	const thinkingTag = choice.model.reasoning ? " [thinking]" : "";
+	return `${base} · ${formatTokensShort(choice.model.contextWindow)}${thinkingTag}`;
+}
+
+const isValidCustomKey = (raw: string): boolean => raw.length > 0 && raw.length <= 2048 && !/[\s\u0000-\u001f\u007f]/u.test(raw);
+
+const THINKING_DESCRIPTIONS: Record<ThinkingLevel, string> = {
+	off: "off (disable reasoning tokens)",
+	minimal: "minimal (fastest reasoning)",
+	low: "low",
+	medium: "medium (balanced default)",
+	high: "high (deeper reasoning)",
+	xhigh: "xhigh (maximum standard reasoning)",
+	max: "max (extended budget)",
+};
+
+/**
+ * Guided custom provider setup (inspired by /model selection):
+ * sequentially asks API key -> base URL -> model slug -> thinking effort,
+ * auto-sets contextWindow & maxTokens, writes/merges models.json atomically,
+ * stores the API key in auth.json, and returns the selected ref + thinking effort.
+ */
+async function addCustomProvider(
+	env: SetupEnv,
+	io: SetupIO,
+	role: ModelRole,
+	signal: AbortSignal,
+): Promise<{ ref: string; thinking: ThinkingLevel } | undefined> {
+	const modelsPath = homePaths(env.home).models;
+
+	// 1. API key (allow blank for local/loopback or env-backed endpoints; re-prompt if remote without env)
+	let apiKey = "";
+	for (;;) {
+		const rawKey = (await io.secret("API key (leave blank for local server or env var)", signal)).trim();
+		if (rawKey === "" || isValidCustomKey(rawKey)) {
+			apiKey = rawKey;
+			break;
+		}
+		io.notify("error", "API key must not contain spaces or control characters. Try again.");
+	}
+
+	// 2. Base URL
+	let parsedUrl!: { baseUrl: string; api: CustomProviderDef["models"][number]["api"]; host: string; port: string };
+	for (;;) {
+		const rawUrl = await io.text(
+			"Base URL (https://api.example.com/v1 or http://localhost:11434/v1)",
+			signal,
+			"https://openrouter.ai/api/v1",
+		);
+		const checked = normalizeCustomBaseUrl(rawUrl);
+		if (checked.ok) {
+			parsedUrl = checked;
+			break;
+		}
+		io.notify("error", checked.error);
+	}
+
+	// Inspect existing models.json so sibling providers/models are preserved safely.
+	let existingRaw: unknown;
+	let existingLoadFailed = false;
+	try {
+		existingRaw = readJsonFile(modelsPath);
+	} catch (error) {
+		existingLoadFailed = true;
+		io.notify("warn", `Existing ${modelsPath} could not be parsed: ${error instanceof Error ? error.message : String(error)}`);
+	}
+	const rawProvidersObj =
+		typeof existingRaw === "object" && existingRaw !== null && !Array.isArray(existingRaw)
+			? (existingRaw as { providers?: unknown }).providers
+			: undefined;
+	const existingCustomKeys = new Set(
+		typeof rawProvidersObj === "object" && rawProvidersObj !== null && !Array.isArray(rawProvidersObj)
+			? Object.keys(rawProvidersObj)
+			: [],
+	);
+	const builtInIds = builtInIdsExcluding(env.models, existingCustomKeys);
+
+	let validatedExisting: unknown = existingRaw;
+	if (!existingLoadFailed && existingRaw !== undefined) {
+		try {
+			upsertCustomModelConfig(existingRaw, {
+				baseUrl: parsedUrl.baseUrl,
+				api: parsedUrl.api,
+				modelId: "__probe__",
+				reasoning: false,
+				contextWindow: 200_000,
+				maxTokens: 16_000,
+			}, builtInIds);
+		} catch (error) {
+			existingLoadFailed = true;
+			io.notify("warn", `Existing ${modelsPath} has validation errors: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+	if (existingLoadFailed) {
+		const replace = await io.confirm(`Existing ${modelsPath} is invalid. Replace it with a fresh generated file?`, false);
+		if (!replace) return undefined;
+		validatedExisting = undefined;
+	}
+
+	const probeExistingProviders =
+		typeof validatedExisting === "object" &&
+		validatedExisting !== null &&
+		!Array.isArray(validatedExisting) &&
+		typeof (validatedExisting as { providers?: unknown }).providers === "object" &&
+		(validatedExisting as { providers?: unknown }).providers !== null
+			? ((validatedExisting as { providers: Record<string, CustomProviderDef> }).providers)
+			: {};
+	const candidateProviderId = deriveCustomProviderId(parsedUrl.baseUrl, parsedUrl.api, probeExistingProviders, builtInIds);
+	const procEnv = env.env ?? process.env;
+	const hasAmbientEnv = typeof procEnv[apiKeyEnvName(candidateProviderId)] === "string" && procEnv[apiKeyEnvName(candidateProviderId)] !== "";
+	if (apiKey === "" && !isLoopbackHost(parsedUrl.host) && !(await hasAuth(env.models, candidateProviderId)) && !hasAmbientEnv) {
+		io.notify("info", `${parsedUrl.host} is a remote endpoint and has no stored credential or ${apiKeyEnvName(candidateProviderId)} set.`);
+		for (;;) {
+			const remoteKey = (await io.secret(`API key for ${parsedUrl.host}`, signal)).trim();
+			if (isValidCustomKey(remoteKey)) {
+				apiKey = remoteKey;
+				break;
+			}
+			io.notify("error", "Enter a valid non-empty API key (no spaces or control characters).");
+		}
+	}
+
+	// 3. Model slug name
+	let modelSlug = "";
+	for (;;) {
+		const rawSlug = (await io.text(
+			"Model slug name (e.g. deepseek-reasoner, anthropic/claude-sonnet-4-5, qwen3-coder)",
+			signal,
+			"deepseek-reasoner",
+		)).trim();
+		if (rawSlug !== "" && !/[\s\u0000-\u001f\u007f]/u.test(rawSlug)) {
+			modelSlug = rawSlug;
+			break;
+		}
+		io.notify("error", "Model slug is required and cannot contain whitespace.");
+	}
+
+	// 4. Thinking effort
+	const defaultThinking: ThinkingLevel = role === "compactor"
+		? "off"
+		: ((THINKING_LEVELS as readonly string[]).includes(env.existing.thinking ?? "")
+			? (env.existing.thinking as ThinkingLevel)
+			: "medium");
+	const thinking = (await io.choose(
+		`Thinking effort for ${modelSlug}`,
+		THINKING_LEVELS.map((level) => ({ id: level, label: THINKING_DESCRIPTIONS[level], keywords: level })),
+		defaultThinking,
+	)) as ThinkingLevel;
+
+	// Auto-set contextWindow & maxTokens from catalog / family heuristics / safe default.
+	const limits = inferCustomModelLimits(env.models, modelSlug, role);
+	const upserted = upsertCustomModelConfig(
+		validatedExisting,
+		{
+			baseUrl: parsedUrl.baseUrl,
+			api: parsedUrl.api,
+			modelId: modelSlug,
+			reasoning: thinking !== "off",
+			contextWindow: limits.contextWindow,
+			maxTokens: limits.maxTokens,
+			inputModalities: limits.input,
+		},
+		builtInIds,
+	);
+
+	const reloaded = saveAndReloadCustomModels(env, upserted.file);
+	if (!reloaded.ok) {
+		io.notify("error", reloaded.error);
+		return undefined;
+	}
+	for (const warning of reloaded.warnings ?? []) io.notify("warn", warning);
+
+	const keyToStore =
+		apiKey !== ""
+			? apiKey
+			: isLoopbackHost(parsedUrl.host) && !(await hasAuth(env.models, upserted.providerId))
+				? "local"
+				: "";
+	if (keyToStore !== "") {
+		await env.store.modify(upserted.providerId, async () => ({ type: "api_key", key: keyToStore }));
+	}
+
+	if (env.models.getModel(upserted.providerId, modelSlug) === undefined) {
+		io.notify("error", `Generated ${upserted.ref}, but it could not be loaded from ${modelsPath}.`);
+		return undefined;
+	}
+	if (!(await hasAuth(env.models, upserted.providerId))) {
+		io.notify("error", `Credential for ${upserted.providerId} did not resolve. Try again.`);
+		return undefined;
+	}
+
+	io.notify(
+		"info",
+		`Configured ${upserted.ref} in models.json (${parsedUrl.api}, context ${formatTokensShort(limits.contextWindow)}, max output ${formatTokensShort(limits.maxTokens)}, thinking ${thinking}).`,
+	);
+	return { ref: upserted.ref, thinking };
+}
+
+/** Let the user search/filter across every provider's models at once. */
+async function findModelAcrossProviders(
+	env: SetupEnv,
+	io: SetupIO,
+	role: ModelRole,
+	signal: AbortSignal,
+): Promise<string | undefined> {
+	const providers = providerChoices(env.models);
+	const readyMap = await readyProviderMap(env.models, providers.map((p) => p.id));
+
+	const items: Array<{ choice: ModelChoice; provider: ProviderChoice; ready: boolean }> = [];
+	for (const provider of providers) {
+		const ready = readyMap.get(provider.id) ?? false;
+		for (const choice of modelChoices(env.models, provider.id, role)) {
+			items.push({ choice, provider, ready });
+		}
+	}
+	items.sort((a, b) => {
+		const rank = (x: typeof a): number => (!x.choice.check.ok ? 2 : x.ready ? 0 : 1);
+		const dRank = rank(a) - rank(b);
+		if (dRank !== 0) return dRank;
+		return a.choice.ref.localeCompare(b.choice.ref);
+	});
+
+	const options: Option[] = items.map((item) => ({
+		id: item.choice.ref,
+		label: `${formatModelLabel(item.choice, true)}${item.ready ? " [ready]" : ""}`,
+		keywords: `${item.provider.id} ${item.provider.name} ${item.choice.ref}`,
+		...(item.choice.check.ok ? {} : { disabled: item.choice.check.reason }),
+	}));
+	options.push({ id: BACK_TO_PROVIDERS, label: "← Back to providers", keywords: "back return" });
+
+	for (;;) {
+		const picked = await io.choose("Find a model (type name, slug, or provider)", options);
+		if (picked === BACK_TO_PROVIDERS) return undefined;
+		const hit = items.find((item) => item.choice.ref === picked);
+		if (hit === undefined || !hit.choice.check.ok) {
+			io.notify("error", hit?.choice.check.reason ?? "That model cannot be used.");
+			continue;
+		}
+		if (!(await hasAuth(env.models, hit.provider.id))) {
+			let method = hit.provider.methods[0]!;
+			if (hit.provider.methods.length > 1) {
+				const pickedMethod = await io.choose(
+					`How do you want to sign in to ${hit.provider.name}?`,
+					hit.provider.methods.map((m) => ({ id: m.type, label: m.label })),
+				);
+				method = hit.provider.methods.find((m) => m.type === pickedMethod) ?? method;
+			}
+			const entry: Entry = { id: `${hit.provider.id}|${method.type}`, label: method.label, provider: hit.provider, method };
+			if (!(await signIn(env, io, entry, signal))) continue;
+		}
+		return hit.choice.ref;
 	}
 }
 
@@ -216,25 +675,50 @@ export async function signIn(env: Pick<SetupEnv, "models" | "store" | "deviceId"
  * Pick a provider and model, signing in when the provider does not already resolve. Returns the model ref.
  * `keep` offers the current value on a re-run. `skipLabel` renames the skip option, for callers where it means a reset.
  */
-export async function pickModel(env: SetupEnv, io: SetupIO, role: ModelRole, title: string, keep: string | undefined, allowSkip: boolean, signal: AbortSignal, skipLabel = "Skip"): Promise<string | "skip" | "keep"> {
+export async function pickModel(
+	env: SetupEnv,
+	io: SetupIO,
+	role: ModelRole,
+	title: string,
+	keep: string | undefined,
+	allowSkip: boolean,
+	signal: AbortSignal,
+	skipLabel = "Skip",
+	onCustomThinking?: (thinking: ThinkingLevel) => void,
+): Promise<string | "skip" | "keep"> {
 	for (;;) {
 		const entries = entriesFor(env.models);
 		const options: Option[] = [];
 		if (keep !== undefined) options.push({ id: "keep", label: `Keep ${keep}` });
 		if (allowSkip) options.push({ id: "skip", label: skipLabel });
-		const ready = new Set<string>();
-		for (const entry of entries) {
-			const resolved = await hasAuth(env.models, entry.provider.id);
-			if (resolved) ready.add(entry.provider.id);
-			options.push({ id: entry.id, label: `${entry.label}${resolved ? " [ready]" : ""}` });
+		options.push({ id: FIND_ALL_MODELS, label: "Find a model across all providers...", keywords: "search find filter model all" });
+		options.push({ id: MODELS_JSON, label: "Add a custom provider (generate models.json)", keywords: "custom provider models.json openai compatible local ollama openrouter" });
+		if (readCustomProvidersSummary(env) !== undefined) {
+			options.push({ id: MANAGE_CUSTOM, label: "Manage custom providers (test / edit / remove)", keywords: "custom manage test remove delete key" });
 		}
-		options.push({ id: MODELS_JSON, label: "Add a custom provider (create models.json)" });
+		const readyMap = await readyProviderMap(env.models, entries.map((e) => e.provider.id));
+		for (const entry of entries) {
+			options.push({ id: entry.id, label: `${entry.label}${readyMap.get(entry.provider.id) ? " [ready]" : ""}`, keywords: entry.provider.id });
+		}
 		const defaultId = keep === undefined ? undefined : "keep";
 		const picked = await io.choose(title, options, defaultId);
 		if (picked === "keep") return "keep";
 		if (picked === "skip") return "skip";
+		if (picked === FIND_ALL_MODELS) {
+			const found = await findModelAcrossProviders(env, io, role, signal);
+			if (found !== undefined) return found;
+			continue;
+		}
+		if (picked === MANAGE_CUSTOM) {
+			await manageCustomProviders(env, io, signal);
+			continue;
+		}
 		if (picked === MODELS_JSON) {
-			await addCustomProvider(env, io);
+			const created = await addCustomProvider(env, io, role, signal);
+			if (created !== undefined) {
+				onCustomThinking?.(created.thinking);
+				return created.ref;
+			}
 			continue;
 		}
 		const entry = entries.find((candidate) => candidate.id === picked)!;
@@ -246,10 +730,19 @@ export async function pickModel(env: SetupEnv, io: SetupIO, role: ModelRole, tit
 			io.notify("error", `${entry.provider.name} lists no models.`);
 			continue;
 		}
-		const modelOptions: Option[] = choices.map((choice) => ({ id: choice.ref, label: choice.model.name ?? choice.ref, ...(choice.check.ok ? {} : { disabled: choice.check.reason }) }));
+		const modelOptions: Option[] = [
+			...choices.map((choice) => ({
+				id: choice.ref,
+				label: formatModelLabel(choice, false),
+				keywords: `${choice.ref} ${choice.model.id}`,
+				...(choice.check.ok ? {} : { disabled: choice.check.reason }),
+			})),
+			{ id: BACK_TO_PROVIDERS, label: "← Back to providers", keywords: "back return" },
+		];
 		const firstOk = choices.find((choice) => choice.check.ok)?.ref;
 		for (;;) {
 			const model = await io.choose(`Model for ${entry.provider.name}`, modelOptions, firstOk);
+			if (model === BACK_TO_PROVIDERS) break;
 			const chosen = choices.find((choice) => choice.ref === model);
 			if (chosen !== undefined && chosen.check.ok) return chosen.ref;
 			io.notify("error", chosen?.check.reason ?? "That model cannot be used.");
@@ -313,8 +806,11 @@ export async function runLogin(env: SetupEnv, plain: SetupIO, signal: AbortSigna
 	const providers = providerChoices(env.models);
 	let target = options.target;
 	if (target === undefined) {
-		const choices: Option[] = [];
-		for (const provider of providers) choices.push({ id: provider.id, label: `${provider.name}${(await hasAuth(env.models, provider.id)) ? " [ready]" : ""}` });
+		const readyMap = await readyProviderMap(env.models, providers.map((p) => p.id));
+		const choices: Option[] = providers.map((provider) => ({
+			id: provider.id,
+			label: `${provider.name}${readyMap.get(provider.id) ? " [ready]" : ""}`,
+		}));
 		for (const name of ["tinyfish", "exa"] as const) choices.push({ id: `web-${name}`, label: `${SEARCH_KEYS[name].label} web search key${hasSearchKey(env, name) ? " [ready]" : ""}` });
 		target = await io.choose("Sign in to", choices);
 	}
@@ -350,8 +846,11 @@ export async function runSetup(env: SetupEnv, io: SetupIO, signal: AbortSignal =
 
 		// Step 2: compactor
 		let compactor: Settings["compactor"] | undefined;
+		let compactorThinking: ThinkingLevel | undefined;
 		const existingCompactor = env.existing.compactor?.model;
-		const compactorPick = await pickModel(env, io, "compactor", "Compactor model (summarizes old chat in the background)", existingCompactor, true, signal);
+		const compactorPick = await pickModel(env, io, "compactor", "Compactor model (summarizes old chat in the background)", existingCompactor, true, signal, "Skip", (t) => {
+			compactorThinking = t;
+		});
 		if (compactorPick === "keep") compactor = undefined;
 		else if (compactorPick === "skip") {
 			io.notify("warn", "compactor: not configured");
@@ -360,12 +859,17 @@ export async function runSetup(env: SetupEnv, io: SetupIO, signal: AbortSignal =
 			const host = resolveBaseHost(env.models, compactorPick);
 			let allow = false;
 			if (host !== undefined && !isLoopbackHost(host)) allow = await io.confirm(`The compactor will send chat text to ${host}. Allow it?`, false);
-			compactor = allow || (host !== undefined && isLoopbackHost(host)) ? { enabled: true, model: compactorPick, allowThirdParty: allow } : undefined;
+			compactor = allow || (host !== undefined && isLoopbackHost(host))
+				? { enabled: true, model: compactorPick, allowThirdParty: allow, ...(compactorThinking === undefined ? {} : { thinking: compactorThinking }) }
+				: undefined;
 			if (compactor === undefined) io.notify("warn", existingCompactor === undefined ? "compactor: not configured" : `compactor: kept ${existingCompactor}`);
 		}
 
 		// Step 3: main
-		const mainPick = await pickModel(env, io, "main", "Main model", env.existing.main, false, signal);
+		let mainThinking: ThinkingLevel | undefined;
+		const mainPick = await pickModel(env, io, "main", "Main model", env.existing.main, false, signal, "Skip", (t) => {
+			mainThinking = t;
+		});
 		const main = mainPick === "keep" ? env.existing.main! : (mainPick as string);
 
 		// Step 4: optional values (Enter accepts the default)
@@ -381,11 +885,17 @@ export async function runSetup(env: SetupEnv, io: SetupIO, signal: AbortSignal =
 		fsm = transitionSetupWizard(fsm, { type: "ready_to_confirm" }).state;
 
 		// Step 6: summary and one atomic write
-		const patch: Settings = { main, tui: { thinkingSteps: stepsPick } };
+		const patch: Settings = { main, ...(mainThinking === undefined ? {} : { thinking: mainThinking }), tui: { thinkingSteps: stepsPick } };
 		if (webProvider !== undefined) patch.web = { enabled: true, search: { provider: webProvider } };
 		if (compactor !== undefined) patch.compactor = compactor;
 		if (conclaveDefault !== main) patch.conclave = { defaultModel: conclaveDefault };
-		const lines = [`main: ${main}`, `compactor: ${compactor?.model ?? env.existing.compactor?.model ?? "not configured"}`, `conclave default: ${conclaveDefault}`, `thinking display: ${stepsPick}`, ...(webProvider === undefined ? [] : [`web search: ${webProvider}`])];
+		const lines = [
+			`main: ${main}${mainThinking === undefined ? "" : ` (thinking: ${mainThinking})`}`,
+			`compactor: ${compactor?.model ?? env.existing.compactor?.model ?? "not configured"}${compactor?.thinking === undefined ? "" : ` (thinking: ${compactor.thinking})`}`,
+			`conclave default: ${conclaveDefault}`,
+			`thinking display: ${stepsPick}`,
+			...(webProvider === undefined ? [] : [`web search: ${webProvider}`]),
+		];
 		io.notify("info", lines.join("\n"));
 		const approved = await io.confirm("Write these settings?", true);
 		const confirmRes = transitionSetupWizard(fsm, { type: "confirm", approved });

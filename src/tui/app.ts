@@ -26,7 +26,8 @@ import {
 	type ChatSearchState,
 } from "../state/chat-search-fsm.ts";
 import { activeUiOwner } from "../state/input-fsm.ts";
-import { activateTuiTheme, getTheme, isValidThemeId, loadAppearance, saveAppearance, THEME_IDS } from "./appearance.ts";
+import { activateTuiTheme, getTheme, isValidThemeId, isValidTuiBg, loadAppearance, normalizeTuiBg, resolveTuiSurface, saveAppearance, THEME_IDS, TUI_BG_PRESETS } from "./appearance.ts";
+import { backspaceAt, clampCursor, deleteForwardAt, deleteWordBefore, graphemeLength, insertAt, moveCursor, renderInputWindow } from "./editor.ts";
 import { messageFrameRows } from "./highlight.ts";
 import { route, type Keys, type Owner } from "./keys.ts";
 import { ConclavePane, formatDuration, paneLines, paneVisible, pill, rightPanelLines, seatsOf, SIDE_BY_SIDE_MIN_COLUMNS, textOf, toolCallParts, toolCallText, usePane, type PillState } from "./pane.ts";
@@ -34,9 +35,11 @@ import { panelLines, SessionPanel, type PanelData } from "./panel.ts";
 import { buildPicker, PICKER_MAX_ROWS } from "./picker.ts";
 import { rowsOf } from "./sanitize.ts";
 import { applyOverlay, buildFrame, createSetupDriver, type SetupDriver } from "./setup.ts";
-import { getActiveThemeVersion, onThemeChange, THEME } from "./theme.ts";
+import { applyTuiSurface, getActiveThemeVersion, onThemeChange, THEME } from "./theme.ts";
 import { allocate, chatIndicator, chatWindow, clip, dropLast, spanLine, spanRow, spansOf, tail, wrap, type FrameLine, type Span } from "./viewport.ts";
-import { runLogin, SetupCancelled, type SetupIO } from "../setup.ts";
+import { pickModel, runLogin, runSetup, SetupCancelled, type SetupIO, type ThinkingLevel } from "../setup.ts";
+import { formatDoctorReport, runDoctor } from "../doctor.ts";
+import { runUpdate, scheduleUpdateCheck } from "../update.ts";
 import { modelChoices, providerChoices, resolveModel } from "../models.ts";
 import { redactSensitive } from "../redact.ts";
 import { checkPath } from "../guard.ts";
@@ -850,6 +853,59 @@ async function undoCommand(rt: Runtime, ask: (question: string) => Promise<boole
 
 const EMPTY_STR_ARRAY: string[] = [];
 
+/** Built-in slash command and keyboard shortcut reference shown by `/help`. */
+export function helpText(topic?: string, skills: readonly { name: string; description: string }[] = []): string {
+	const clean = topic?.trim().replace(/^\//u, "").toLowerCase();
+	if (clean !== undefined && clean !== "") {
+		const cmd = COMMANDS.find((c) => c.name === clean);
+		if (cmd !== undefined) {
+			return `/${cmd.name}${cmd.args === undefined ? "" : ` ${cmd.args}`} — ${cmd.description}`;
+		}
+		const sk = skills.find((s) => s.name.toLowerCase() === clean);
+		if (sk !== undefined) return `/${sk.name} — ${sk.description} [skill]`;
+		return `unknown help topic "${topic}"; type /help for all commands and keys.`;
+	}
+	const lines = [
+		"piroboros commands:",
+		...COMMANDS.map((c) => `  /${c.name}${c.args === undefined ? "" : ` ${c.args}`}  — ${c.description}`),
+		"",
+		"keys:",
+		"  Enter send  |  Shift+Enter / Alt+Enter / Ctrl+J newline",
+		"  ←/→/Home/End (or Ctrl+A/E) move cursor  |  Ctrl+W del word  |  Ctrl+U clear  |  Ctrl+D del char",
+		"  ↑/↓ history  |  PgUp/PgDn scroll chat (PgUp at top loads older)  |  Ctrl+F search",
+		"  Ctrl+T cycle thinking effort  |  Alt+T cycle thinking display  |  Esc stop turn  |  Ctrl+C x2 exit",
+	];
+	return lines.join("\n");
+}
+
+function applyMainModelChange(
+	rt: Runtime,
+	ref: string,
+	customThinking: ThinkingLevel | undefined,
+	ask?: (question: string) => Promise<boolean>,
+): string | Promise<string> {
+	const checked = rt.checkMain(ref);
+	if (!checked.ok) return `model not changed: ${checked.error}`;
+	const patch = customThinking === undefined ? { main: ref } : { main: ref, thinking: customThinking };
+	const write = (): string => {
+		const result = rt.updateSettings({ set: patch });
+		if (!result.ok) return `model not changed: ${result.error}`;
+		rt.loop.wake();
+		return customThinking === undefined
+			? `main model set to ${ref}; it applies at the next turn`
+			: `main model set to ${ref} (thinking: ${customThinking}); it applies at the next turn`;
+	};
+	let lines: string[] = [];
+	try {
+		lines = securityChanges(rt.stored(), { set: patch });
+	} catch (err) {
+		return `model not changed: ${err instanceof Error ? err.message : String(err)}`;
+	}
+	if (lines.length === 0) return write();
+	if (ask === undefined) return "model not changed: this change needs a confirmation, which only the chat screen can ask";
+	return ask(`${lines.join("\n")}\n${SECURITY_CONFIRM}`).then((yes) => (yes ? write() : "model not changed"));
+}
+
 /** Slash commands handled in the UI. Returns the reply text, or undefined when the text is chat for the model. */
 export function runCommand(rt: Runtime, text: string, ask?: (question: string) => Promise<boolean>, flow?: Flow): string | Promise<string> | undefined {
 	if (!text.startsWith("/")) return undefined;
@@ -866,24 +922,97 @@ export function runCommand(rt: Runtime, text: string, ask?: (question: string) =
 		name = parts[0] ?? "";
 		rest = parts.slice(1);
 	}
+	if (name === "help") {
+		return helpText(rest[0], skillsState.skills);
+	}
 	if (name === "model") {
 		const ref = rest[0];
-		if (ref === undefined) return `main model: ${rt.settings().main ?? "not set"}`;
-		const checked = rt.checkMain(ref);
-		if (!checked.ok) return `model not changed: ${checked.error}`;
-		const write = (): string => {
-			const result = rt.setMain(ref);
-			return result.ok ? `main model set to ${ref}; it applies at the next turn` : `model not changed: ${result.error}`;
-		};
-		let lines: string[] = [];
-		try {
-			lines = securityChanges(rt.stored(), { set: { main: ref } });
-		} catch (err) {
-			return `model not changed: ${err instanceof Error ? err.message : String(err)}`;
+		if (ref === undefined) {
+			if (flow === undefined) return `main model: ${rt.settings().main ?? "not set"}`;
+			return settled(
+				flow(async (io, signal) => {
+					let customThinking: ThinkingLevel | undefined;
+					const picked = await pickModel(
+						rt.setupEnv(),
+						io,
+						"main",
+						"Main model",
+						rt.settings().main,
+						false,
+						signal,
+						"Skip",
+						(t) => {
+							customThinking = t;
+						},
+					);
+					if (picked === "keep" || picked === "skip") return "main model unchanged";
+					const reply = applyMainModelChange(rt, picked, customThinking, ask);
+					return typeof reply === "string" ? reply : await reply;
+				}),
+				"main model unchanged",
+			);
 		}
-		if (lines.length === 0) return write();
-		if (ask === undefined) return "model not changed: this change needs a confirmation, which only the chat screen can ask";
-		return ask(`${lines.join("\n")}\n${SECURITY_CONFIRM}`).then((yes) => (yes ? write() : "model not changed"));
+		return applyMainModelChange(rt, ref, undefined, ask);
+	}
+	if (name === "setup") {
+		if (flow === undefined) return NEEDS_CHAT(name);
+		return settled(
+			flow(async (io, signal) => {
+				const res = await runSetup(rt.setupEnv(), io, signal);
+				if (res.status === "cancelled") return "setup cancelled; no settings were written";
+				const reloaded = await rt.reload();
+				return reloaded.ok
+					? `setup complete (main: ${res.settings.main ?? "unchanged"})`
+					: `setup saved (${reloaded.error})`;
+			}),
+			"setup cancelled",
+		);
+	}
+	if (name === "thinking") {
+		const arg = rest[0]?.toLowerCase();
+		const current = rt.settings().thinking ?? "medium";
+		if (arg === undefined) {
+			if (flow === undefined) return `thinking: ${current} (choices: ${THINKING_LEVELS.join(", ")})`;
+			return settled(
+				flow(async (io) => {
+					const picked = await io.choose(
+						`Thinking effort (current: ${current})`,
+						THINKING_LEVELS.map((lvl) => ({ id: lvl, label: lvl === current ? `${lvl} (current)` : lvl, keywords: lvl })),
+						current,
+					);
+					const res = rt.updateSettings({ set: { thinking: picked } });
+					return res.ok ? `thinking set to ${picked}; it applies at the next turn` : `thinking not changed: ${res.error}`;
+				}),
+				"thinking unchanged",
+			);
+		}
+		if (!(THINKING_LEVELS as readonly string[]).includes(arg)) {
+			return `unknown thinking level "${rest[0]}"; choose one of: ${THINKING_LEVELS.join(", ")}`;
+		}
+		const res = rt.updateSettings({ set: { thinking: arg } });
+		return res.ok ? `thinking set to ${arg}; it applies at the next turn` : `thinking not changed: ${res.error}`;
+	}
+	if (name === "doctor") {
+		return runDoctor({
+			home: rt.guard.config().home,
+			models: rt.models,
+			settings: rt.settings(),
+		}).then(formatDoctorReport);
+	}
+	if (name === "update") {
+		let outBuf = "";
+		let errBuf = "";
+		return runUpdate(
+			{ check: true },
+			{
+				isTTY: false,
+				out: (chunk) => { outBuf += chunk; },
+				err: (chunk) => { errBuf += chunk; },
+			},
+		).then((code) => {
+			const msg = `${outBuf}${errBuf}`.trim();
+			return msg !== "" ? msg : code === 0 ? "piroboros is up to date" : "update check failed";
+		});
 	}
 	if (name === "login") {
 		if (flow === undefined) return NEEDS_CHAT(name);
@@ -942,51 +1071,90 @@ export function runCommand(rt: Runtime, text: string, ask?: (question: string) =
 		if (!isValidThemeId(target)) {
 			return `unknown theme "${rest[0]}"; choose one of: ${THEME_IDS.join(", ")}`;
 		}
-		saveAppearance(home, { ...current, theme: target });
+		const saved = saveAppearance(home, { ...current, theme: target });
 		const next = activateTuiTheme(target);
+		applyTuiSurface(process.env, Boolean(process.stdout.isTTY), resolveTuiSurface(saved));
 		return `theme set to ${next.name} (${next.id})`;
 	}
+	if (name === "bg") {
+		const home = rt.guard.config().home;
+		const applyChoice = (rawChoice: string): string => {
+			if (!isValidTuiBg(rawChoice)) {
+				return `unknown TUI background "${rawChoice}"; use one of: ${TUI_BG_PRESETS.map((p) => p.id).join(", ")} or #rrggbb`;
+			}
+			const current = loadAppearance(home);
+			const nextBg = normalizeTuiBg(rawChoice);
+			const nextApp = saveAppearance(home, {
+				...current,
+				background: {
+					opacity: current.background.opacity,
+					blur: current.background.blur,
+					paneOpacity: current.background.paneOpacity,
+					fit: current.background.fit,
+					...(nextBg === undefined ? {} : { tuiBg: nextBg }),
+				},
+			});
+			applyTuiSurface(process.env, Boolean(process.stdout.isTTY), resolveTuiSurface(nextApp));
+			return nextBg === undefined
+				? `TUI background: following active theme (${getTheme(nextApp.theme).name})`
+				: nextBg === "terminal"
+					? "TUI background: native terminal default"
+					: `TUI background set to ${nextBg}`;
+		};
+		const arg = rest[0];
+		if (arg !== undefined) return applyChoice(arg);
+		if (flow === undefined) {
+			const cur = loadAppearance(home).background.tuiBg ?? "theme";
+			return `TUI background: ${cur} (presets: ${TUI_BG_PRESETS.map((p) => p.id).join(", ")}, or #rrggbb)`;
+		}
+		return settled(
+			flow(async (io, signal) => {
+				const current = loadAppearance(home).background.tuiBg ?? "theme";
+				const picked = await io.choose(
+					`TUI background surface (current: ${current})`,
+					[
+						...TUI_BG_PRESETS.map((p) => ({
+							id: p.id,
+							label: `${p.name}${p.hex ? ` (${p.hex})` : ""} — ${p.description}`,
+							keywords: `${p.id} ${p.hex ?? ""}`,
+						})),
+						{ id: "custom-hex", label: "Custom hex color (#rrggbb)", keywords: "hex color custom" },
+					],
+					TUI_BG_PRESETS.some((p) => p.id === current) ? current : "custom-hex",
+				);
+				if (picked !== "custom-hex") return applyChoice(picked);
+				for (;;) {
+					const hex = (await io.text("Hex background color (#rrggbb)", signal, "#121214", current.startsWith("#") ? current : "")).trim();
+					if (/^#[0-9a-f]{6}$/iu.test(hex)) return applyChoice(hex);
+					io.notify("error", "Enter a 6-digit hex color such as #121214 or #0B1220.");
+				}
+			}),
+			"TUI background unchanged",
+		);
+	}
 	if (name === "codemode") {
-		const sub = rest[0]?.toLowerCase();
-		if (sub === undefined || sub === "status") {
-			const st = rt.codemode.status();
-			return `codemode: ${st.enabled ? "on" : "off"} (Piroboros Worker+VM sandbox, ${st.toolCount} tools, timeout ${Math.round(st.timeoutMs / 1000)}s, mem ${st.memoryLimitMb} MB, max calls ${st.maxToolCalls})`;
-		}
+		const sub = rest[0]?.toLowerCase() ?? "status";
+		const st = rt.codemode.status();
+		if (sub === "status") return `codemode: ${st.enabled ? "on" : "off"} (Piroboros Worker+VM sandbox, ${st.toolCount} tools, timeout ${Math.round(st.timeoutMs / 1000)}s, mem ${st.memoryLimitMb} MB, max calls ${st.maxToolCalls})`;
 		if (sub === "on" || sub === "off") {
-			const enabled = sub === "on";
-			const res = rt.updateSettings({ set: { codemode: { enabled } } });
+			const res = rt.updateSettings({ set: { codemode: { enabled: sub === "on" } } });
 			if (!res.ok) return `codemode not changed: ${res.error}`;
-			const st = rt.codemode.status();
-			return `codemode ${st.enabled ? "enabled" : "disabled"} (${st.toolCount} tools available in sandbox)`;
+			const next = rt.codemode.status();
+			return `codemode ${next.enabled ? "enabled" : "disabled"} (${next.toolCount} tools available in sandbox)`;
 		}
-		if (sub === "tools") {
-			const st = rt.codemode.status();
-			const lines = st.tools.map((t) => `  tools.${t.jsName}${t.name !== t.jsName ? ` (${t.name})` : ""}: ${t.description.split("\n")[0] ?? ""}`);
-			return `codemode tools (${st.toolCount}):\n${lines.join("\n")}`;
-		}
+		if (sub === "tools") return `codemode tools (${st.toolCount}):\n${st.tools.map((t) => `  tools.${t.jsName}${t.name !== t.jsName ? ` (${t.name})` : ""}: ${t.description.split("\n")[0] ?? ""}`).join("\n")}`;
 		if (sub === "eval") {
-			if (!rt.codemode.status().enabled) {
-				return "codemode is disabled (use /codemode on to enable it).";
-			}
-			const match = /^\/codemode\s+eval\s+([\s\S]+)$/iu.exec(text);
-			if (!match || match[1]!.trim() === "") {
-				return "usage: /codemode eval <js code>";
-			}
-			return rt.codemode.evalDirect(match[1]!).then((result) => {
-				const parts: string[] = [];
-				for (const item of result.output) {
-					if (item.type === "text") parts.push(item.text);
-					else parts.push(`[image ${item.mimeType}]`);
+			if (!st.enabled) return "codemode is disabled (use /codemode on to enable it).";
+			const m = /^\/codemode\s+eval\s+([\s\S]+)$/iu.exec(text);
+			if (!m || m[1]!.trim() === "") return "usage: /codemode eval <js code>";
+			return rt.codemode.evalDirect(m[1]!).then((r) => {
+				const parts = r.output.map((it) => (it.type === "text" ? it.text : `[image ${it.mimeType}]`));
+				if (r.ok) {
+					if (r.value !== undefined) parts.push(`=> ${typeof r.value === "string" ? r.value : JSON.stringify(r.value)}`);
+					return `codemode eval ok (${r.durationMs} ms, ${r.calls.length} calls):\n${parts.join("\n") || "(no output)"}`;
 				}
-				if (result.ok) {
-					if (result.value !== undefined) {
-						parts.push(`=> ${typeof result.value === "string" ? result.value : JSON.stringify(result.value)}`);
-					}
-					const body = parts.length > 0 ? parts.join("\n") : "(no output)";
-					return `codemode eval ok (${result.durationMs} ms, ${result.calls.length} calls):\n${body}`;
-				}
-				const errLine = `codemode eval ${result.error.kind} error (${result.durationMs} ms): ${result.error.message}`;
-				return parts.length > 0 ? `${parts.join("\n")}\n${errLine}` : errLine;
+				const err = `codemode eval ${r.error.kind} error (${r.durationMs} ms): ${r.error.message}`;
+				return parts.length > 0 ? `${parts.join("\n")}\n${err}` : err;
 			});
 		}
 		return "usage: /codemode [on | off | status | tools | eval <code>]";
@@ -995,77 +1163,49 @@ export function runCommand(rt: Runtime, text: string, ask?: (question: string) =
 		const project = process.cwd();
 		const sub = rest[0]?.toLowerCase() ?? "status";
 		const argRest = text.replace(/^\/layer\s+\S+\s*/iu, "").trim();
-		const run = async (): Promise<string> => {
+		const fmtBr = (b: { active: boolean; name: string; head: number | null }) => `${b.active ? "*" : " "}${b.name}${b.head === null ? " (empty)" : ` (#${b.head})`}`;
+		return (async (): Promise<string> => {
 			try {
 				if (sub === "status") {
 					const st = await rt.layers.status(project, 5);
-					const brList = st.branches.map((b) => `${b.active ? "*" : " "}${b.name}${b.head === null ? " (empty)" : ` (#${b.head})`}`).join("  ");
-					const dirtyLine =
-						st.headId === null
-							? `no checkpoints yet (${st.trackedFiles} tracked files — run /layer save)`
-							: st.dirty.length === 0
-								? `working tree clean (${st.trackedFiles} tracked files)`
-								: `${st.dirty.length} unsaved change${st.dirty.length === 1 ? "" : "s"}: ${st.dirty.slice(0, 10).map((d) => `${d.kind === "added" ? "+" : d.kind === "deleted" ? "-" : "~"}${d.path}`).join(", ")}${st.dirty.length > 10 ? ` (+${st.dirty.length - 10} more)` : ""}`;
-					const lines = [
-						`layer branch: ${st.branch}${st.headId === null ? "" : ` (#${st.headId})`} · ${st.totalCommits} checkpoint${st.totalCommits === 1 ? "" : "s"} · ${st.casObjects} deduplicated CAS objects`,
-						`branches: ${brList}`,
-						dirtyLine,
-					];
-					if (st.workspace !== undefined) {
-						lines.push(`conclave workspace #${st.workspace.id}: ${st.workspace.state} (${st.workspace.changedCount} changed${st.workspace.holdLabel ? ` — ${st.workspace.holdLabel}` : ""})`);
-					}
-					return lines.join("\n");
+					const dirty = st.headId === null ? `no checkpoints yet (${st.trackedFiles} tracked files — run /layer save)` : st.dirty.length === 0 ? `working tree clean (${st.trackedFiles} tracked files)` : `${st.dirty.length} unsaved change${st.dirty.length === 1 ? "" : "s"}: ${st.dirty.slice(0, 10).map((d) => `${d.kind === "added" ? "+" : d.kind === "deleted" ? "-" : "~"}${d.path}`).join(", ")}${st.dirty.length > 10 ? ` (+${st.dirty.length - 10} more)` : ""}`;
+					const out = [`layer branch: ${st.branch}${st.headId === null ? "" : ` (#${st.headId})`} · ${st.totalCommits} checkpoint${st.totalCommits === 1 ? "" : "s"} · ${st.casObjects} deduplicated CAS objects`, `branches: ${st.branches.map(fmtBr).join("  ")}`, dirty];
+					if (st.workspace) out.push(`conclave workspace #${st.workspace.id}: ${st.workspace.state} (${st.workspace.changedCount} changed${st.workspace.holdLabel ? ` — ${st.workspace.holdLabel}` : ""})`);
+					return out.join("\n");
 				}
 				if (sub === "save" || sub === "commit" || sub === "checkpoint") {
-					const res = await rt.layers.checkpoint(project, argRest);
-					if (!res.created || !res.commit) return `layer: nothing changed on "${res.branch}" since latest checkpoint`;
-					return `layer saved #${res.commit.id} on ${res.branch} (${res.changed} file${res.changed === 1 ? "" : "s"}): ${res.commit.note}`;
+					const r = await rt.layers.checkpoint(project, argRest);
+					return !r.created || !r.commit ? `layer: nothing changed on "${r.branch}" since latest checkpoint` : `layer saved #${r.commit.id} on ${r.branch} (${r.changed} file${r.changed === 1 ? "" : "s"}): ${r.commit.note}`;
 				}
 				if (sub === "log") {
-					const limit = rest[1] && /^\d+$/u.test(rest[1]) ? Math.min(50, Math.max(1, Number(rest[1]))) : 12;
-					const st = await rt.layers.status(project, limit);
+					const lim = rest[1] && /^\d+$/u.test(rest[1]) ? Math.min(50, Math.max(1, Number(rest[1]))) : 12;
+					const st = await rt.layers.status(project, lim);
 					if (st.commits.length === 0) return `layer log (${st.branch}): no checkpoints yet — run /layer save [note]`;
-					const rows = st.commits.map((c) => {
-						const t = new Date(c.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
-						return `  #${c.id} [${c.kind}] ${t} (${c.changed}f) ${c.note}${c.isHead ? "  <- HEAD" : ""}`;
-					});
-					return `layer log (${st.branch}):\n${rows.join("\n")}`;
+					return `layer log (${st.branch}):\n${st.commits.map((c) => `  #${c.id} [${c.kind}] ${new Date(c.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })} (${c.changed}f) ${c.note}${c.isHead ? "  <- HEAD" : ""}`).join("\n")}`;
 				}
 				if (sub === "diff") {
-					const ref = rest[1] ?? "HEAD";
-					const d = await rt.layers.diff(project, ref);
+					const d = await rt.layers.diff(project, rest[1] ?? "HEAD");
 					if (d.files.length === 0) return `layer diff (${d.refLabel} #${d.commitId}): working tree clean`;
-					const blocks = d.files.slice(0, 8).map((f) => {
-						const tag = f.kind === "added" ? "+" : f.kind === "deleted" ? "-" : "~";
-						const previewLines = f.patch.split("\n").slice(0, 14).join("\n");
-						return `${tag} ${f.path} (+${f.additions}/-${f.deletions})\n${previewLines}`;
-					});
+					const blocks = d.files.slice(0, 8).map((f) => `${f.kind === "added" ? "+" : f.kind === "deleted" ? "-" : "~"} ${f.path} (+${f.additions}/-${f.deletions})\n${f.patch.split("\n").slice(0, 14).join("\n")}`);
 					if (d.files.length > 8) blocks.push(`... and ${d.files.length - 8} more files`);
 					return `layer diff vs ${d.refLabel} (#${d.commitId}): ${d.files.length} file${d.files.length === 1 ? "" : "s"}\n${blocks.join("\n")}`;
 				}
 				if (sub === "branch") {
-					if (!rest[1]) {
-						const st = await rt.layers.status(project, 1);
-						return `layer branches:\n${st.branches.map((b) => `  ${b.active ? "*" : " "} ${b.name}${b.head === null ? " (empty)" : ` (#${b.head})`}`).join("\n")}`;
-					}
-					const created = await rt.layers.createBranch(project, rest[1], { switchTo: true });
-					return `layer branched and switched to "${created.branch.name}"${created.branch.head === null ? "" : ` at #${created.branch.head}`}`;
+					if (!rest[1]) return `layer branches:\n${(await rt.layers.status(project, 1)).branches.map((b) => `  ${fmtBr(b)}`).join("\n")}`;
+					const cr = await rt.layers.createBranch(project, rest[1], { switchTo: true });
+					return `layer branched and switched to "${cr.branch.name}"${cr.branch.head === null ? "" : ` at #${cr.branch.head}`}`;
 				}
 				if (sub === "switch" || sub === "checkout") {
 					if (!rest[1]) return "usage: /layer switch <branch>";
-					const res = await rt.layers.switchBranch(project, rest[1]);
-					return `layer switched ${res.previousBranch} -> ${res.branch} (${res.written} written, ${res.deleted} deleted${res.safetyCommitId ? `; safety checkpoint #${res.safetyCommitId}` : ""})`;
+					const r = await rt.layers.switchBranch(project, rest[1]);
+					return `layer switched ${r.previousBranch} -> ${r.branch} (${r.written} written, ${r.deleted} deleted${r.safetyCommitId ? `; safety checkpoint #${r.safetyCommitId}` : ""})`;
 				}
 				if (sub === "rewind") {
 					if (!rest[1]) return "usage: /layer rewind <#id | branch>";
-					const res = await rt.layers.rewind(project, rest[1]);
-					return `layer rewound to #${res.targetId} -> new commit #${res.commit.id} (${res.written} restored, ${res.deleted} removed${res.safetyCommitId ? `; safety #${res.safetyCommitId}` : ""})`;
+					const r = await rt.layers.rewind(project, rest[1]);
+					return `layer rewound to #${r.targetId} -> new commit #${r.commit.id} (${r.written} restored, ${r.deleted} removed${r.safetyCommitId ? `; safety #${r.safetyCommitId}` : ""})`;
 				}
-				if (sub === "merge") {
-					if (!rest[1]) return "usage: /layer merge <branch>";
-					const res = await rt.layers.merge(project, rest[1]);
-					return res.message;
-				}
+				if (sub === "merge") return rest[1] ? (await rt.layers.merge(project, rest[1])).message : "usage: /layer merge <branch>";
 				if (sub === "delete") {
 					if (!rest[1]) return "usage: /layer delete <branch>";
 					await rt.layers.deleteBranch(project, rest[1]);
@@ -1075,8 +1215,7 @@ export function runCommand(rt: Runtime, text: string, ask?: (question: string) =
 			} catch (error) {
 				return `layer error: ${error instanceof Error ? error.message : String(error)}`;
 			}
-		};
-		return run();
+		})();
 	}
 	return undefined;
 }
@@ -1139,6 +1278,7 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 	const [driver] = useState(() => overlay ?? createSetupDriver(undefined, () => { for (const c of flows.current) c.abort(); }));
 	const ownerRef = useRef<Owner>("chat");
 	const valueRef = useRef("");
+	const cursorRef = useRef(0);
 	const restoredRef = useRef<string | undefined>(undefined);
 	const dismissedRef = useRef(false);
 	const indexRef = useRef(0);
@@ -1149,6 +1289,8 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 	const scrollRef = useRef(0);
 	const heightRef = useRef(3);
 	const seenRef = useRef({ width: 0, total: 0 });
+	const historyLimitRef = useRef(60);
+	const [updateBanner, setUpdateBanner] = useState<string | undefined>(undefined);
 	const historyRef = useRef(createHistory());
 	const searchStateRef = useRef<ChatSearchState>(initialChatSearchState(true));
 	const searchMetaRef = useRef<{ total: number; rowStarts: number[]; totalRows: number }>({ total: 0, rowStarts: [], totalRows: 0 });
@@ -1174,12 +1316,27 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 	};
 	syncRef.current = sync;
 	/** Any change of the text reopens a dismissed list and selects its first entry. Pass keepDismissed when recalling history so Up/Down keeps browsing. */
-	const setValue = (text: string, keepDismissed = false): void => {
+	const setValue = (text: string, keepDismissed = false, nextCursor?: number): void => {
 		valueRef.current = text;
+		cursorRef.current = nextCursor === undefined ? graphemeLength(text) : clampCursor(text, nextCursor);
 		dismissedRef.current = keepDismissed;
 		indexRef.current = 0;
 		offsetRef.current = 0;
 		sync();
+		repaint((n) => n + 1);
+	};
+	const applyEditor = (next: { text: string; cursor: number }, keepDismissed = false): void => {
+		setValue(next.text, keepDismissed, next.cursor);
+	};
+	const editInput = (next: { text: string; cursor: number }): void => {
+		historyRef.current.reset();
+		typedRef.current = true;
+		applyEditor(next);
+	};
+	const setSearchQuery = (nextQ: string, resetScroll: boolean): void => {
+		const matched = nextQ.trim() === "" ? [] : searchChatLines(linesOf(entries), nextQ).matches.map((m) => m.key);
+		searchStateRef.current = transitionChatSearch(searchStateRef.current, { type: "set-query", query: nextQ, matchKeys: matched });
+		if (resetScroll) scrollRef.current = 0;
 		repaint((n) => n + 1);
 	};
 	/** A flow is a sequence of overlay questions. It gets an AbortController that is aborted when it ends, is cancelled, or the app exits. */
@@ -1251,17 +1408,9 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 				sync();
 				repaint((n) => n + 1);
 			} else if (action.t === "insert") {
-				const nextQ = chatSearchQuery(cur) + action.text;
-				const matched = searchChatLines(linesOf(entries), nextQ).matches.map((m) => m.key);
-				searchStateRef.current = transitionChatSearch(cur, { type: "set-query", query: nextQ, matchKeys: matched });
-				scrollRef.current = 0;
-				repaint((n) => n + 1);
+				setSearchQuery(chatSearchQuery(cur) + action.text, true);
 			} else if (action.t === "backspace") {
-				const nextQ = dropLast(chatSearchQuery(cur));
-				const matched = nextQ.trim() === "" ? [] : searchChatLines(linesOf(entries), nextQ).matches.map((m) => m.key);
-				searchStateRef.current = transitionChatSearch(cur, { type: "set-query", query: nextQ, matchKeys: matched });
-				scrollRef.current = 0;
-				repaint((n) => n + 1);
+				setSearchQuery(dropLast(chatSearchQuery(cur)), true);
 			} else if (action.t === "toggleFilter") {
 				const next = transitionChatSearch(cur, { type: "toggle-filter" });
 				searchStateRef.current = next;
@@ -1310,25 +1459,45 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 				setValue(recalled, true);
 			}
 		}
-		else if (action.t === "scroll") {
-			scrollRef.current = action.to === "end" ? 0 : Math.max(0, scrollRef.current + (action.to === "up" ? 1 : -1) * Math.max(1, heightRef.current - 2));
+		else if (action.t === "cursor") {
+			cursorRef.current = moveCursor({ text: valueRef.current, cursor: cursorRef.current }, action.to).cursor;
 			repaint((n) => n + 1);
-		} else if (action.t === "backspace") { historyRef.current.reset(); typedRef.current = true; setValue(dropLast(valueRef.current)); }
-		else if (action.t === "insert") { historyRef.current.reset(); typedRef.current = true; setValue(valueRef.current + action.text); }
+		} else if (action.t === "scroll") {
+			const step = (action.to === "up" ? 1 : -1) * Math.max(1, heightRef.current - 2);
+			const nextScroll = action.to === "end" ? 0 : Math.max(0, scrollRef.current + step);
+			scrollRef.current = nextScroll;
+			if (
+				action.to === "up" &&
+				entries.length >= historyLimitRef.current &&
+				historyLimitRef.current < 600 &&
+				nextScroll >= Math.max(0, seenRef.current.total - heightRef.current)
+			) {
+				historyLimitRef.current = Math.min(600, historyLimitRef.current + 60);
+				refreshRef.current();
+			}
+			repaint((n) => n + 1);
+		} else if (action.t === "deleteForward") {
+			editInput(deleteForwardAt({ text: valueRef.current, cursor: cursorRef.current }));
+		} else if (action.t === "deleteWord") {
+			editInput(deleteWordBefore({ text: valueRef.current, cursor: cursorRef.current }));
+		} else if (action.t === "backspace") {
+			editInput(backspaceAt({ text: valueRef.current, cursor: cursorRef.current }));
+		} else if (action.t === "insert") {
+			editInput(insertAt({ text: valueRef.current, cursor: cursorRef.current }, action.text));
+		}
 	});
 	usePaste((text) => {
 		if (ownerRef.current === "overlay") applyOverlay(driver, { t: "type", text: text.replace(/[\r\n]+/gu, "") }, 1);
-		else if (ownerRef.current === "search") {
-			const nextQ = chatSearchQuery(searchStateRef.current) + text.replace(/[\r\n]+/gu, "");
-			const matched = searchChatLines(linesOf(entries), nextQ).matches.map((m) => m.key);
-			searchStateRef.current = transitionChatSearch(searchStateRef.current, { type: "set-query", query: nextQ, matchKeys: matched });
-			repaint((n) => n + 1);
-		}
-		else { historyRef.current.reset(); typedRef.current = true; setValue(valueRef.current + text); }
+		else if (ownerRef.current === "search") setSearchQuery(chatSearchQuery(searchStateRef.current) + text.replace(/[\r\n]+/gu, ""), false);
+		else editInput(insertAt({ text: valueRef.current, cursor: cursorRef.current }, text));
 	});
 	useEffect(() => driver.subscribe(() => { sync(); repaint((n) => n + 1); }), [driver]);
 	useEffect(() => onThemeChange(() => { rowCache.current.clear(); repaint((n) => n + 1); }), []);
 	useEffect(() => () => cancelFlows(), []);
+	useEffect(() => {
+		const home = (rt as { guard?: { config(): { home: string } } }).guard?.config().home;
+		if (home !== undefined) scheduleUpdateCheck(home, (hint) => setUpdateBanner(hint.summary));
+	}, [rt]);
 	useEffect(() => rt.thinking.subscribe(() => setModeTick((n) => n + 1)), [rt]);
 	// Project skills seen for the first time (or changed): one question once the screen is up. Until it is answered the index holds user skills only.
 	useEffect(() => { void rt.skills.review(ask).then((reply) => { if (reply !== undefined) note(reply); }, failure); }, [rt]);
@@ -1349,7 +1518,7 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 			scheduled = false;
 			if (!alive) return;
 			try {
-				const list = await recentEntries(rt.root, 60);
+				const list = await recentEntries(rt.root, historyLimitRef.current);
 				const live = await rt.harness.snapshot(LiveDoc, ROOT, ctx);
 				const doc = await rt.harness.snapshot(PendingDoc, ctx);
 				const view = await rt.harness.snapshot(ViewDoc, ctx);
@@ -1384,7 +1553,7 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 	// Tall: a rule under the header and the title row of the chat box (2 more rows of chrome).
 	const tall = framed && screenRows >= 24;
 	// Standing rows: one row each. Alerts: the row for the status kind, then what to do next (2 rows at most).
-	const standing: FrameLine[] = [...(growing === undefined ? [] : [growing]), ...(compactorNote === undefined ? [] : [compactorNote]), ...banners].map((text) => ({ text: clip(text, frameWidth), color: THEME.warn }));
+	const standing: FrameLine[] = [...(growing === undefined ? [] : [growing]), ...(compactorNote === undefined ? [] : [compactorNote]), ...(updateBanner === undefined ? [] : [updateBanner]), ...banners].map((text) => ({ text: clip(text, frameWidth), color: THEME.warn }));
 	const alerts: FrameLine[] = [];
 	const alert = (text: string, color?: string): void => { alerts.push({ text: clip(text, frameWidth), ...(color === undefined ? { dim: true } : { color }) }); };
 	if (status.kind === "login_required") alert(`login required for ${status.provider}: use /login`, THEME.error);
@@ -1443,7 +1612,10 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 		}
 		return line.thinking === undefined || suppressed ? body : [...thinkingOf(line.key, line.thinking, false), ...body];
 	};
-	const chatRows: FrameLine[] = entries.length >= 60 ? [{ text: "(older history not shown)", dim: true }] : [];
+	const chatRows: FrameLine[] =
+		entries.length >= historyLimitRef.current && historyLimitRef.current < 600
+			? [{ text: "(older history not shown — PgUp at top loads more)", dim: true }]
+			: [];
 	const allLines = linesOf(entries);
 	const currentSearchQuery = chatSearchQuery(searchStateRef.current);
 	const searchResult = isChatSearchOpen(searchStateRef.current) ? searchChatLines(allLines, currentSearchQuery) : undefined;
@@ -1627,9 +1799,16 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 			: leftRows.length + (alloc.pane === 0 ? 0 : 1 + paneLines(pane!, frameWidth, alloc.pane, paneThinking, true).length);
 		const inputPrefix = clip(searchActive ? "search: " : "> ", frameWidth);
 		const inputPrefixWidth = stringWidth(inputPrefix);
-		const shownTail = frameWidth > inputPrefixWidth ? tail(searchActive ? searchQuery : value, frameWidth - inputPrefixWidth) : "";
+		const unframedRoom = Math.max(0, frameWidth - inputPrefixWidth);
+		const inputWin = searchActive
+			? undefined
+			: renderInputWindow(value, cursorRef.current, unframedRoom);
+		const shownTail = searchActive
+			? (frameWidth > inputPrefixWidth ? tail(searchQuery, unframedRoom) : "")
+			: inputWin!.visible;
+		const cursorOffset = searchActive ? stringWidth(shownTail) : inputWin!.cursorCol;
 		const y = inputRowIndex([bodyRows, Math.min(standingShown, standing.length), noteFrame.length, alertsShown, alloc.status === 0 ? 0 : 1, picker.lines.length, hint.length], false);
-		setCursorPosition(alloc.input === 0 ? undefined : { x: Math.min(frameWidth, inputPrefixWidth + stringWidth(shownTail)), y });
+		setCursorPosition(alloc.input === 0 ? undefined : { x: Math.min(frameWidth, inputPrefixWidth + cursorOffset), y });
 		return createElement(
 			Box,
 			{ flexDirection: "column" },
@@ -1652,14 +1831,21 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 	// The strip gives way to the Input row of the right panel, when that row is on screen.
 	const showStrip = stripSpans !== undefined && (searchActive || panel?.usage.input !== true) && (activeValue === "" ? prefixWidth + stringWidth(placeholder) + 2 + stripWidth <= innerWidth : innerWidth - prefixWidth - stripWidth - 2 >= 16);
 	const room = Math.max(1, innerWidth - prefixWidth - (showStrip ? stripWidth + 2 : 0));
-	const left: Span[] = [{ text: prefixText, color: THEME.accent, ...(searchActive ? { bold: true } : {}) }, activeValue === "" ? { text: clip(placeholder, room), color: THEME.muted } : { text: tail(activeValue, room) }];
+	const framedWin = !searchActive && activeValue !== "" ? renderInputWindow(activeValue, cursorRef.current, room) : undefined;
+	const left: Span[] = [
+		{ text: prefixText, color: THEME.accent, ...(searchActive ? { bold: true } : {}) },
+		activeValue === ""
+			? { text: clip(placeholder, room), color: THEME.muted }
+			: { text: searchActive ? tail(activeValue, room) : framedWin!.visible },
+	];
 	const used = prefixWidth + stringWidth(left[1]!.text);
 	const inputRow = spanLine([...left, ...(showStrip ? [{ text: " ".repeat(Math.max(1, innerWidth - used - stripWidth)) }, ...stripSpans!] : [])], innerWidth);
 	// The cache counts show in the status row unless the strip or the Read and Cache rows of the right panel show them.
 	const statusRow = spanLine(statusSpans({ ...statusInput, busy: false, failed: undefined }, frameWidth, !showStrip && panel?.usage.cache !== true), frameWidth);
-	// The cursor sits after the typed text, at the start of the placeholder when the input is empty: border, padding, prefix, then the text.
+	// The cursor sits at cursorCol when editing text, or at the start of the placeholder when empty.
 	const y = inputRowIndex([1, tall ? 1 : 0, boxHeight, Math.min(standingShown, standing.length), noteFrame.length, alertsShown, alloc.status === 0 ? 0 : 1, picker.lines.length], true);
-	setCursorPosition({ x: 2 + prefixWidth + (activeValue === "" ? 0 : stringWidth(left[1]!.text)), y });
+	const cursorCol = activeValue === "" ? 0 : (searchActive ? stringWidth(left[1]!.text) : framedWin!.cursorCol);
+	setCursorPosition({ x: 2 + prefixWidth + cursorCol, y });
 	return createElement(
 		Box,
 		{ flexDirection: "column" },

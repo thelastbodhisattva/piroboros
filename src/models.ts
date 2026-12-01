@@ -505,6 +505,310 @@ export const MODELS_JSON_EXAMPLE = JSON.stringify({
 	providers: { "my-llm": { models: [{ id: "chat", api: "openai-completions", baseUrl: "https://llm.example.com/v1", contextWindow: 200000, maxTokens: 16000 }] } },
 }, null, 2);
 
+/** Validate and normalize a custom provider base URL and infer its wire API dialect. */
+export function normalizeCustomBaseUrl(raw: string):
+	| { ok: true; baseUrl: string; api: CustomModel["api"]; host: string; port: string }
+	| { ok: false; error: string } {
+	const trimmed = raw.trim();
+	if (trimmed === "") return { ok: false, error: "Base URL is required." };
+	let url: URL;
+	try {
+		url = new URL(trimmed);
+	} catch {
+		return { ok: false, error: "Enter a valid URL starting with https:// or http://." };
+	}
+	if (url.protocol !== "https:" && url.protocol !== "http:") {
+		return { ok: false, error: "Base URL must start with https:// or http://." };
+	}
+	if (url.username !== "" || url.password !== "") {
+		return { ok: false, error: "Base URL must not contain a username or password; enter the API key separately." };
+	}
+	const cleanPath = url.pathname.replace(/\/+$/u, "");
+	const lowerPath = cleanPath.toLowerCase();
+	const lowerHost = url.hostname.toLowerCase();
+
+	let api: CustomModel["api"];
+	let path = cleanPath;
+	if (lowerPath.endsWith("/v1/messages")) {
+		api = "anthropic-messages";
+		path = cleanPath.slice(0, -"/v1/messages".length);
+	} else if (lowerPath.endsWith("/messages") && (lowerHost.includes("anthropic") || lowerPath.includes("anthropic"))) {
+		api = "anthropic-messages";
+		path = cleanPath.slice(0, -"/messages".length).replace(/\/v1$/iu, "");
+	} else if (
+		lowerHost === "api.anthropic.com" ||
+		(lowerHost.includes("anthropic") && !lowerPath.includes("openai")) ||
+		/\/anthropic(?:\/v1)?$/iu.test(cleanPath)
+	) {
+		api = "anthropic-messages";
+		path = cleanPath.replace(/\/v1$/iu, "");
+	} else if (lowerPath.endsWith("/responses")) {
+		api = "openai-responses";
+		path = cleanPath.slice(0, -"/responses".length);
+	} else {
+		api = "openai-completions";
+		path = cleanPath.replace(/\/chat\/completions$/iu, "");
+		if (path === "") path = "/v1";
+	}
+
+	const baseUrl = `${url.origin}${path}${url.search}`;
+	const problem = baseUrlProblem(api, baseUrl);
+	if (problem !== undefined && !problem.warn) {
+		return { ok: false, error: problem.message };
+	}
+	return { ok: true, baseUrl, api, host: url.hostname, port: url.port };
+}
+
+/**
+ * Derive a valid, non-colliding custom provider id for `(baseUrl, api)`.
+ * Reuses an existing custom provider when both `baseUrl` and `api` already match one of its models.
+ */
+export function deriveCustomProviderId(
+	baseUrl: string,
+	api: CustomModel["api"],
+	existingProviders: Record<string, CustomProviderDef>,
+	reservedBuiltIn: ReadonlySet<string>,
+): string {
+	for (const [id, def] of Object.entries(existingProviders)) {
+		if (def.models.some((m) => m.baseUrl === baseUrl && m.api === api)) {
+			return id;
+		}
+	}
+
+	let slug = "custom-llm";
+	try {
+		const url = new URL(baseUrl);
+		const host = url.hostname.toLowerCase();
+		const hostBase = /^\d+(?:\.\d+){3}$/u.test(host)
+			? host.replace(/\./gu, "-")
+			: (host.replace(/^(?:api|llm|www)\./u, "").split(".")[0] ?? host);
+		const withPort = url.port === "" ? hostBase : `${hostBase}-${url.port}`;
+		const normalized = withPort.replace(/[^a-z0-9]+/gu, "-").replace(/^-+|-+$/gu, "");
+		if (normalized !== "") slug = normalized;
+	} catch {
+		// Fall back to custom-llm.
+	}
+
+	const reservedLower = new Set([...reservedBuiltIn].map((r) => r.toLowerCase()));
+	const reservedEnv = new Set([...reservedBuiltIn].map(apiKeyEnvName).concat([...BUILTIN_ENV_NAMES]));
+	const existingLower = new Set(Object.keys(existingProviders).map((k) => k.toLowerCase()));
+	const existingEnv = new Set(Object.keys(existingProviders).map(apiKeyEnvName));
+
+	const isForbidden = (id: string): boolean =>
+		id === "" || id === "__proto__" || id === "constructor" || id === "prototype" || id.includes("/");
+	const hitsBuiltin = (id: string): boolean =>
+		isForbidden(id) || reservedLower.has(id.toLowerCase()) || reservedEnv.has(apiKeyEnvName(id));
+	const hitsExisting = (id: string): boolean =>
+		existingLower.has(id.toLowerCase()) || existingEnv.has(apiKeyEnvName(id));
+
+	let base = hitsBuiltin(slug) ? `custom-${slug}` : slug;
+	if (hitsBuiltin(base)) base = "custom-llm";
+
+	let candidate = base;
+	let suffix = 2;
+	while (hitsBuiltin(candidate) || hitsExisting(candidate)) {
+		candidate = `${base}-${suffix}`;
+		suffix += 1;
+	}
+	return candidate;
+}
+
+const FAMILY_LIMIT_HEURISTICS: ReadonlyArray<{
+	pattern: RegExp;
+	contextWindow: number;
+	maxTokens: number;
+	input: Array<"text" | "image">;
+}> = [
+	{ pattern: /claude.*(?:4[.-]6|5)/u, contextWindow: 1_000_000, maxTokens: 64_000, input: ["text", "image"] },
+	{ pattern: /claude/u, contextWindow: 200_000, maxTokens: 64_000, input: ["text", "image"] },
+	{ pattern: /gemini-?[23]/u, contextWindow: 1_048_576, maxTokens: 65_536, input: ["text", "image"] },
+	{ pattern: /gpt-?5|codex/u, contextWindow: 400_000, maxTokens: 128_000, input: ["text", "image"] },
+	{ pattern: /gpt-?4\.1/u, contextWindow: 1_047_576, maxTokens: 32_768, input: ["text", "image"] },
+	{ pattern: /(?:^|[-/.])o[134](?:$|[-/.])/u, contextWindow: 200_000, maxTokens: 100_000, input: ["text", "image"] },
+	{ pattern: /gpt-?4o/u, contextWindow: 128_000, maxTokens: 16_384, input: ["text", "image"] },
+	{ pattern: /deepseek/u, contextWindow: 128_000, maxTokens: 16_384, input: ["text"] },
+	{ pattern: /qwen-?3|qwq/u, contextWindow: 262_144, maxTokens: 32_768, input: ["text"] },
+	{ pattern: /qwen/u, contextWindow: 131_072, maxTokens: 16_384, input: ["text"] },
+	{ pattern: /kimi|moonshot/u, contextWindow: 262_144, maxTokens: 32_768, input: ["text", "image"] },
+	{ pattern: /glm-?[45]/u, contextWindow: 200_000, maxTokens: 32_768, input: ["text"] },
+	{ pattern: /minimax/u, contextWindow: 204_800, maxTokens: 32_768, input: ["text"] },
+	{ pattern: /grok-?[34]/u, contextWindow: 256_000, maxTokens: 32_768, input: ["text", "image"] },
+	{ pattern: /llama-?4/u, contextWindow: 1_000_000, maxTokens: 32_768, input: ["text", "image"] },
+	{ pattern: /llama-?3|mistral|devstral|codestral/u, contextWindow: 128_000, maxTokens: 16_384, input: ["text"] },
+];
+
+/**
+ * Automatically infer contextWindow, maxTokens, and input modalities for a custom model slug
+ * by checking built-in models first, then family heuristics, then safe defaults that satisfy `role`.
+ */
+export function inferCustomModelLimits(
+	models: Models,
+	modelSlug: string,
+	role: ModelRole,
+): { contextWindow: number; maxTokens: number; input: Array<"text" | "image">; source: "catalog" | "heuristic" | "default" } {
+	const cleaned = modelSlug.trim().replace(/:(?:free|thinking|exacto|nitro|floor|extended)$/iu, "").toLowerCase();
+	const tail = cleaned.includes("/") ? cleaned.slice(cleaned.lastIndexOf("/") + 1) : cleaned;
+	const dottedToHyphen = (s: string): string => s.replace(/(\d)\.(\d)/gu, "$1-$2");
+	const candidates = new Set([cleaned, tail, dottedToHyphen(cleaned), dottedToHyphen(tail)].filter((s) => s !== ""));
+
+	let bestExact: AnyModel | undefined;
+	let bestMatched: AnyModel | undefined;
+	for (const provider of models.getProviders()) {
+		for (const m of provider.getModels()) {
+			if (!contextCheck(m, role).ok) continue;
+			const mLower = m.id.toLowerCase();
+			if (mLower === cleaned || mLower === tail) {
+				if (bestExact === undefined || m.contextWindow > bestExact.contextWindow) bestExact = m;
+				continue;
+			}
+			const mTail = mLower.includes("/") ? mLower.slice(mLower.lastIndexOf("/") + 1) : mLower;
+			const mDot = mTail.includes(".") ? mTail.slice(mTail.lastIndexOf(".") + 1) : mTail;
+			if (
+				candidates.has(mTail) ||
+				candidates.has(mDot) ||
+				candidates.has(dottedToHyphen(mTail)) ||
+				candidates.has(dottedToHyphen(mDot))
+			) {
+				if (bestMatched === undefined || m.contextWindow > bestMatched.contextWindow) bestMatched = m;
+			}
+		}
+	}
+
+	const catalogHit = bestExact ?? bestMatched;
+	let result: { contextWindow: number; maxTokens: number; input: Array<"text" | "image">; source: "catalog" | "heuristic" | "default" };
+	if (catalogHit !== undefined) {
+		result = {
+			contextWindow: catalogHit.contextWindow,
+			maxTokens: catalogHit.maxTokens,
+			input: catalogHit.input.includes("image") ? ["text", "image"] : ["text"],
+			source: "catalog",
+		};
+	} else {
+		const heuristic = FAMILY_LIMIT_HEURISTICS.find((entry) => entry.pattern.test(tail) || entry.pattern.test(cleaned));
+		if (heuristic !== undefined) {
+			result = {
+				contextWindow: heuristic.contextWindow,
+				maxTokens: heuristic.maxTokens,
+				input: [...heuristic.input],
+				source: "heuristic",
+			};
+		} else {
+			result = {
+				contextWindow: 200_000,
+				maxTokens: 16_384,
+				input: ["text"],
+				source: "default",
+			};
+		}
+	}
+
+	if (!contextCheck(result, role).ok) {
+		const minRoom = role === "compactor" ? COMPACTOR_MIN_TOKENS : MAIN_MIN_TURN_TOKENS + SYSTEM_RESERVE;
+		const safeMax = Math.min(result.maxTokens, 16_384);
+		result = {
+			...result,
+			contextWindow: Math.max(result.contextWindow, safeMax + minRoom, 128_000),
+			maxTokens: safeMax,
+		};
+	}
+	return result;
+}
+
+/** Merge/upsert one custom model into a validated `models.json` payload without clobbering sibling providers or models. */
+export function upsertCustomModelConfig(
+	existingRaw: unknown,
+	input: {
+		baseUrl: string;
+		api: CustomModel["api"];
+		modelId: string;
+		reasoning: boolean;
+		contextWindow: number;
+		maxTokens: number;
+		inputModalities?: Array<"text" | "image">;
+		providerName?: string;
+	},
+	reservedBuiltIn: ReadonlySet<string>,
+): { providerId: string; ref: string; file: { providers: Record<string, CustomProviderDef> }; warnings: ModelsIssue[] } {
+	const existingProviders = validateModelsFile(existingRaw === undefined ? { providers: {} } : existingRaw, reservedBuiltIn);
+	const providerId = deriveCustomProviderId(input.baseUrl, input.api, existingProviders, reservedBuiltIn);
+	const existingProvider = existingProviders[providerId];
+	const existingModels = existingProvider?.models ?? [];
+	const prevModel = existingModels.find((m) => m.id === input.modelId);
+
+	const nextModel: CustomModel = {
+		id: input.modelId,
+		name: input.modelId,
+		api: input.api,
+		baseUrl: input.baseUrl,
+		reasoning: input.reasoning,
+		input: input.inputModalities ?? prevModel?.input ?? ["text"],
+		cost: prevModel?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: input.contextWindow,
+		maxTokens: input.maxTokens,
+		...(prevModel?.compat === undefined ? {} : { compat: prevModel.compat }),
+		...(input.reasoning && prevModel?.thinkingLevelMap !== undefined ? { thinkingLevelMap: prevModel.thinkingLevelMap } : {}),
+	};
+
+	const updatedModels = prevModel === undefined
+		? [...existingModels, nextModel]
+		: existingModels.map((m) => (m.id === input.modelId ? nextModel : m));
+
+	const nextFile: { providers: Record<string, CustomProviderDef> } = {
+		providers: {
+			...existingProviders,
+			[providerId]: {
+				name: existingProvider?.name ?? input.providerName ?? providerId,
+				models: updatedModels,
+			},
+		},
+	};
+
+	const warnings: ModelsIssue[] = [];
+	const validated = validateModelsFile(nextFile, reservedBuiltIn, warnings);
+	return { providerId, ref: `${providerId}/${input.modelId}`, file: { providers: validated }, warnings };
+}
+
+function mutateCustomProviders(
+	existingRaw: unknown,
+	reservedBuiltIn: ReadonlySet<string>,
+	mutate: (providers: Record<string, CustomProviderDef>) => void,
+): { providers: Record<string, CustomProviderDef> } {
+	const next = { ...validateModelsFile(existingRaw === undefined ? { providers: {} } : existingRaw, reservedBuiltIn) };
+	mutate(next);
+	return { providers: validateModelsFile({ providers: next }, reservedBuiltIn) };
+}
+
+/** Remove one custom model from `models.json`, dropping its provider entry cleanly if no models remain. */
+export function removeCustomModelConfig(
+	existingRaw: unknown,
+	providerId: string,
+	modelId: string,
+	reservedBuiltIn: ReadonlySet<string>,
+): { file: { providers: Record<string, CustomProviderDef> }; removedProvider: boolean } {
+	let removedProvider = false;
+	const file = mutateCustomProviders(existingRaw, reservedBuiltIn, (providers) => {
+		const target = providers[providerId];
+		if (target === undefined) return;
+		const remaining = target.models.filter((m) => m.id !== modelId);
+		if (remaining.length === 0) {
+			delete providers[providerId];
+			removedProvider = true;
+		} else {
+			providers[providerId] = { name: target.name, models: remaining };
+		}
+	});
+	return { file, removedProvider };
+}
+
+/** Remove an entire custom provider from `models.json` while keeping sibling providers valid. */
+export function removeCustomProviderConfig(
+	existingRaw: unknown,
+	providerId: string,
+	reservedBuiltIn: ReadonlySet<string>,
+): { file: { providers: Record<string, CustomProviderDef> } } {
+	return { file: mutateCustomProviders(existingRaw, reservedBuiltIn, (providers) => { delete providers[providerId]; }) };
+}
+
 export interface CustomProviders {
 	/**
 	 * Read and validate models.json, then register its providers and drop ones it no longer lists. On any
@@ -515,9 +819,19 @@ export interface CustomProviders {
 	check(): { ok: true; ids: string[]; warnings?: string[] } | { ok: false; error: string };
 }
 
+const registeredCustomProviders = new WeakMap<MutableModels, Set<string>>();
+
 export function customProviders(models: MutableModels, home: string): CustomProviders {
-	let registered = new Set<string>();
+	const getRegistered = (): Set<string> => {
+		let set = registeredCustomProviders.get(models);
+		if (set === undefined) {
+			set = new Set<string>();
+			registeredCustomProviders.set(models, set);
+		}
+		return set;
+	};
 	const load = () => {
+		const registered = getRegistered();
 		const builtIn = new Set(models.getProviders().map((p) => p.id).filter((id) => !registered.has(id)));
 		const raw = readJsonFile(homePaths(home).models);
 		const issues: ModelsIssue[] = [];
@@ -537,11 +851,13 @@ export function customProviders(models: MutableModels, home: string): CustomProv
 		},
 		reload() {
 			try {
+				const registered = getRegistered();
 				const { defs, ...rest } = load();
 				const next = Object.entries(defs).map(([id, def]) => buildProvider(id, def));
 				for (const id of registered) if (!(id in defs)) models.deleteProvider(id);
 				for (const provider of next) models.setProvider(provider);
-				registered = new Set(Object.keys(defs));
+				registered.clear();
+				for (const id of Object.keys(defs)) registered.add(id);
 				return { ok: true, ...rest };
 			} catch (error) {
 				return failure(error);

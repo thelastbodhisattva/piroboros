@@ -30,6 +30,7 @@ export type OverlayRequest =
 			reqId: number;
 			message: string;
 			value: string;
+			placeholder?: string;
 			resolve(value: string): void;
 			reject(error: Error): void;
 	  }
@@ -44,8 +45,8 @@ export type OverlayRequest =
 
 export type OverlayOpenSpec =
 	| { kind: "choose"; title: string; options: readonly Option[]; defaultId?: string }
-	| { kind: "secret"; message: string; signal?: AbortSignal }
-	| { kind: "text"; message: string; initial?: string; signal?: AbortSignal }
+	| { kind: "secret"; message: string; placeholder?: string; signal?: AbortSignal }
+	| { kind: "text"; message: string; initial?: string; placeholder?: string; signal?: AbortSignal }
 	| { kind: "confirm"; message: string; defaultValue: boolean };
 
 export type OverlayState =
@@ -151,6 +152,7 @@ export class OverlayMachine {
 					reqId,
 					message: spec.message,
 					value: spec.kind === "text" ? (spec.initial ?? "") : "",
+					...(spec.placeholder === undefined ? {} : { placeholder: spec.placeholder }),
 					resolve: settleResolve as (value: string) => void,
 					reject: settleReject,
 				};

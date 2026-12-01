@@ -72,9 +72,9 @@ export function createSetupDriver(launch: (href: string) => void = launchBrowser
 			scrollUp = 0;
 			return machine.open<string>({ kind: "secret", message, signal });
 		},
-		text: (message, signal, _placeholder, initial) => {
+		text: (message, signal, placeholder, initial) => {
 			scrollUp = 0;
-			return machine.open<string>({ kind: "text", message, initial, signal });
+			return machine.open<string>({ kind: "text", message, initial, ...(placeholder === undefined ? {} : { placeholder }), signal });
 		},
 		confirm: (message, defaultValue) => {
 			scrollUp = 0;
@@ -134,6 +134,7 @@ export type OverlayAction =
 	| { t: "none" }
 	| { t: "escape" }
 	| { t: "submit" }
+	| { t: "clear" }
 	| { t: "move"; to: "up" | "down" | "pageUp" | "pageDown" | "home" | "end" }
 	| { t: "type"; text: string }
 	| { t: "backspace" }
@@ -148,6 +149,7 @@ interface KeyInfo {
 export function overlayKey(kind: Request["kind"] | undefined, input: string, key: KeyInfo): OverlayAction {
 	if (key.escape) return { t: "escape" };
 	if (kind === undefined) return { t: "none" };
+	if (key.ctrl && (input === "u" || input === "U")) return { t: "clear" };
 	const to = key.upArrow ? "up" : key.downArrow ? "down" : key.pageUp ? "pageUp" : key.pageDown ? "pageDown" : key.home ? "home" : key.end ? "end" : undefined;
 	if (to !== undefined) return { t: "move", to };
 	if (kind === "confirm" && !key.return) {
@@ -173,6 +175,17 @@ export function applyOverlay(driver: SetupDriver, action: OverlayAction, page: n
 		if (r.kind === "confirm") { r.value = action.yes; driver.submit(); }
 		return;
 	}
+	if (action.t === "clear") {
+		if (r.kind === "choose") {
+			r.filter = "";
+			r.index = 0;
+			r.offset = 0;
+		} else if (r.kind === "text" || r.kind === "secret") {
+			r.value = "";
+		}
+		driver.touch();
+		return;
+	}
 	if (r.kind === "choose") {
 		const last = Math.max(0, visibleOptions(r).length - 1);
 		if (action.t === "move") {
@@ -194,7 +207,7 @@ export function applyOverlay(driver: SetupDriver, action: OverlayAction, page: n
 
 /** A secret shows as this mask once something is typed, so a frame never holds the secret or its length. */
 const SECRET_MASK = "********";
-const HINT_CHOOSE ="Up/Down move  PgUp/PgDn/Home/End jump  type to filter  Enter pick  Esc clear/cancel";
+const HINT_CHOOSE = "Type to find  Up/Down move  Enter pick  Ctrl+U/Esc clear  Esc cancel";
 const HINT_OTHER = "Up/Down/PgUp/PgDn/Home/End scroll  Enter confirm  Esc cancel";
 
 /**
@@ -215,16 +228,23 @@ export function buildFrame(state: State, cols: number, rows: number): FrameLine[
 		const logCap = Math.max(0, Math.min(Math.floor(avail / 4), avail - title.length - 4));
 		const shown = logCap === 0 ? [] : logLines.slice(Math.max(0, logLines.length - logCap - state.scrollUp), logLines.length - state.scrollUp).slice(-logCap);
 		const list = visibleOptions(request);
-		const filterLine: FrameLine = { text: clip(request.filter === "" ? "Filter: (type to search)" : `Filter: ${request.filter}`, width), dim: request.filter === "" };
+		const filterLine: FrameLine =
+			request.filter === ""
+				? { text: clip(`Find: (type to filter ${request.options.length} items)`, width), dim: true }
+				: { text: clip(`Find: ${request.filter} (${list.length}/${request.options.length})`, width), color: THEME.accentText };
 		const height = Math.max(1, avail - shown.length - title.length - 1 - 2);
 		const index = Math.min(request.index, Math.max(0, list.length - 1));
 		const win = windowFor(list.length, index, request.offset, height);
 		request.offset = win.offset;
 		request.index = index;
 		out.push(...shown, ...title, filterLine);
-		for (let i = win.start; i < win.end; i += 1) {
-			const option = list[i]!;
-			out.push({ text: clip(`${i === index ? ">" : " "} ${option.label}${option.disabled ? ` (unavailable: ${option.disabled})` : ""}`, width), ...(i === index ? { color: THEME.accentText, bold: true } : { dim: option.disabled !== undefined }) });
+		if (list.length === 0 && request.filter !== "") {
+			out.push({ text: clip(`  No matches for "${request.filter}" (Backspace or Esc to clear)`, width), dim: true });
+		} else {
+			for (let i = win.start; i < win.end; i += 1) {
+				const option = list[i]!;
+				out.push({ text: clip(`${i === index ? ">" : " "} ${option.label}${option.disabled ? ` (unavailable: ${option.disabled})` : ""}`, width), ...(i === index ? { color: THEME.accentText, bold: true } : { dim: option.disabled !== undefined }) });
+			}
 		}
 		out.push(...footer(indicator(win.start, win.end, list.length), HINT_CHOOSE));
 		return out.slice(0, avail);
@@ -232,9 +252,14 @@ export function buildFrame(state: State, cols: number, rows: number): FrameLine[
 
 	const pinned: FrameLine[] = [];
 	if (request?.kind === "secret" || request?.kind === "text") {
-		const shown = request.kind === "secret" ? (request.value === "" ? "" : SECRET_MASK) : request.value;
-		const tailText = width > 2 ? tailColumns(shown, width - 2) : "";
-		pinned.push(...wrap(request.message, width).slice(0, 2).map((text) => ({ text, bold: true })), { text: clip(`> ${tailText}`, width) });
+		if (request.kind === "text" && request.value === "" && request.placeholder !== undefined && request.placeholder !== "") {
+			const tailPlaceholder = width > 2 ? tailColumns(request.placeholder, width - 2) : "";
+			pinned.push(...wrap(request.message, width).slice(0, 2).map((text) => ({ text, bold: true })), { text: clip(`> ${tailPlaceholder}`, width), dim: true });
+		} else {
+			const shown = request.kind === "secret" ? (request.value === "" ? "" : SECRET_MASK) : request.value;
+			const tailText = width > 2 ? tailColumns(shown, width - 2) : "";
+			pinned.push(...wrap(request.message, width).slice(0, 2).map((text) => ({ text, bold: true })), { text: clip(`> ${tailText}`, width) });
+		}
 	}
 	else if (request?.kind === "confirm") pinned.push(...wrap(`${request.message} [${request.value ? "Y/n" : "y/N"}]`, width).slice(0, 3).map((text) => ({ text, bold: true })));
 	const height = Math.max(1, avail - pinned.length - 2);

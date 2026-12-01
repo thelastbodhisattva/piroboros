@@ -4,6 +4,7 @@
     "noEmit": false,
     "allowImportingTsExtensions": true,
     "rewriteRelativeImportExtensions": true,
+    "removeComments": true,
     "outDir": "dist",
     "rootDir": "src"
   },

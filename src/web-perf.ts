@@ -381,55 +381,31 @@ export function minifyCss(css: string): string {
 		lastOut = s[s.length - 1]!;
 	};
 
-	const popSemi = (): void => {
+	const trimTail = (dropSemi: boolean): void => {
+		if (!dropSemi) pendingSpace = false;
 		while (parts.length > 0) {
 			const tail = parts[parts.length - 1]!;
-			if (tail === " " || tail === ";") {
-				parts.pop();
-				outLen -= 1;
-				continue;
+			let end = tail.length;
+			while (end > 0) {
+				const c = tail.charCodeAt(end - 1);
+				if (c === 32 || (dropSemi && c === 59)) end -= 1;
+				else break;
 			}
-			let trimmedEnd = tail.length;
-			while (trimmedEnd > 0 && (tail.charCodeAt(trimmedEnd - 1) === 32 || tail.charCodeAt(trimmedEnd - 1) === 59)) {
-				trimmedEnd -= 1;
-			}
-			if (trimmedEnd === 0) {
+			if (end === 0) {
 				parts.pop();
 				outLen -= tail.length;
 				continue;
 			}
-			if (trimmedEnd !== tail.length) {
-				outLen -= tail.length - trimmedEnd;
-				parts[parts.length - 1] = tail.slice(0, trimmedEnd);
-			}
-			break;
-		}
-		lastOut = parts.length > 0 ? parts[parts.length - 1]!.slice(-1) : "";
-	};
-
-	const trimTrailingSpace = (): void => {
-		pendingSpace = false;
-		while (parts.length > 0) {
-			const tail = parts[parts.length - 1]!;
-			if (tail === " ") {
-				parts.pop();
-				outLen -= 1;
-				continue;
-			}
-			if (tail.endsWith(" ")) {
-				let end = tail.length - 1;
-				while (end > 0 && tail.charCodeAt(end - 1) === 32) end -= 1;
+			if (end !== tail.length) {
 				outLen -= tail.length - end;
-				if (end === 0) {
-					parts.pop();
-					continue;
-				}
 				parts[parts.length - 1] = tail.slice(0, end);
 			}
 			break;
 		}
 		lastOut = parts.length > 0 ? parts[parts.length - 1]!.slice(-1) : "";
 	};
+	const popSemi = (): void => trimTail(true);
+	const trimTrailingSpace = (): void => trimTail(false);
 
 	const inDecls = (): boolean => blockStack[blockStack.length - 1] === "decls";
 

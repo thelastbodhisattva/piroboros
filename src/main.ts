@@ -12,8 +12,11 @@ import { runSetupTui } from "./tui/setup.ts";
 import { createStatusBus, ERROR_HINT, friendlyError, runApp } from "./tui/app.ts";
 import { failureText } from "./chat/turn.ts";
 import { sanitizeTerminal } from "./tui/sanitize.ts";
-import { themeSequences } from "./tui/theme.ts";
+import { themeSequences, type TuiSurface } from "./tui/theme.ts";
+import { activateTuiTheme, loadAppearance, resolveTuiSurface } from "./tui/appearance.ts";
 import { SETUP_HINT, SetupError } from "./setup.ts";
+import { formatDoctorReport, runDoctor, type DoctorDeps } from "./doctor.ts";
+import { PACKAGE_MANAGERS, runUpdate, type PackageManager, type UpdateDeps } from "./update.ts";
 import { backupDatabase, recentEntries, SessionFailed, type Storage } from "./durable.ts";
 
 // Command line entry. Exit codes: 0 success, 1 runtime failure or cancel, 2 missing requirement or no main
@@ -42,6 +45,10 @@ export interface MainDeps {
 	ask?: (question: string) => Promise<boolean>;
 	/** Test seam for the interactive start: replaces the terminal UI. */
 	app?: typeof runApp;
+	/** Test seam for `piroboros update`. */
+	updateDeps?: UpdateDeps;
+	/** Test seam for `piroboros doctor`. */
+	doctorDeps?: Partial<DoctorDeps>;
 }
 
 export const USAGE = [
@@ -49,6 +56,11 @@ export const USAGE = [
 	"",
 	"  (no command)            start the terminal UI",
 	"  setup                   guided setup",
+	"  doctor                  check runtime requirements, config, and credentials",
+	"  update                  update piroboros (git pull + build, or global package update)",
+	"      --check             check for updates without changing any files",
+	"      --yes, -y           apply update without prompting",
+	"      --manager <name>    package manager to use (npm, bun, pnpm)",
 	"  --print <message>       send one message, print the answer, and exit",
 	"      --model <p/m>       use this model for this run only",
 	"      --no-codemode       disable the codemode sandbox tool for this run",
@@ -59,7 +71,19 @@ export const USAGE = [
 	"            4 login required, 5 config files changed outside piroboros, 6 the model failed the turn",
 ].join("\n");
 
-function parse(argv: readonly string[]): { command: "tui" | "setup" | "print" | "backup" | "help"; message?: string; model?: string; noCodemode?: boolean; file?: string; error?: string } {
+interface ParsedArgs {
+	command: "tui" | "setup" | "doctor" | "update" | "print" | "backup" | "help";
+	message?: string;
+	model?: string;
+	noCodemode?: boolean;
+	file?: string;
+	check?: boolean;
+	yes?: boolean;
+	manager?: PackageManager;
+	error?: string;
+}
+
+function parse(argv: readonly string[]): ParsedArgs {
 	const args = [...argv];
 	let model: string | undefined;
 	const at = args.indexOf("--model");
@@ -76,6 +100,35 @@ function parse(argv: readonly string[]): { command: "tui" | "setup" | "print" | 
 	if (args.length === 0) return { command: "tui", model, ...(noCodemode ? { noCodemode } : {}) };
 	if (args[0] === "--help" || args[0] === "-h") return { command: "help" };
 	if (args[0] === "setup") return { command: "setup" };
+	if (args[0] === "doctor") {
+		if (args.includes("--help") || args.includes("-h")) return { command: "help" };
+		if (args.length > 1) return { command: "help", error: `unknown doctor argument: ${args[1]}` };
+		return { command: "doctor" };
+	}
+	if (args[0] === "update") {
+		if (model !== undefined || noCodemode) return { command: "help", error: "--model and --no-codemode cannot be used with update" };
+		let check = false;
+		let yes = false;
+		let manager: PackageManager | undefined;
+		for (let i = 1; i < args.length; i += 1) {
+			const flag = args[i]!;
+			if (flag === "--check") check = true;
+			else if (flag === "--yes" || flag === "-y") yes = true;
+			else if (flag === "--manager") {
+				const raw = args[i + 1];
+				if (raw === undefined || !(PACKAGE_MANAGERS as readonly string[]).includes(raw)) {
+					return { command: "help", error: `--manager must be one of: ${PACKAGE_MANAGERS.join(", ")}` };
+				}
+				manager = raw as PackageManager;
+				i += 1;
+			} else if (flag === "--help" || flag === "-h") {
+				return { command: "help" };
+			} else {
+				return { command: "help", error: `unknown update flag: ${flag}` };
+			}
+		}
+		return { command: "update", ...(check ? { check } : {}), ...(yes ? { yes } : {}), ...(manager === undefined ? {} : { manager }) };
+	}
 	if (args[0] === "--print") return args[1] === undefined ? { command: "help", error: "--print needs a message" } : { command: "print", message: args.slice(1).join(" "), model, ...(noCodemode ? { noCodemode } : {}) };
 	if (args[0] === "--backup") return args[1] === undefined ? { command: "help", error: "--backup needs a file path" } : { command: "backup", file: args[1] };
 	return { command: "help", error: `unknown argument: ${args[0]}` };
@@ -111,9 +164,14 @@ export function windowTitle(cwd: string): string {
  * The reset runs once: when the app ends, at process exit, and on SIGTERM, SIGHUP and SIGBREAK (which exit with 1,
  * as a default kill does, without releasing the lock; the OS frees it). A hard kill resets nothing.
  */
-export function applyTheme(env: NodeJS.ProcessEnv, tty: boolean, write: (text: string) => void = (text) => writeSync(1, text)): (() => void) | undefined {
+export function applyTheme(
+	env: NodeJS.ProcessEnv,
+	tty: boolean,
+	write: (text: string) => void = (text) => writeSync(1, text),
+	surface?: TuiSurface,
+): (() => void) | undefined {
 	if (!tty) return undefined;
-	const colors = themeSequences(env, tty);
+	const colors = themeSequences(env, tty, surface);
 	const sequences = { start: `\u{1B}[5 q${colors?.start ?? ""}`, end: `\u{1B}[0 q${colors?.end ?? ""}` };
 	let done = false;
 	const reset = (): void => {
@@ -142,6 +200,9 @@ export async function main(argv: readonly string[], deps: MainDeps = {}): Promis
 		out(`${USAGE}\n`);
 		return parsed.error ? EXIT.requirement : EXIT.ok;
 	}
+	if (parsed.command === "update" && parsed.check === true) {
+		return runUpdate({ check: true, yes: parsed.yes, manager: parsed.manager }, { env, isTTY: tty, out, err, ask, ...deps.updateDeps });
+	}
 
 	let home: string;
 	try {
@@ -150,6 +211,17 @@ export async function main(argv: readonly string[], deps: MainDeps = {}): Promis
 	} catch (error) {
 		err(`piroboros: ${error instanceof Error ? error.message : String(error)}\n`);
 		return EXIT.requirement;
+	}
+	if (parsed.command === "doctor") {
+		const report = await runDoctor({
+			home,
+			profile: deps.profile,
+			env,
+			...(deps.models === undefined ? {} : { models: deps.models }),
+			...deps.doctorDeps,
+		});
+		out(`${formatDoctorReport(report)}\n`);
+		return report.ok ? EXIT.ok : EXIT.failure;
 	}
 	const paths = homePaths(home);
 
@@ -164,6 +236,9 @@ export async function main(argv: readonly string[], deps: MainDeps = {}): Promis
 		throw error;
 	}
 	try {
+		if (parsed.command === "update") {
+			return await runUpdate({ check: false, yes: parsed.yes, manager: parsed.manager }, { env, isTTY: tty, out, err, ask, ...deps.updateDeps });
+		}
 		recordUnrecorded(home);
 		const integrity = checkIntegrity(home);
 		const store = new FileCredentialStore(paths.auth, paths.authLock, (message) => err(`piroboros: ${message}\n`));
@@ -282,7 +357,9 @@ export async function main(argv: readonly string[], deps: MainDeps = {}): Promis
 			else if (compactor.label === "disabled") banners.push(`compactor disabled: ${compactor.reason ?? "no reason recorded"}`);
 			if (deps.app === undefined && process.stdout.isTTY) {
 				process.stdout.write(`\u{1B}]0;${windowTitle(deps.cwd ?? process.cwd())}\u{7}`);
-				resetTheme = applyTheme(env, true);
+				const appAppearance = loadAppearance(home);
+				activateTuiTheme(appAppearance.theme);
+				resetTheme = applyTheme(env, true, undefined, resolveTuiSurface(appAppearance));
 			}
 			const outcome = await (deps.app ?? runApp)(rt, banners, bus);
 			if (outcome !== undefined) { err(storageFailureLine(outcome.failed)); return EXIT.failure; }

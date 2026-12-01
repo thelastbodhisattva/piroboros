@@ -9,7 +9,7 @@ export type Owner = "chat" | "picker" | "overlay" | "search";
 
 export interface Keys {
 	upArrow: boolean; downArrow: boolean; leftArrow: boolean; rightArrow: boolean; pageUp: boolean; pageDown: boolean; home: boolean; end: boolean;
-	return: boolean; escape: boolean; backspace: boolean; delete: boolean; tab: boolean; ctrl: boolean; meta: boolean;
+	return: boolean; escape: boolean; backspace: boolean; delete: boolean; tab: boolean; ctrl: boolean; meta: boolean; shift?: boolean;
 }
 
 export type ChatAction =
@@ -24,6 +24,9 @@ export type ChatAction =
 	| { t: "search" }
 	| { t: "submit" }
 	| { t: "backspace" }
+	| { t: "deleteForward" }
+	| { t: "deleteWord" }
+	| { t: "cursor"; to: "left" | "right" | "home" | "end" }
 	/** PgUp and PgDn move the chat view a page; End goes back to the newest line. */
 	| { t: "scroll"; to: "up" | "down" | "end" }
 	/** Up and Down arrows step through previously submitted commands when the picker is closed. */
@@ -56,12 +59,21 @@ export function chatKey(input: string, key: Keys, state: ChatState): ChatAction 
 	if (key.escape) return { t: "abort" };
 	if (key.pageUp) return { t: "scroll", to: "up" };
 	if (key.pageDown) return { t: "scroll", to: "down" };
-	if (key.end) return { t: "scroll", to: "end" };
+	if (key.leftArrow) return { t: "cursor", to: "left" };
+	if (key.rightArrow) return { t: "cursor", to: "right" };
+	if (key.home || (key.ctrl && input === "a")) return { t: "cursor", to: "home" };
+	if (key.ctrl && input === "e") return { t: "cursor", to: "end" };
+	if (key.end) return state.draft ? { t: "cursor", to: "end" } : { t: "scroll", to: "end" };
 	if (key.upArrow) return { t: "history", dir: "prev" };
 	if (key.downArrow) return { t: "history", dir: "next" };
 	if (key.meta && input.toLowerCase() === "t") return { t: "cycle" };
 	if (key.ctrl && input === "t") return { t: "level" };
 	if (key.ctrl && input === "f") return { t: "search" };
+	if (key.ctrl && input === "u") return { t: "clear" };
+	if (key.ctrl && input === "w") return { t: "deleteWord" };
+	if (key.ctrl && input === "d") return { t: "deleteForward" };
+	if ((key.meta || key.shift === true) && key.return) return { t: "insert", text: "\n" };
+	if (key.ctrl && input === "j") return { t: "insert", text: "\n" };
 	if (key.return) return { t: "submit" };
 	if (key.backspace || key.delete) return { t: "backspace" };
 	if (input.length > 0 && !key.ctrl && !key.meta && !key.tab) return { t: "insert", text: input };

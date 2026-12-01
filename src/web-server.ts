@@ -28,6 +28,7 @@ import { canonicalize } from "./paths.ts";
 import { redactSensitive } from "./redact.ts";
 import { openRuntime, type Runtime } from "./runtime.ts";
 import { SetupCancelled, type SetupIO } from "./setup.ts";
+import { scheduleUpdateCheck } from "./update.ts";
 import {
 	createStatusBus,
 	headerWords,
@@ -100,13 +101,26 @@ function getStaticHtmlAssetAsync(): Promise<PrecompressedAsset> {
 			const [br, gz] = await Promise.all([
 				brotliCompressAsync(raw, {
 					params: {
-						[zlibConstants.BROTLI_PARAM_QUALITY]: 11,
+						[zlibConstants.BROTLI_PARAM_QUALITY]: 6,
 						[zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
 					},
 				}),
-				gzipAsync(raw, { level: 9 }),
+				gzipAsync(raw, { level: 6 }),
 			]);
-			return { raw, br, gzip: gz, etag: makeEtag(raw) };
+			const asset: PrecompressedAsset = { raw, br, gzip: gz, etag: makeEtag(raw) };
+			// Upgrade to max-ratio q=11 Brotli asynchronously off the boot critical path.
+			const timer = setTimeout(() => {
+				void brotliCompressAsync(raw, {
+					params: {
+						[zlibConstants.BROTLI_PARAM_QUALITY]: 11,
+						[zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
+					},
+				}).then((maxBr) => {
+					if (maxBr.length < asset.br.length) asset.br = maxBr;
+				}, () => {});
+			}, 300);
+			timer.unref();
+			return asset;
 		})();
 	}
 	return cachedHtmlAssetPromise;
@@ -297,6 +311,15 @@ function sendOkJson(res: ServerResponse): void {
 	res.end(OK_JSON_BUF);
 }
 
+function sendPlain(res: ServerResponse, status: number, body: string, cacheControl?: string): void {
+	res.writeHead(status, {
+		"Content-Type": "text/plain; charset=utf-8",
+		...(cacheControl === undefined ? {} : { "Cache-Control": cacheControl }),
+		...JSON_SECURITY_HEADERS,
+	});
+	res.end(body);
+}
+
 class HttpBodyError extends Error {
 	readonly status: number;
 	constructor(status: number, message: string) {
@@ -465,6 +488,27 @@ function getIndexedTag(
 	return { tag, meta };
 }
 
+const ENC_FIELD_MAP = { zstd: "zstdBuf", br: "brBuf", gzip: "gzipBuf" } as const;
+
+function write304(res: ServerResponse, etag: string, cacheControl: string, extra?: Record<string, string>): void {
+	res.writeHead(304, { ETag: etag, "Cache-Control": cacheControl, Vary: "Accept-Encoding", ...extra, ...JSON_SECURITY_HEADERS });
+	res.end();
+}
+
+function resolveEncoded(indexed: IndexedSnapshot, preferred: ContentEncoding): { payload: Buffer; encoding: ContentEncoding } {
+	if (preferred !== "identity" && indexed.jsonBuf.length >= 180) {
+		const field = ENC_FIELD_MAP[preferred];
+		let buf = indexed[field];
+		if (buf === undefined) {
+			const res = compressDynamic(indexed.jsonBuf, preferred);
+			buf = res.encoding === preferred ? res.body : indexed.jsonBuf;
+			indexed[field] = buf;
+		}
+		if (buf !== indexed.jsonBuf) return { payload: buf, encoding: preferred };
+	}
+	return { payload: indexed.jsonBuf, encoding: "identity" };
+}
+
 function sendIndexedBuffer(
 	req: IncomingMessage,
 	res: ServerResponse,
@@ -476,115 +520,46 @@ function sendIndexedBuffer(
 	const preferred = negotiateEncoding(req.headers["accept-encoding"]);
 	const ifNoneMatch = req.headers["if-none-match"];
 	const useHdrCache = hdrCache !== undefined && cacheControl === "no-cache";
+	const extra = { "X-Piroboros-Rev": String(indexed.rev), "X-Piroboros-Epoch": epoch };
+
+	const replyCached304 = (enc: ContentEncoding, meta: IndexedHeaderEntry, tag: string): void => {
+		let h304 = meta.hdrs304[enc];
+		if (h304 === undefined) {
+			h304 = { ETag: tag, "Cache-Control": cacheControl, ...extra, Vary: "Accept-Encoding", ...JSON_SECURITY_HEADERS };
+			meta.hdrs304[enc] = h304;
+		}
+		res.writeHead(304, h304);
+		res.end();
+	};
+
 	if (ifNoneMatch !== undefined) {
 		const predictedEnc: ContentEncoding = indexed.jsonBuf.length < 180 ? "identity" : preferred;
 		if (useHdrCache) {
-			const { tag: predictedTag, meta } = getIndexedTag(indexed, predictedEnc, epoch, hdrCache);
-			if (etagMatches(ifNoneMatch, predictedTag)) {
-				let h304 = meta.hdrs304[predictedEnc];
-				if (h304 === undefined) {
-					h304 = {
-						ETag: predictedTag,
-						"Cache-Control": cacheControl,
-						"X-Piroboros-Rev": String(indexed.rev),
-						"X-Piroboros-Epoch": epoch,
-						Vary: "Accept-Encoding",
-						...JSON_SECURITY_HEADERS,
-					};
-					meta.hdrs304[predictedEnc] = h304;
-				}
-				res.writeHead(304, h304);
-				res.end();
-				return;
-			}
+			const { tag, meta } = getIndexedTag(indexed, predictedEnc, epoch, hdrCache);
+			if (etagMatches(ifNoneMatch, tag)) { replyCached304(predictedEnc, meta, tag); return; }
 		} else {
-			const predictedTag = encodedEtag(indexed.etag, predictedEnc);
-			if (etagMatches(ifNoneMatch, predictedTag)) {
-				res.writeHead(304, {
-					ETag: predictedTag,
-					"Cache-Control": cacheControl,
-					"X-Piroboros-Rev": String(indexed.rev),
-					"X-Piroboros-Epoch": epoch,
-					Vary: "Accept-Encoding",
-					...JSON_SECURITY_HEADERS,
-				});
-				res.end();
-				return;
-			}
+			const tag = encodedEtag(indexed.etag, predictedEnc);
+			if (etagMatches(ifNoneMatch, tag)) { write304(res, tag, cacheControl, extra); return; }
 		}
 	}
-	let payload = indexed.jsonBuf;
-	let encoding: ContentEncoding = "identity";
-	if (preferred === "zstd" && indexed.jsonBuf.length >= 180) {
-		if (indexed.zstdBuf === undefined) {
-			const resZ = compressDynamic(indexed.jsonBuf, "zstd");
-			indexed.zstdBuf = resZ.encoding === "zstd" ? resZ.body : indexed.jsonBuf;
-		}
-		if (indexed.zstdBuf !== indexed.jsonBuf) {
-			payload = indexed.zstdBuf;
-			encoding = "zstd";
-		}
-	} else if (preferred === "br" && indexed.jsonBuf.length >= 180) {
-		if (indexed.brBuf === undefined) {
-			const resBr = compressDynamic(indexed.jsonBuf, "br");
-			indexed.brBuf = resBr.encoding === "br" ? resBr.body : indexed.jsonBuf;
-		}
-		if (indexed.brBuf !== indexed.jsonBuf) {
-			payload = indexed.brBuf;
-			encoding = "br";
-		}
-	} else if (preferred === "gzip" && indexed.jsonBuf.length >= 180) {
-		if (indexed.gzipBuf === undefined) {
-			const resGz = compressDynamic(indexed.jsonBuf, "gzip");
-			indexed.gzipBuf = resGz.encoding === "gzip" ? resGz.body : indexed.jsonBuf;
-		}
-		if (indexed.gzipBuf !== indexed.jsonBuf) {
-			payload = indexed.gzipBuf;
-			encoding = "gzip";
-		}
-	}
+	const { payload, encoding } = resolveEncoded(indexed, preferred);
 	const repMeta = useHdrCache ? getIndexedTag(indexed, encoding, epoch, hdrCache) : undefined;
 	const repEtag = repMeta !== undefined ? repMeta.tag : encodedEtag(indexed.etag, encoding);
 	if (etagMatches(ifNoneMatch, repEtag)) {
-		if (repMeta !== undefined) {
-			let h304 = repMeta.meta.hdrs304[encoding];
-			if (h304 === undefined) {
-				h304 = {
-					ETag: repEtag,
-					"Cache-Control": cacheControl,
-					"X-Piroboros-Rev": String(indexed.rev),
-					"X-Piroboros-Epoch": epoch,
-					Vary: "Accept-Encoding",
-					...JSON_SECURITY_HEADERS,
-				};
-				repMeta.meta.hdrs304[encoding] = h304;
-			}
-			res.writeHead(304, h304);
-		} else {
-			res.writeHead(304, {
-				ETag: repEtag,
-				"Cache-Control": cacheControl,
-				"X-Piroboros-Rev": String(indexed.rev),
-				"X-Piroboros-Epoch": epoch,
-				Vary: "Accept-Encoding",
-				...JSON_SECURITY_HEADERS,
-			});
-		}
-		res.end();
+		if (repMeta !== undefined) replyCached304(encoding, repMeta.meta, repEtag);
+		else write304(res, repEtag, cacheControl, extra);
 		return;
 	}
-	const headers: Record<string, string> = {
+	res.writeHead(200, {
 		"Content-Type": "application/json; charset=utf-8",
 		"Content-Length": String(payload.length),
 		"Cache-Control": cacheControl,
 		ETag: repEtag,
-		"X-Piroboros-Rev": String(indexed.rev),
-		"X-Piroboros-Epoch": epoch,
+		...extra,
 		Vary: "Accept-Encoding",
 		...JSON_SECURITY_HEADERS,
-	};
-	if (encoding !== "identity") headers["Content-Encoding"] = encoding;
-	res.writeHead(200, headers);
+		...(encoding !== "identity" ? { "Content-Encoding": encoding } : {}),
+	});
 	res.end(payload);
 }
 
@@ -723,9 +698,11 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 
 	// Monotonic snapshot revision counter (owned by BroadcastCoordinator builds).
 	let snapshotRev = 0;
+	let historyLimit = 60;
+	const MAX_WEB_HISTORY = 600;
 	const loadDurableSlice = async () => {
 		const [entries, liveDoc, pendingDoc, viewDoc, pane, compactorNote] = await Promise.all([
-			recentEntries(rt.root, 60),
+			recentEntries(rt.root, historyLimit),
 			rt.harness.snapshot(LiveDoc, ROOT, ctx),
 			rt.harness.snapshot(PendingDoc, ctx),
 			rt.harness.snapshot(ViewDoc, ctx),
@@ -836,69 +813,36 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 	const sendCachedEncoded = (req: IncomingMessage, res: ServerResponse, entry: CachedEncodedPayload): void => {
 		const preferred = negotiateEncoding(req.headers["accept-encoding"]);
 		const ifNoneMatch = req.headers["if-none-match"];
+		const getTag = (enc: ContentEncoding): string =>
+			(entry.tags ??= {})[enc] ?? ((entry.tags!)[enc] = encodedEtag(entry.etag, enc));
+		const try304 = (enc: ContentEncoding, repTag: string): boolean => {
+			if (!etagMatches(ifNoneMatch, repTag)) return false;
+			const hdrs = (entry.hdrs304 ??= {})[enc]
+				?? ((entry.hdrs304!)[enc] = { ETag: repTag, "Cache-Control": "no-cache", Vary: "Accept-Encoding", ...JSON_SECURITY_HEADERS });
+			res.writeHead(304, hdrs);
+			res.end();
+			return true;
+		};
 		if (ifNoneMatch !== undefined) {
 			const predictedEnc: ContentEncoding = entry.raw.length < 180 ? "identity" : preferred;
-			let predictedTag = entry.tags?.[predictedEnc];
-			if (predictedTag === undefined) {
-				predictedTag = encodedEtag(entry.etag, predictedEnc);
-				(entry.tags ??= {})[predictedEnc] = predictedTag;
-			}
-			if (etagMatches(ifNoneMatch, predictedTag)) {
-				let hdrs = entry.hdrs304?.[predictedEnc];
-				if (hdrs === undefined) {
-					hdrs = { ETag: predictedTag, "Cache-Control": "no-cache", Vary: "Accept-Encoding", ...JSON_SECURITY_HEADERS };
-					(entry.hdrs304 ??= {})[predictedEnc] = hdrs;
-				}
-				res.writeHead(304, hdrs);
-				res.end();
-				return;
-			}
+			if (try304(predictedEnc, getTag(predictedEnc))) return;
 		}
 		let payload = entry.raw;
 		let encoding: ContentEncoding = "identity";
-		if (preferred === "zstd" && entry.raw.length >= 180) {
-			if (entry.zstd === undefined) {
-				const r = compressDynamic(entry.raw, "zstd");
-				entry.zstd = r.encoding === "zstd" ? r.body : entry.raw;
+		if (preferred !== "identity" && entry.raw.length >= 180) {
+			let compressed = entry[preferred];
+			if (compressed === undefined) {
+				const r = compressDynamic(entry.raw, preferred);
+				compressed = r.encoding === preferred ? r.body : entry.raw;
+				entry[preferred] = compressed;
 			}
-			if (entry.zstd !== entry.raw) {
-				payload = entry.zstd;
-				encoding = "zstd";
-			}
-		} else if (preferred === "br" && entry.raw.length >= 180) {
-			if (entry.br === undefined) {
-				const r = compressDynamic(entry.raw, "br");
-				entry.br = r.encoding === "br" ? r.body : entry.raw;
-			}
-			if (entry.br !== entry.raw) {
-				payload = entry.br;
-				encoding = "br";
-			}
-		} else if (preferred === "gzip" && entry.raw.length >= 180) {
-			if (entry.gzip === undefined) {
-				const r = compressDynamic(entry.raw, "gzip");
-				entry.gzip = r.encoding === "gzip" ? r.body : entry.raw;
-			}
-			if (entry.gzip !== entry.raw) {
-				payload = entry.gzip;
-				encoding = "gzip";
+			if (compressed !== entry.raw) {
+				payload = compressed;
+				encoding = preferred;
 			}
 		}
-		let repEtag = entry.tags?.[encoding];
-		if (repEtag === undefined) {
-			repEtag = encodedEtag(entry.etag, encoding);
-			(entry.tags ??= {})[encoding] = repEtag;
-		}
-		if (etagMatches(ifNoneMatch, repEtag)) {
-			let hdrs = entry.hdrs304?.[encoding];
-			if (hdrs === undefined) {
-				hdrs = { ETag: repEtag, "Cache-Control": "no-cache", Vary: "Accept-Encoding", ...JSON_SECURITY_HEADERS };
-				(entry.hdrs304 ??= {})[encoding] = hdrs;
-			}
-			res.writeHead(304, hdrs);
-			res.end();
-			return;
-		}
+		const repEtag = getTag(encoding);
+		if (try304(encoding, repEtag)) return;
 		const headers: Record<string, string> = {
 			"Content-Type": "application/json; charset=utf-8",
 			"Content-Length": String(payload.length),
@@ -955,6 +899,12 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 			notesSnapshot = [...notes];
 		}
 	}
+	scheduleUpdateCheck(activeHome, (hint) => {
+		if (!banners.includes(hint.summary)) {
+			banners.push(hint.summary);
+			coordinator.markDirty("meta", true);
+		}
+	});
 
 	// Overlay flow driver (same SetupDriver used by src/tui/app.ts, without spawning a local browser).
 	const flows = new Set<AbortController>();
@@ -1270,7 +1220,7 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 							? { kind: "choose", reqId: dState.request.reqId, title: dState.request.title, options: visibleOptions(dState.request) }
 							: dState.request.kind === "confirm"
 								? { kind: "confirm", reqId: dState.request.reqId, message: dState.request.message, value: dState.request.value }
-								: { kind: dState.request.kind, reqId: dState.request.reqId, message: dState.request.message, value: dState.request.kind === "secret" ? "" : dState.request.value },
+								: { kind: dState.request.kind, reqId: dState.request.reqId, message: dState.request.message, value: dState.request.kind === "secret" ? "" : dState.request.value, ...(dState.request.placeholder === undefined ? {} : { placeholder: dState.request.placeholder }) },
 				};
 
 		const restoredInput = restoredInputState;
@@ -1362,13 +1312,14 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 		return {
 			version: VERSION,
 			cwd: serverCwd,
+			...(ephemeralHome ? { ephemeral: true } : {}),
 			suggestRev,
 			running,
 			header: headerObj,
 			membersCount: CONCLAVE_MEMBERS.length,
 			...(pane?.live === true ? { conclaveCount: { done: pane.rows.filter((r) => r.state === "done").length, total: pane.rows.length } } : {}),
 			settings,
-			...(entries.length >= 60 ? { truncatedHistory: true } : {}),
+			...(entries.length >= historyLimit && historyLimit < MAX_WEB_HISTORY ? { truncatedHistory: true, historyLimit } : {}),
 			lines: serializedLines,
 			...(liveView === undefined ? {} : { live: liveView }),
 			...(running || pane?.live === true ? { liveLabel } : {}),
@@ -1482,30 +1433,34 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 
 	// Await pre-compressed static HTML (computed asynchronously in parallel with openRuntime) and warm initial snapshot.
 	const htmlAsset = await htmlAssetPromise;
-	const makeHtmlVariant = (body: Buffer, encoding: ContentEncoding) => {
+	function makeHtmlVariant<K extends ContentEncoding>(getBody: () => Buffer, encoding: K) {
 		const etag = encodedEtag(htmlAsset.etag, encoding);
-		const hdrs304: Record<string, string> = {
-			ETag: etag,
-			"Cache-Control": "no-cache",
-			Vary: "Accept-Encoding",
-			...HTML_SECURITY_HEADERS,
+		const hdrs304: Record<string, string> = { ETag: etag, "Cache-Control": "no-cache", Vary: "Accept-Encoding", ...HTML_SECURITY_HEADERS };
+		let cachedBody: Buffer | undefined;
+		let cachedHdrs200: Record<string, string> | undefined;
+		const getMeta = () => {
+			const body = getBody();
+			if (body !== cachedBody || cachedHdrs200 === undefined) {
+				cachedBody = body;
+				cachedHdrs200 = {
+					"Content-Type": "text/html; charset=utf-8",
+					"Content-Length": String(body.length),
+					"Cache-Control": "no-cache",
+					ETag: etag,
+					Vary: "Accept-Encoding",
+					...HTML_SECURITY_HEADERS,
+					...(encoding !== "identity" ? { "Content-Encoding": encoding } : {}),
+				};
+			}
+			return { body, hdrs200: cachedHdrs200 };
 		};
-		const hdrs200: Record<string, string> = {
-			"Content-Type": "text/html; charset=utf-8",
-			"Content-Length": String(body.length),
-			"Cache-Control": "no-cache",
-			ETag: etag,
-			Vary: "Accept-Encoding",
-			...HTML_SECURITY_HEADERS,
-		};
-		if (encoding !== "identity") hdrs200["Content-Encoding"] = encoding;
-		return { body, encoding, etag, hdrs304, hdrs200 };
-	};
+		return { encoding, etag, hdrs304, getMeta };
+	}
 	const htmlVariants = {
-		br: makeHtmlVariant(htmlAsset.br, "br"),
-		gzip: makeHtmlVariant(htmlAsset.gzip, "gzip"),
-		zstd: htmlAsset.zstd !== undefined ? makeHtmlVariant(htmlAsset.zstd, "zstd") : undefined,
-		identity: makeHtmlVariant(htmlAsset.raw, "identity"),
+		br: makeHtmlVariant(() => htmlAsset.br, "br"),
+		gzip: makeHtmlVariant(() => htmlAsset.gzip, "gzip"),
+		zstd: htmlAsset.zstd !== undefined ? makeHtmlVariant(() => htmlAsset.zstd!, "zstd") : undefined,
+		identity: makeHtmlVariant(() => htmlAsset.raw, "identity"),
 	};
 
 	// Warm initial snapshot before accepting traffic so the very first client gets an instant hit.
@@ -1548,6 +1503,9 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 						const next = THINKING_LEVELS[(idx + 1) % THINKING_LEVELS.length]!;
 						const result = rt.updateSettings({ set: { thinking: next } });
 						addNote(result.ok ? `thinking: ${next}; it applies at the next turn` : `thinking not changed: ${result.error}`);
+					} else if (body.action === "load-older-history") {
+						historyLimit = Math.min(MAX_WEB_HISTORY, historyLimit + 60);
+						coordinator.markDirty("durable", true);
 					} else {
 						coordinator.markDirty("meta", true);
 					}
@@ -1587,14 +1545,19 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 						void rt.send(text).catch(failure);
 					} else {
 						const invalidatesCatalog =
-							text === "/reload" || text.startsWith("/login") || text.startsWith("/model") || text.startsWith("/settings");
+							text === "/reload" ||
+							text === "/setup" ||
+							text.startsWith("/login") ||
+							text.startsWith("/model") ||
+							text.startsWith("/thinking") ||
+							text.startsWith("/settings");
 						if (invalidatesCatalog) {
 							invalidateSuggestCaches();
 							coordinator.markDirty("durable", true);
 						}
 						if (text === "/theme") {
 							openAppearance = true;
-						} else if (text.startsWith("/theme ")) {
+						} else if (text.startsWith("/theme ") || text.startsWith("/bg ")) {
 							appearance = loadAppearance(activeHome);
 							coordinator.markDirty("meta", true);
 						}
@@ -1736,37 +1699,6 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 				entry.timer = timer;
 				return;
 			}
-			if (req.method === "GET" && pathname === "/api/skills") {
-				if (skillsCache === undefined || skillsCache.rev !== suggestRev) {
-					const list = rt.skills.state().skills.map((s) => ({ name: s.name, description: s.description }));
-					const raw = Buffer.from(JSON.stringify({ suggestRev, skills: list }), "utf8");
-					skillsCache = { rev: suggestRev, raw, etag: makeEtag(raw) };
-				}
-				sendCachedEncoded(req, res, skillsCache);
-				return;
-			}
-			if (req.method === "GET" && pathname === "/api/suggest") {
-				const searchParams = getSearchParams();
-				const q = searchParams.get("q") ?? "";
-				const rawLimit = Number(searchParams.get("limit"));
-				const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(SUGGEST_MAX_LIMIT, Math.floor(rawLimit)) : SUGGEST_DEFAULT_LIMIT;
-				const cacheKey = `${limit}\0${q}`;
-				let entry = suggestCache.get(cacheKey);
-				if (entry === undefined) {
-					const all = suggest(
-						q,
-						q.startsWith("/model ") ? modelOptions() : [],
-						q.startsWith("/login ") ? loginOptions() : [],
-						rt.skills.state().skills,
-					);
-					const items = all.length > limit ? all.slice(0, limit) : all;
-					const raw = Buffer.from(JSON.stringify({ items, ...(all.length > items.length ? { total: all.length } : {}) }), "utf8");
-					entry = { raw, etag: makeEtag(raw) };
-					suggestCache.set(cacheKey, entry);
-				}
-				sendCachedEncoded(req, res, entry);
-				return;
-			}
 			if (req.method === "GET" && pathname === "/api/appearance") {
 				sendCompressedJson(req, res, 200, { appearance, themes: THEMES }, { cacheControl: "no-cache", etag: true });
 				return;
@@ -1782,15 +1714,13 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 				const ext = appearance.background.ext;
 				const updatedAt = appearance.background.updatedAt ?? 1;
 				if (!ext) {
-					res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", ...JSON_SECURITY_HEADERS });
-					res.end("No background configured");
+					sendPlain(res, 404, "No background configured", "no-store");
 					return;
 				}
 				if (bgCache === null || bgCache.ext !== ext || bgCache.updatedAt !== updatedAt) {
 					const img = readBackgroundImage(activeHome, ext);
 					if (img === undefined) {
-						res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", ...JSON_SECURITY_HEADERS });
-						res.end("No background configured");
+						sendPlain(res, 404, "No background configured", "no-store");
 						return;
 					}
 					bgCache = { ext, updatedAt, mime: img.mime, bytes: img.bytes, etag: makeEtag(img.bytes) };
@@ -1891,6 +1821,16 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 			}
 			if (pathname.startsWith("/api/layers")) {
 				const project = canonicalServerCwd;
+				const badReq = (message: string): void => sendCompressedJson(req, res, 400, { error: message });
+				const requireStr = (val: unknown, message: string): string | undefined => {
+					if (typeof val === "string" && val.trim() !== "") return val;
+					badReq(message);
+					return undefined;
+				};
+				const sendLayerResult = async (result?: unknown): Promise<void> => {
+					const status = await rt.layers.status(project, 25, { targetAlreadyCanonical: true });
+					sendCompressedJson(req, res, 200, result === undefined ? { ok: true, status } : { ok: true, result, status });
+				};
 				try {
 					if (req.method === "GET" && pathname === "/api/layers") {
 						const st = await rt.layers.status(project, 25, { targetAlreadyCanonical: true });
@@ -1904,94 +1844,55 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 					}
 					if (req.method === "GET" && pathname === "/api/layers/diff") {
 						const ref = getSearchParams().get("ref") ?? "HEAD";
-						if (ref.length > 128) {
-							sendCompressedJson(req, res, 400, { error: "Layer ref exceeds maximum length." });
-							return;
-						}
-						const diff = await rt.layers.diff(project, ref);
-						sendCompressedJson(req, res, 200, diff);
+						if (ref.length > 128) badReq("Layer ref exceeds maximum length.");
+						else sendCompressedJson(req, res, 200, await rt.layers.diff(project, ref));
 						return;
 					}
-					if (req.method === "POST" && pathname === "/api/layers/checkpoint") {
-						const body = await readJsonBody<{ note?: unknown; force?: unknown }>(req);
-						const note = typeof body.note === "string" ? body.note : "";
-						if (note.length > 1_000) {
-							sendCompressedJson(req, res, 400, { error: "Checkpoint note exceeds 1,000 characters." });
+					if (req.method === "POST") {
+						const route = pathname.slice("/api/layers/".length);
+						if (route === "checkpoint") {
+							const body = await readJsonBody<{ note?: unknown; force?: unknown }>(req);
+							const note = typeof body.note === "string" ? body.note : "";
+							if (note.length > 1_000) { badReq("Checkpoint note exceeds 1,000 characters."); return; }
+							await sendLayerResult(await rt.layers.checkpoint(project, note, { force: body.force === true }));
 							return;
 						}
-						const result = await rt.layers.checkpoint(project, note, { force: body.force === true });
-						const status = await rt.layers.status(project, 25, { targetAlreadyCanonical: true });
-						sendCompressedJson(req, res, 200, { ok: true, result, status });
-						return;
-					}
-					if (req.method === "POST" && pathname === "/api/layers/branch") {
-						const body = await readJsonBody<{ name?: unknown; switch?: unknown }>(req);
-						if (typeof body.name !== "string" || body.name.trim() === "") {
-							sendCompressedJson(req, res, 400, { error: "Branch name is required." });
+						if (route === "branch" || route === "switch" || route === "delete-branch") {
+							const body = await readJsonBody<{ name?: unknown; switch?: unknown }>(req);
+							const name = requireStr(body.name, "Branch name is required.");
+							if (name === undefined) return;
+							const result = route === "branch"
+								? await rt.layers.createBranch(project, name, { switchTo: body.switch !== false })
+								: route === "switch"
+									? await rt.layers.switchBranch(project, name)
+									: await rt.layers.deleteBranch(project, name);
+							await sendLayerResult(route === "delete-branch" ? undefined : result);
 							return;
 						}
-						const result = await rt.layers.createBranch(project, body.name, { switchTo: body.switch !== false });
-						const status = await rt.layers.status(project, 25, { targetAlreadyCanonical: true });
-						sendCompressedJson(req, res, 200, { ok: true, result, status });
-						return;
-					}
-					if (req.method === "POST" && pathname === "/api/layers/switch") {
-						const body = await readJsonBody<{ name?: unknown }>(req);
-						if (typeof body.name !== "string" || body.name.trim() === "") {
-							sendCompressedJson(req, res, 400, { error: "Branch name is required." });
+						if (route === "rewind") {
+							const body = await readJsonBody<{ ref?: unknown }>(req);
+							if (typeof body.ref !== "string" && typeof body.ref !== "number") { badReq("Checkpoint ref is required."); return; }
+							await sendLayerResult(await rt.layers.rewind(project, String(body.ref)));
 							return;
 						}
-						const result = await rt.layers.switchBranch(project, body.name);
-						const status = await rt.layers.status(project, 25, { targetAlreadyCanonical: true });
-						sendCompressedJson(req, res, 200, { ok: true, result, status });
-						return;
-					}
-					if (req.method === "POST" && pathname === "/api/layers/rewind") {
-						const body = await readJsonBody<{ ref?: unknown }>(req);
-						if (typeof body.ref !== "string" && typeof body.ref !== "number") {
-							sendCompressedJson(req, res, 400, { error: "Checkpoint ref is required." });
+						if (route === "merge") {
+							const body = await readJsonBody<{ branch?: unknown }>(req);
+							const branch = requireStr(body.branch, "Source branch name is required.");
+							if (branch !== undefined) await sendLayerResult(await rt.layers.merge(project, branch));
 							return;
 						}
-						const result = await rt.layers.rewind(project, String(body.ref));
-						const status = await rt.layers.status(project, 25, { targetAlreadyCanonical: true });
-						sendCompressedJson(req, res, 200, { ok: true, result, status });
-						return;
-					}
-					if (req.method === "POST" && pathname === "/api/layers/merge") {
-						const body = await readJsonBody<{ branch?: unknown }>(req);
-						if (typeof body.branch !== "string" || body.branch.trim() === "") {
-							sendCompressedJson(req, res, 400, { error: "Source branch name is required." });
-							return;
-						}
-						const result = await rt.layers.merge(project, body.branch);
-						const status = await rt.layers.status(project, 25, { targetAlreadyCanonical: true });
-						sendCompressedJson(req, res, 200, { ok: true, result, status });
-						return;
-					}
-					if (req.method === "POST" && pathname === "/api/layers/delete-branch") {
-						const body = await readJsonBody<{ name?: unknown }>(req);
-						if (typeof body.name !== "string" || body.name.trim() === "") {
-							sendCompressedJson(req, res, 400, { error: "Branch name is required." });
-							return;
-						}
-						await rt.layers.deleteBranch(project, body.name);
-						const status = await rt.layers.status(project, 25, { targetAlreadyCanonical: true });
-						sendCompressedJson(req, res, 200, { ok: true, status });
-						return;
 					}
 				} catch (error) {
 					if (error instanceof HttpBodyError) {
 						sendCompressedJson(req, res, error.status, { error: error.message });
 						return;
 					}
-					const statusCode = error instanceof LayerError ? 400 : 500;
 					const msg = redactSensitive(error instanceof Error ? error.message : String(error)).slice(0, 240);
-					sendCompressedJson(req, res, statusCode, { error: msg });
+					sendCompressedJson(req, res, error instanceof LayerError ? 400 : 500, { error: msg });
 					return;
 				}
 			}
-			res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8", ...JSON_SECURITY_HEADERS });
-			res.end("Not found");
+			sendPlain(res, 404, "Not found");
 		} catch (error) {
 			sendServerError(req, res, error);
 		}
@@ -2063,14 +1964,16 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 						res.end();
 						return;
 					}
-					res.writeHead(200, variant.hdrs200);
-					res.end(variant.body);
+					const { body, hdrs200 } = variant.getMeta();
+					res.writeHead(200, hdrs200);
+					res.end(body);
 					return;
 				}
+				const { body } = variant.getMeta();
 				const secureAttr = bind.remote || req.headers["x-forwarded-proto"] === "https" ? "; Secure" : "";
 				const headers: Record<string, string | string[]> = {
 					"Content-Type": "text/html; charset=utf-8",
-					"Content-Length": String(variant.body.length),
+					"Content-Length": String(body.length),
 					"Cache-Control": "no-store",
 					ETag: variant.etag,
 					Vary: "Accept-Encoding",
@@ -2082,7 +1985,7 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 				};
 				if (variant.encoding !== "identity") headers["Content-Encoding"] = variant.encoding;
 				res.writeHead(200, headers);
-				res.end(variant.body);
+				res.end(body);
 				return;
 			}
 
