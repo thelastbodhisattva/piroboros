@@ -10,6 +10,7 @@ import { tailOf, thinkingBlocksOf } from "./thinking/state.ts";
 import type { ThinkingSourceBlock } from "./thinking/types.ts";
 import { thinkingLines, type ThinkingView } from "./thinking/view.ts";
 import { clip, spanLine, wrap, type FrameLine, type Span } from "./viewport.ts";
+import { formatCacheDisplay, type SessionUsage } from "./usage-format.ts";
 
 // Pure Conclave pane model & layout helpers (zero Ink/React imports).
 
@@ -225,6 +226,7 @@ export interface UsageInput {
 	cacheRead: number;
 	cacheWrite: number;
 	contextWindow?: number;
+	session?: SessionUsage;
 }
 
 export interface RightPanelInput {
@@ -348,7 +350,8 @@ export function rightPanelLines(input: RightPanelInput, width: number, maxRows: 
 		if (usage.input !== undefined) row("Input", `${NUMBER.format(usage.input)} tokens`, "input");
 		if (usage.output !== undefined) row("Output", `${NUMBER.format(usage.output)} tokens`, "output");
 		row("Read", `${NUMBER.format(usage.cacheRead)} tokens`, "read");
-		if (prompt > 0) row("Cache", `${Math.round((usage.cacheRead / prompt) * 100)}%`, "cache");
+		const cacheDisplay = formatCacheDisplay(usage, usage.session);
+		if (cacheDisplay !== undefined) row("Cache", cacheDisplay, "cache");
 		if (usage.contextWindow !== undefined && usage.contextWindow > 0) {
 			const percent = Math.round(((prompt + (usage.output ?? 0)) / usage.contextWindow) * 100);
 			const filled = Math.min(10, Math.max(0, percent > 0 ? Math.max(1, Math.round(percent / 10)) : 0));

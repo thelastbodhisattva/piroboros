@@ -41,9 +41,12 @@ import {
 	ASSISTANT_LABEL,
 	capRows,
 	clock,
+	createSessionUsageTracker,
 	createStatusBus,
 	ERROR_HINT,
 	errorHint,
+	formatCacheDisplay,
+	formatCachePct,
 	formatStatus,
 	framedRows,
 	friendlyError,
@@ -60,23 +63,28 @@ import {
 	missingKeyCheck,
 	moreText,
 	objectId,
-		ruleLine,
+	ruleLine,
 	runCommand,
 	RUNNING_KEYS,
+	sessionUsageOf,
 	statsOf,
 	statusParts,
 	statusSpans,
 	type Flow,
 	type LastResponse,
 	type Line,
+	type SessionUsage,
 	type StatusBus,
 	type StatusInput,
 } from "./session-core.ts";
 
 export {
+	createSessionUsageTracker,
 	createStatusBus,
 	ERROR_HINT,
 	errorHint,
+	formatCacheDisplay,
+	formatCachePct,
 	formatStatus,
 	framedRows,
 	friendlyError,
@@ -87,15 +95,17 @@ export {
 	inputRowIndex,
 	labelPlan,
 	lastResponseOf,
-		linesOf,
+	linesOf,
 	missingKeyCheck,
 	runCommand,
+	sessionUsageOf,
 	statsOf,
 	statusParts,
 	unknownCommand,
 	type Flow,
 	type LastResponse,
 	type Line,
+	type SessionUsage,
 	type StatusBus,
 	type StatusInput,
 };
@@ -148,6 +158,7 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 	const heightRef = useRef(3);
 	const seenRef = useRef({ width: 0, total: 0 });
 	const historyLimitRef = useRef(60);
+	const sessionUsageRef = useRef(createSessionUsageTracker());
 	const [updateBanner, setUpdateBanner] = useState<string | undefined>(undefined);
 	const historyRef = useRef(createHistory());
 	const searchStateRef = useRef<ChatSearchState>(initialChatSearchState(true));
@@ -426,6 +437,7 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 	const suppressed = (settings.thinking ?? "medium") === "off" || mainModel?.reasoning === false;
 	const mode = rt.thinking.mode();
 	const lastReply = lastResponseOf(entries);
+	const sessionUsage = sessionUsageRef.current.update(entries);
 	const statusInput: StatusInput = { main: settings.main, last: lastReply, compactor: label, thinking: settings.thinking ?? "medium", busy: running, ...(memoryStatus === undefined ? {} : { memory: memoryStatus }), ...(status.kind === "turn_failed" ? { failed: status.message } : {}) };
 	const statusText = formatStatus(statusInput, frameWidth);
 	// An open overlay replaces the chat and the pane, and the input line is hidden. State keeps updating underneath.
@@ -594,7 +606,7 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 	const boxHeight = alloc.chat + alloc.queued + (alloc.pane > 0 ? alloc.pane + 1 : 0) + alloc.live + (tall ? 1 : 0) + 2;
 	// The right box of the framed side-by-side layout: the same height as the chat box.
 	const contextWindow = lastReply === undefined ? undefined : resolveModel(rt.models, `${lastReply.provider}/${lastReply.model}`)?.contextWindow;
-	const panel = framed && sideBySide ? rightPanelLines({ ...(pane === undefined ? {} : { model: pane }), session: panelData, ...(lastReply === undefined ? {} : { usage: { ...lastReply, ...(contextWindow === undefined ? {} : { contextWindow }) } }), describe: pane?.descriptions ?? {}, ...(paneThinking === undefined ? {} : { thinking: paneThinking }), formatTime: clock }, sideWidth, boxHeight - 2) : undefined;
+	const panel = framed && sideBySide ? rightPanelLines({ ...(pane === undefined ? {} : { model: pane }), session: panelData, ...(lastReply === undefined ? {} : { usage: { ...lastReply, ...(contextWindow === undefined ? {} : { contextWindow }), ...(sessionUsage === undefined ? {} : { session: sessionUsage }) } }), describe: pane?.descriptions ?? {}, ...(paneThinking === undefined ? {} : { thinking: paneThinking }), formatTime: clock }, sideWidth, boxHeight - 2) : undefined;
 	const body = framed
 		? sideBySide
 			? createElement(
@@ -680,7 +692,7 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 	}
 	// The stat strip sits at the right of the input row. An empty input keeps its whole placeholder, so the strip needs room for both;
 	// typed text keeps 22 columns. The cache counts show in the status row exactly when the strip is hidden.
-	const stripSpans = searchActive ? searchRightSpans : statsOf(lastReply, contextWindow);
+	const stripSpans = searchActive ? searchRightSpans : statsOf(lastReply, contextWindow, sessionUsage);
 	const stripWidth = stripSpans === undefined ? 0 : stringWidth(stripSpans.map((span) => span.text).join(""));
 	const placeholder = searchActive ? "Type to search session messages…" : running ? RUNNING_KEYS : IDLE_KEYS;
 	const prefixText = searchActive ? "Search: " : "> ";

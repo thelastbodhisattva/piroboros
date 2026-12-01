@@ -7,7 +7,7 @@ import { render } from "ink";
 import { PendingDoc } from "../chat/turn.ts";
 import { ViewDoc } from "../chat/tree.ts";
 import { LiveDoc, type EntryRecord } from "../durable.ts";
-import { App, createStatusBus, framedRows, linesOf, type Line } from "./app.ts";
+import { App, createSessionUsageTracker, createStatusBus, formatCacheDisplay, formatCachePct, framedRows, linesOf, sessionUsageOf, statsOf, type Line } from "./app.ts";
 import { activateTuiTheme, getTheme } from "./appearance.ts";
 import { highlightCacheSizes, messageFrameRows, renderMessageSegments } from "./highlight.ts";
 import { paneLines, pill, rightPanelLines, type PaneModel } from "./pane.ts";
@@ -484,6 +484,86 @@ describe("F-19 & F-24: pane.ts live colors, App rowCache theme key, queued CRLF,
 			stdout.end();
 			await instance.waitUntilExit().catch(() => {});
 		}
+	});
+});
+
+describe("Truthful cache % formatting and cumulative session usage tracking", () => {
+	it("never renders 100% when uncached input > 0 or cacheRead < prompt", () => {
+		assert.equal(formatCachePct(997, 1_000, 3), "99.7%");
+		assert.equal(formatCachePct(999_999, 1_000_000, 1), "99.9%");
+		assert.equal(formatCachePct(100, 100, 1), "99.9%");
+		assert.equal(formatCachePct(0, 1_000, 1_000), "0%");
+		assert.equal(formatCachePct(1_000, 1_000, 0), "100%");
+		assert.equal(formatCacheDisplay({ input: 3, cacheRead: 997, cacheWrite: 0 }), "99.7%");
+		assert.equal(
+			formatCacheDisplay(
+				{ input: 3, cacheRead: 997, cacheWrite: 0 },
+				{ turns: 11, input: 10_000, output: 1_500, cacheRead: 90_000, cacheWrite: 5_000 },
+			),
+			"99.7% (ses 85.7%)",
+		);
+	});
+
+	it("renders last-turn % beside cumulative session % in statsOf and rightPanelLines", () => {
+		const session = { turns: 11, input: 10_000, output: 1_500, cacheRead: 90_000, cacheWrite: 5_000 };
+		const spans = statsOf(
+			{ provider: "anthropic", model: "claude-sonnet-4-5", input: 3, output: 20, cacheRead: 997, cacheWrite: 0 },
+			200_000,
+			session,
+		);
+		assert.ok(spans !== undefined);
+		const stripText = spans.map((s) => s.text).join("");
+		assert.ok(stripText.includes("CACHE 99.7% (ses 85.7%)"), `Unexpected stat strip text: ${stripText}`);
+		assert.equal(stripText.includes("100%"), false);
+
+		const right = rightPanelLines(
+			{
+				session: {
+					main: "anthropic/claude-sonnet-4-5",
+					thinking: "medium",
+					viewBytes: 0,
+					compactor: "configured",
+					memory: undefined,
+					web: { enabled: false, provider: undefined, keyMissing: false },
+					outcome: undefined,
+				},
+				usage: { input: 3, output: 20, cacheRead: 997, cacheWrite: 0, contextWindow: 200_000, session },
+				describe: {},
+				formatTime: utcClock,
+			},
+			40,
+			40,
+		);
+		const cacheRow = right.lines.find((l) => l.text.startsWith("Cache"));
+		assert.ok(cacheRow !== undefined, "Expected Cache row in right panel");
+		assert.ok(cacheRow.text.includes("99.7% (ses 85.7%)"), `Unexpected Cache row: ${cacheRow.text}`);
+	});
+
+	it("createSessionUsageTracker retains early mid-run cache busts after older entries scroll past window", () => {
+		const tracker = createSessionUsageTracker();
+		const earlyBust = makeEntry({
+			id: 1,
+			kind: "pi.assistant",
+			model: [{ role: "assistant", content: [], usage: { input: 50_000, output: 500, cacheRead: 0, cacheWrite: 50_000 } }],
+		});
+		const warm2 = makeEntry({
+			id: 2,
+			kind: "pi.assistant",
+			model: [{ role: "assistant", content: [], usage: { input: 100, output: 100, cacheRead: 99_900, cacheWrite: 0 } }],
+		});
+		// Recent entries newest-first (as recentEntries() returns)
+		const first = tracker.update([warm2, earlyBust]);
+		assert.deepEqual(first, { turns: 2, input: 50_100, output: 600, cacheRead: 99_900, cacheWrite: 50_000 });
+		assert.deepEqual(sessionUsageOf([warm2, earlyBust]), first);
+
+		// Scroll earlyBust out of the window while warm3 arrives, and pass warm2 again (must not double-count id=2)
+		const warm3 = makeEntry({
+			id: 3,
+			kind: "pi.assistant",
+			model: [{ role: "assistant", content: [], usage: { input: 100, output: 100, cacheRead: 99_900, cacheWrite: 0 } }],
+		});
+		const second = tracker.update([warm3, warm2]);
+		assert.deepEqual(second, { turns: 3, input: 50_200, output: 700, cacheRead: 199_800, cacheWrite: 50_000 });
 	});
 });
 

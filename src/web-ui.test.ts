@@ -525,6 +525,32 @@ test("F-09, F-10 & F-21: live Chrome Web UI handles renderChat in-place mutation
 			assert.equal(searchAfterEdit.count, "1 / 3");
 			assert.equal(searchAfterEdit.activeKey, "k0", "Editing search query must reset active match index to 0");
 
+			// 7. Truthful cache % + cumulative session % in both Resource Usage pane and stat strip
+			latestSnap = indexSnapshot<Record<string, unknown>>(5, {
+				...latestSnap.snapshot,
+				lastReply: {
+					provider: "anthropic",
+					model: "claude-sonnet-4-5",
+					input: 3,
+					output: 20,
+					cacheRead: 997,
+					cacheWrite: 0,
+					contextWindow: 100_000,
+					session: { turns: 11, input: 10_000, output: 1_500, cacheRead: 90_000, cacheWrite: 5_000 },
+				},
+			});
+			pushSse({ t: "f", rev: 5, epoch: currentEpoch, s: latestSnap.snapshot });
+			await waitUntil(async () => (await cdp.eval<string>('document.getElementById("stat-strip")?.textContent || ""')).includes("99.7% (ses 85.7%)"));
+			const telemetryUi = await cdp.eval<{ sideText: string; stripText: string; stripHidden: boolean }>(`({
+				sideText: document.getElementById("side-pane")?.textContent || "",
+				stripText: document.getElementById("stat-strip")?.textContent || "",
+				stripHidden: document.getElementById("stat-strip")?.classList.contains("hidden") ?? true,
+			})`);
+			assert.equal(telemetryUi.stripHidden, false);
+			assert.ok(telemetryUi.sideText.includes("99.7% (ses 85.7%)"), `Expected truthful cache + session % in side pane, got: ${telemetryUi.sideText}`);
+			assert.ok(telemetryUi.stripText.includes("99.7% (ses 85.7%)"), `Expected truthful cache + session % in stat strip, got: ${telemetryUi.stripText}`);
+			assert.equal(telemetryUi.sideText.includes("100%"), false, "Must not round 99.7% to 100% in side pane");
+
 			assert.deepEqual(cdp.consoleErrors, [], `Expected 0 console errors, got: ${cdp.consoleErrors.join("; ")}`);
 			assert.deepEqual(cdp.consoleWarnings, [], `Expected 0 console warnings, got: ${cdp.consoleWarnings.join("; ")}`);
 			assert.deepEqual(cdp.pageErrors, [], `Expected 0 page errors, got: ${cdp.pageErrors.join("; ")}`);

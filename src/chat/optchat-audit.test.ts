@@ -1,13 +1,13 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { markCache, normalizeAnthropicMessages, type Message } from "../models.ts";
+import { markCache, normalizeAnthropicMessages, estimateTokens, type Message } from "../models.ts";
 import { insertView } from "./hook.ts";
 import { canonicalJson, estimatePrefixTokens, minCacheablePrefixTokens, prefixFingerprint, SingleFlightPrefixGate } from "./prefix-gate.ts";
 import { clipCompactorInput, Compactor, COMPACTOR_INPUT_MAX_CHARS, tombstoneText } from "./compactor.ts";
 import { emptyQueue, joinUp, LogChunkDoc, nodeKey, NodeDoc, CursorDoc, QueueDoc } from "./log.ts";
 import { paginateLeafText, ZOOM_LEAF_PAGE_CHARS, zoomTool } from "./tools.ts";
 import { CviewDoc, planAdvance, ViewDoc } from "./tree.ts";
-import { applyBudget } from "./budget.ts";
+import { applyBudget, MAX_ELIDE_TOKENS, MAX_TRIM_TOKENS } from "./budget.ts";
 import { applyNodeSettlement } from "../state/compactor-fsm.ts";
 import { NODE_TEXT_MAX, PLACEHOLDER, utf8Bytes, type Line } from "./view.ts";
 import { SegmentedLruCache, LruCache } from "../web-perf.ts";
@@ -1341,5 +1341,79 @@ describe("F-26: canonicalJson null, SingleFlightPrefixGate TTL, Compactor abort/
 		// Latest round (index 10) must stay untouched with its image block preserved
 		const newest = budgeted[10] as { content: Array<{ type: string }> };
 		assert.equal(newest.content[0]?.type, "image", "Newest tool round image must remain intact");
+	});
+
+	it("F-28: applyBudget caps 1,000,000-context models (e.g. glm-5.3-flash) by MAX_TRIM_TOKENS (120K) and MAX_ELIDE_TOKENS (150K)", () => {
+		const bashCall = (id: string): Message =>
+			({
+				role: "assistant",
+				content: [{ type: "toolCall", id, name: "bash", arguments: { command: "cat log.txt" } }],
+				api: "openai-completions",
+				provider: "zai",
+				model: "glm-5.3-flash",
+				usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+				stopReason: "stop",
+				timestamp: 10,
+			}) as unknown as Message;
+		const bashDump = (id: string, chars: number): Message =>
+			({
+				role: "toolResult",
+				toolCallId: id,
+				toolName: "bash",
+				content: [{ type: "text", text: "X".repeat(chars) }],
+				isError: false,
+				timestamp: 10,
+			}) as unknown as Message;
+
+		assert.equal(MAX_TRIM_TOKENS, 120_000);
+		assert.equal(MAX_ELIDE_TOKENS, 150_000);
+
+		// 1. 1M context window (`limit = 934_000`) with only ~80K tokens stays untouched (< 120K AND < 60% of 934K)
+		const smallMsgs: Message[] = [
+			{ role: "user", content: [{ type: "text", text: "inspect logs" }], timestamp: 1 } as Message,
+			bashCall("b1"),
+			bashDump("b1", 160_000),
+			bashCall("b2"),
+			bashDump("b2", 160_000),
+		];
+		assert.equal(applyBudget(smallMsgs, 934_000), smallMsgs, "80K conversation on 1M model must stay untouched");
+
+		// 2. 1M context window with 5 rounds x ~35K tokens = ~175K tokens (far below 60% of 934K = 560K, above 150K ceiling)
+		const bloatedMsgs: Message[] = [
+			{ role: "user", content: [{ type: "text", text: "inspect big bash dumps" }], timestamp: 1 } as Message,
+			bashCall("r1"),
+			bashDump("r1", 140_000),
+			bashCall("r2"),
+			bashDump("r2", 140_000),
+			bashCall("r3"),
+			bashDump("r3", 140_000),
+			bashCall("r4"),
+			bashDump("r4", 140_000),
+			bashCall("r5"),
+			bashDump("r5", 140_000),
+		];
+		const budgeted1M = applyBudget(bloatedMsgs, 934_000);
+		assert.notEqual(budgeted1M, bloatedMsgs, "1M model must compact once absolute 120K/150K ceiling is crossed");
+		for (const idx of [2, 4, 6]) {
+			const m = budgeted1M[idx] as { content: Array<{ text?: string }> };
+			assert.match(m.content[0]?.text ?? "", /^\[output (?:trimmed|elided)/u, `Older round[${idx}] must be compacted`);
+		}
+		const newest1M = budgeted1M[10] as { content: Array<{ text?: string }> };
+		assert.equal(newest1M.content[0]?.text?.length, 140_000, "Newest round bash dump must remain intact");
+		const totalAfter = budgeted1M.reduce((sum, m) => sum + estimateTokens(m), 0);
+		assert.ok(totalAfter < 100_000, `Expected compacted 1M prompt well below 100K tokens, got ${totalAfter}`);
+
+		// 3. Smaller 128K window (`limit = 110_000`) still fires at 60% of room (~66K, before 120K ceiling)
+		const midMsgs: Message[] = [
+			{ role: "user", content: [{ type: "text", text: "mid context" }], timestamp: 1 } as Message,
+			bashCall("m1"),
+			bashDump("m1", 100_000),
+			bashCall("m2"),
+			bashDump("m2", 100_000),
+			bashCall("m3"),
+			bashDump("m3", 100_000),
+		];
+		const budgeted128K = applyBudget(midMsgs, 110_000);
+		assert.notEqual(budgeted128K, midMsgs, "Smaller window must still trigger at 60% of room (< 120K)");
 	});
 });

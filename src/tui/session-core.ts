@@ -35,6 +35,9 @@ import { searchKey, VERSION, type SearchProvider } from "../web.ts";
 import { parseThinkingMode } from "./thinking/parse.ts";
 import { thinkingBlocksOf } from "./thinking/state.ts";
 import type { ThinkingSourceBlock } from "./thinking/types.ts";
+import { formatCacheDisplay, formatCachePct, type SessionUsage } from "./usage-format.ts";
+
+export { formatCacheDisplay, formatCachePct, type SessionUsage };
 
 // Pure session, chat-line, status, command, and framed-row helpers (zero Ink/React imports).
 
@@ -136,13 +139,14 @@ export function statusSpans(input: StatusInput, width: number, cache: boolean): 
 
 const COUNT = (n: number): string => (n < 1000 ? String(n) : `${(Math.round(n / 100) / 10).toFixed(1)}k`);
 
-export function statsOf(last: LastResponse | undefined, contextWindow?: number): Span[] | undefined {
+export function statsOf(last: LastResponse | undefined, contextWindow?: number, session?: SessionUsage): Span[] | undefined {
 	if (last === undefined) return undefined;
 	const input = last.input ?? 0;
 	const output = last.output ?? 0;
 	const prompt = input + last.cacheRead + last.cacheWrite;
 	const stats: Array<[string, string]> = [["IN", COUNT(input)], ["OUT", COUNT(output)]];
-	if (prompt > 0) stats.push(["CACHE", `${Math.round((last.cacheRead / prompt) * 100)}%`]);
+	const cacheDisplay = formatCacheDisplay(last, session);
+	if (cacheDisplay !== undefined) stats.push(["CACHE", cacheDisplay]);
 	if (contextWindow !== undefined && contextWindow > 0) stats.push(["CTX", `${Math.round(((prompt + output) / contextWindow) * 100)}%`]);
 	return stats.flatMap(([label, value], i) => [...(i === 0 ? [] : [{ text: " │ ", color: THEME.accent }]), { text: `${label} `, color: THEME.muted }, { text: value }]);
 }
@@ -349,6 +353,79 @@ export function lastResponseOf(entries: readonly Entry[]): LastResponse | undefi
 		};
 	}
 	return undefined;
+}
+
+function usageFieldsOf(entry: Entry): { input: number; output: number; cacheRead: number; cacheWrite: number } | undefined {
+	const message = (entry.model as Array<Record<string, unknown>> | undefined)?.[0];
+	if (message?.role !== "assistant" || message.stopReason === "error") return undefined;
+	const usage = (message.usage ?? undefined) as { input?: number; output?: number; cacheRead?: number; cacheWrite?: number } | undefined;
+	if (usage === undefined) return undefined;
+	const input = typeof usage.input === "number" && Number.isFinite(usage.input) && usage.input >= 0 ? usage.input : 0;
+	const output = typeof usage.output === "number" && Number.isFinite(usage.output) && usage.output >= 0 ? usage.output : 0;
+	const cacheRead = typeof usage.cacheRead === "number" && Number.isFinite(usage.cacheRead) && usage.cacheRead >= 0 ? usage.cacheRead : 0;
+	const cacheWrite = typeof usage.cacheWrite === "number" && Number.isFinite(usage.cacheWrite) && usage.cacheWrite >= 0 ? usage.cacheWrite : 0;
+	if (input + output + cacheRead + cacheWrite <= 0) return undefined;
+	return { input, output, cacheRead, cacheWrite };
+}
+
+/** Aggregate cumulative prompt/cache usage across a list of entries. */
+export function sessionUsageOf(entries: readonly Entry[]): SessionUsage | undefined {
+	let turns = 0;
+	let input = 0;
+	let output = 0;
+	let cacheRead = 0;
+	let cacheWrite = 0;
+	for (const entry of entries) {
+		const u = usageFieldsOf(entry);
+		if (u === undefined) continue;
+		turns += 1;
+		input += u.input;
+		output += u.output;
+		cacheRead += u.cacheRead;
+		cacheWrite += u.cacheWrite;
+	}
+	return turns === 0 ? undefined : { turns, input, output, cacheRead, cacheWrite };
+}
+
+/**
+ * Incremental cumulative session-usage accumulator keyed by `entry.id` (falling back to entry ref)
+ * so early mid-run cache busts remain in session % even after older turns scroll past history windows.
+ */
+export function createSessionUsageTracker(): { update(entries: readonly Entry[]): SessionUsage | undefined } {
+	const seenKeys = new Set<unknown>();
+	let turns = 0;
+	let input = 0;
+	let output = 0;
+	let cacheRead = 0;
+	let cacheWrite = 0;
+	let lastEntries: readonly Entry[] | undefined;
+	let lastSnapshot: SessionUsage | undefined;
+
+	return {
+		update(entries: readonly Entry[]): SessionUsage | undefined {
+			if (entries === lastEntries) return lastSnapshot;
+			let changed = false;
+			for (let i = entries.length - 1; i >= 0; i -= 1) {
+				const entry = entries[i]!;
+				const key = entry.id ?? entry;
+				if (seenKeys.has(key)) continue;
+				const u = usageFieldsOf(entry);
+				if (u === undefined) continue;
+				seenKeys.add(key);
+				turns += 1;
+				input += u.input;
+				output += u.output;
+				cacheRead += u.cacheRead;
+				cacheWrite += u.cacheWrite;
+				changed = true;
+			}
+			lastEntries = entries;
+			if (changed || lastSnapshot === undefined) {
+				lastSnapshot = turns === 0 ? undefined : { turns, input, output, cacheRead, cacheWrite };
+			}
+			return lastSnapshot;
+		},
+	};
 }
 
 export const IDLE_KEYS = "Enter sends, / commands, ↑/↓ history, Ctrl+F search, PgUp scrolls, Ctrl+T thinking, Ctrl+C exits";

@@ -3,6 +3,7 @@ import type { Compactor } from "./compactor.ts";
 import { CursorDoc } from "./log.ts";
 import { TurnStateDoc, ViewDoc } from "./tree.ts";
 import { viewBanner, type CompactorLabel } from "./view.ts";
+import { formatCachePct } from "../tui/usage-format.ts";
 
 async function fetchStatusDocs(harness: HarnessType, root: Conversation) {
 	return Promise.all([
@@ -85,11 +86,29 @@ export async function statusText(harness: HarnessType, root: Conversation, label
 	const banner = viewBanner(label, view?.bytes ?? 0);
 	if (banner !== undefined) out.push(banner);
 	const usage: string[] = [];
+	let sessTurns = 0;
+	let sessInput = 0;
+	let sessRead = 0;
+	let sessWrite = 0;
 	for (const entry of recent) {
-		const message = entry.model?.[0] as { role?: string; provider?: string; model?: string; usage?: { input?: number; cacheRead?: number; cacheWrite?: number } } | undefined;
-		if (message?.role !== "assistant" || message.usage === undefined) continue;
-		usage.push(`  ${message.provider}/${message.model}: input ${message.usage.input ?? 0}, cache read ${message.usage.cacheRead ?? 0}, cache write ${message.usage.cacheWrite ?? 0}`);
-		if (usage.length === 5) break;
+		const message = entry.model?.[0] as { role?: string; stopReason?: string; provider?: string; model?: string; usage?: { input?: number; cacheRead?: number; cacheWrite?: number } } | undefined;
+		if (message?.role !== "assistant" || message.stopReason === "error" || message.usage === undefined) continue;
+		const input = message.usage.input ?? 0;
+		const cacheRead = message.usage.cacheRead ?? 0;
+		const cacheWrite = message.usage.cacheWrite ?? 0;
+		const prompt = input + cacheRead + cacheWrite;
+		sessTurns += 1;
+		sessInput += input;
+		sessRead += cacheRead;
+		sessWrite += cacheWrite;
+		if (usage.length < 5) {
+			const pct = prompt > 0 ? ` (${formatCachePct(cacheRead, prompt, input)} cache)` : "";
+			usage.push(`  ${message.provider}/${message.model}: input ${input}, cache read ${cacheRead}, cache write ${cacheWrite}${pct}`);
+		}
+	}
+	const sessPrompt = sessInput + sessRead + sessWrite;
+	if (sessPrompt > 0) {
+		out.push(`session cache (${sessTurns} response${sessTurns === 1 ? "" : "s"}): input ${sessInput}, cache read ${sessRead}, cache write ${sessWrite} (${formatCachePct(sessRead, sessPrompt, sessInput)})`);
 	}
 	out.push(usage.length === 0 ? "no responses yet" : `last responses, newest first:\n${usage.join("\n")}`);
 	const result = out.join("\n");

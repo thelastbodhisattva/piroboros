@@ -30,6 +30,7 @@ import { openRuntime, type Runtime } from "./runtime.ts";
 import { SetupCancelled, type SetupIO } from "./setup.ts";
 import { scheduleUpdateCheck } from "./update.ts";
 import {
+	createSessionUsageTracker,
 	createStatusBus,
 	headerWords,
 	lastResponseOf,
@@ -739,6 +740,7 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 				lastReplyObj: Record<string, unknown> | undefined;
 		  }
 		| undefined;
+	const sessionUsageTracker = createSessionUsageTracker();
 	let cachedSettingsForWeb: ReturnType<Runtime["settings"]> | undefined;
 	let cachedWebCfg: ReturnType<typeof withDefaults>["web"] | undefined;
 	let cachedSessionState:
@@ -1050,8 +1052,15 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 			lastReplyObj = cachedLastReplyMeta.lastReplyObj;
 		} else {
 			lastReply = lastResponseOf(entries);
+			const sessionUsage = sessionUsageTracker.update(entries);
 			contextWindow = lastReply === undefined ? undefined : resolveModel(rt.models, `${lastReply.provider}/${lastReply.model}`)?.contextWindow;
-			lastReplyObj = lastReply === undefined ? undefined : { ...lastReply, ...(contextWindow === undefined ? {} : { contextWindow }) };
+			lastReplyObj = lastReply === undefined
+				? undefined
+				: {
+						...lastReply,
+						...(contextWindow === undefined ? {} : { contextWindow }),
+						...(sessionUsage === undefined ? {} : { session: sessionUsage }),
+					};
 			cachedLastReplyMeta = { entries, lastReply, contextWindow, lastReplyObj };
 		}
 

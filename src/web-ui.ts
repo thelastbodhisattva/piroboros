@@ -802,6 +802,22 @@ export function renderWebHtml(): string {
   const stateDotColor = (st) => st === "done" ? "var(--ok)" : st === "partial" ? "var(--warn)" : (st === "failed" || st === "blocked") ? "var(--error)" : (st === "running" || st === "awaiting approve") ? "var(--accent-text)" : "var(--muted)";
   const formatCount = (n) => (n < 1000 ? String(n) : (Math.round(n / 100) / 10).toFixed(1) + "k");
   const formatNumber = (n) => new Intl.NumberFormat("en-US").format(n);
+  const formatCachePct = (cacheRead, prompt, uncachedInput = 0) => {
+    if (!Number.isFinite(prompt) || prompt <= 0 || !Number.isFinite(cacheRead) || cacheRead <= 0) return "0%";
+    if (cacheRead >= prompt && !(uncachedInput > 0)) return "100%";
+    const pct = Math.min(99.9, Math.max(0, Math.round((cacheRead / prompt) * 1000) / 10));
+    return pct.toFixed(1) + "%";
+  };
+  const formatCacheDisplay = (u) => {
+    const lastIn = u.input || 0, lastRead = u.cacheRead || 0, lastPrompt = lastIn + lastRead + (u.cacheWrite || 0);
+    if (lastPrompt <= 0) return null;
+    const turnPct = formatCachePct(lastRead, lastPrompt, lastIn);
+    if (u.session) {
+      const sIn = u.session.input || 0, sRead = u.session.cacheRead || 0, sPrompt = sIn + sRead + (u.session.cacheWrite || 0);
+      if (sPrompt > 0) return turnPct + " (ses " + formatCachePct(sRead, sPrompt, sIn) + ")";
+    }
+    return turnPct;
+  };
   const csrfToken = () => { const m = /(?:^|;\\s*)piroboros_csrf=([^;]+)/.exec(document.cookie || ""); return m ? m[1] : ""; };
 
   async function postJson(url, body) {
@@ -1252,7 +1268,8 @@ export function renderWebHtml(): string {
         kvRow("Input", formatNumber(u.input || 0) + " tokens");
         kvRow("Output", formatNumber(u.output || 0) + " tokens");
         kvRow("Read", formatNumber(u.cacheRead || 0) + " tokens");
-        if (prompt > 0) kvRow("Cache", Math.round(((u.cacheRead || 0) / prompt) * 100) + "%");
+        const cacheText = formatCacheDisplay(u);
+        if (cacheText) kvRow("Cache", cacheText);
         if (u.contextWindow && u.contextWindow > 0) {
           const pct = Math.min(100, Math.round(((prompt + (u.output || 0)) / u.contextWindow) * 100));
           const r = el("div", "progress-bar"), track = el("div", "progress-track"), fill = el("div", "progress-fill");
@@ -1290,7 +1307,8 @@ export function renderWebHtml(): string {
         const u = s.lastReply;
         const prompt = (u.input || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
         const stats = [["IN", formatCount(u.input || 0)], ["OUT", formatCount(u.output || 0)]];
-        if (prompt > 0) stats.push(["CACHE", Math.round(((u.cacheRead || 0) / prompt) * 100) + "%"]);
+        const cacheText = formatCacheDisplay(u);
+        if (cacheText) stats.push(["CACHE", cacheText]);
         if (u.contextWindow && u.contextWindow > 0) {
           stats.push(["CTX", Math.round(((prompt + (u.output || 0)) / u.contextWindow) * 100) + "%"]);
         }
