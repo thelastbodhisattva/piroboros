@@ -7,7 +7,7 @@ import { initialSetupWizardState, transitionSetupWizard } from "./state/setup-wi
 import {
 	apiKeyEnvName, contextCheck, customProviders, deriveCustomProviderId, hasAuth, inferCustomModelLimits, loginAndStore, modelChoices, normalizeCustomBaseUrl, providerChoices, removeCustomModelConfig, removeCustomProviderConfig, upsertCustomModelConfig, type AuthEvent, type AuthInteraction, type AuthPrompt, type AuthType, type CredentialStore, type CustomModel, type CustomProviderDef, type CustomProviders, type ModelChoice, type ModelRole, type Models, type MutableModels, type ProviderChoice, type ProviderMethod,
 } from "./models.ts";
-import { safeAuthUrl } from "./tui/sanitize.ts";
+import { safeAuthUrl } from "./tui/sanitize-text.ts";
 import { SEARCH_KEYS, isUsableKey, searchKey, type SearchProvider } from "./web.ts";
 
 // Guided setup (D24). The flow is a sequence of steps that talk to the user only through SetupIO, so the

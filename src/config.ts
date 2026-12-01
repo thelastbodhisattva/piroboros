@@ -1,9 +1,12 @@
 import { randomUUID, createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, parse, resolve } from "node:path";
+import { writeTextAtomic } from "./atomic-fs.ts";
 import { canonicalize, isInside, samePath, segments } from "./paths.ts";
 import { initialConfigIntegrityState, transitionConfigIntegrity } from "./state/config-integrity-fsm.ts";
+
+export { writeTextAtomic };
 
 // Home directory, config files, settings schema and config integrity. Every filesystem path piroboros
 // owns is derived from the validated home returned by resolveHome().
@@ -95,6 +98,21 @@ export function ensureHome(home: string, env: NodeJS.ProcessEnv = process.env): 
 	}
 }
 
+/** Root directory holding Workspace folders on this platform. */
+export const wsRootFor = (
+	platform: NodeJS.Platform = process.platform,
+	env: NodeJS.ProcessEnv = process.env,
+	profile: string = homedir(),
+): string =>
+	platform === "win32" ? join(env.LOCALAPPDATA ?? join(profile, "AppData", "Local"), "piroboros-ws")
+		: platform === "darwin" ? join(profile, "Library", "Application Support", "piroboros-ws")
+		: join(env.XDG_STATE_HOME ?? join(profile, ".local", "state"), "piroboros-ws");
+
+/** Short deterministic workspace subfolder hash for a canonicalized PIROBOROS_HOME. */
+export function workspaceHomeHash(home: string): string {
+	return createHash("sha256").update(canonicalize(home)).digest("hex").slice(0, 12);
+}
+
 /* --- JSON files ---------------------------------------------------------------------------------------- */
 
 /** Read a JSON file. Missing file: undefined. A UTF-8 BOM is tolerated. A parse failure names the file. */
@@ -108,36 +126,9 @@ export function readJsonFile(path: string): unknown {
 	}
 }
 
-/** Write JSON without a BOM through a temp file and rename, retrying on EPERM (Windows virus scanners). */
+/** Write JSON without a BOM through an fsync-backed atomic temp file and rename. */
 export function writeJsonFile(path: string, value: unknown, mode = 0o600): void {
 	writeTextAtomic(path, `${JSON.stringify(value, null, 2)}\n`, mode);
-}
-
-export function writeTextAtomic(path: string, text: string, mode = 0o600): void {
-	const tmp = `${path}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-	try {
-		writeFileSync(tmp, text, { encoding: "utf8", mode });
-		let lastError: unknown;
-		for (let attempt = 0; attempt < 10; attempt += 1) {
-			try {
-				renameSync(tmp, path);
-				return;
-			} catch (error) {
-				lastError = error;
-				const errCode = (error as NodeJS.ErrnoException).code;
-				if (errCode !== "EPERM" && errCode !== "EBUSY" && errCode !== "EACCES") break;
-				if (process.platform === "win32" && attempt === 0) {
-					try { if (lstatSync(path).isFile()) chmodSync(path, 0o666); } catch { /* ignore */ }
-				}
-				const until = Date.now() + 20 * (attempt + 1);
-				while (Date.now() < until) { /* short synchronous backoff; the file is small */ }
-			}
-		}
-		throw lastError;
-	} catch (error) {
-		try { rmSync(tmp, { force: true }); } catch { /* ignore cleanup failure */ }
-		throw error;
-	}
 }
 
 /* --- device id ------------------------------------------------------------------------------------------ */
@@ -145,15 +136,24 @@ export function writeTextAtomic(path: string, text: string, mode = 0o600): void 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 
 /**
- * A stable installation id. Created with the exclusive flag and read back, so two processes racing on the
+ * A stable installation id. Created with the exclusive flag, fsynced, and read back so two processes racing on the
  * first run agree. A file that is not a UUID is a named error rather than a silent replacement.
  */
 export function getDeviceId(home: string): string {
 	const path = homePaths(home).deviceId;
 	if (!existsSync(path)) {
+		let fd: number | undefined;
 		try {
-			writeFileSync(path, `${randomUUID()}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
+			fd = openSync(path, "wx", 0o600);
+			writeFileSync(fd, `${randomUUID()}\n`, "utf8");
+			fsyncSync(fd);
+			closeSync(fd);
+			fd = undefined;
 		} catch (error) {
+			if (fd !== undefined) {
+				try { closeSync(fd); } catch { /* ignore */ }
+				try { unlinkSync(path); } catch { /* ignore */ }
+			}
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 		}
 	}

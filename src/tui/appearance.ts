@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { basename, extname, join, resolve, sep } from "node:path";
+import { writeBytesAtomic } from "../atomic-fs.ts";
 import { readJsonFile, writeJsonFile } from "../config.ts";
 import { applyTuiPalette, autoContrastFg, DEFAULT_SYNTAX, DEFAULT_THEME, type TuiSurface } from "./theme.ts";
 
@@ -385,14 +385,7 @@ export function saveBackgroundImage(
 	mkdirSync(bgDir, { recursive: true });
 
 	const target = resolveConfinedBackgroundPath(home, checked.ext);
-	const tmp = `${target}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-	try {
-		writeFileSync(tmp, bytes, { mode: 0o600 });
-		renameSync(tmp, target);
-	} catch (err) {
-		try { rmSync(tmp, { force: true }); } catch { /* ignore cleanup errors */ }
-		throw err;
-	}
+	writeBytesAtomic(target, bytes, 0o600);
 
 	// Only after the new file is atomically in place, remove any previous background with the opposite extension.
 	const otherExt: ".jpg" | ".png" = checked.ext === ".png" ? ".jpg" : ".png";

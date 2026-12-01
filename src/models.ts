@@ -285,15 +285,27 @@ function withCacheMarks(provider: Provider): Provider {
  * Every environment variable a built-in provider's API-key auth looks up. pi-ai does not export its env-key
  * table, so each provider's own `auth.apiKey.resolve` runs once against a recording context.
  */
-async function builtinEnvNames(): Promise<ReadonlySet<string>> {
+let cachedBuiltinEnvNames: ReadonlySet<string> | undefined;
+
+function getBuiltinEnvNames(): ReadonlySet<string> {
+	if (cachedBuiltinEnvNames !== undefined) return cachedBuiltinEnvNames;
 	const names = new Set<string>();
-	const noop: unknown = new Proxy(() => undefined, { get: (_t, key) => (key === "env" ? async (name: string) => { names.add(name); return undefined; } : async () => undefined) });
+	const signal = new AbortController().signal;
+	const noop: unknown = new Proxy(() => undefined, {
+		get: (_t, key) =>
+			key === "env"
+				? async (name: string) => {
+						names.add(name);
+						return undefined;
+					}
+				: async () => undefined,
+	});
 	for (const provider of builtinModels({ credentials: new InMemoryCredentialStore() }).getProviders()) {
-		await (provider as Provider).auth.apiKey?.resolve({ ctx: noop, credential: undefined, signal: new AbortController().signal } as never).catch(() => undefined);
+		void (provider as Provider).auth.apiKey?.resolve({ ctx: noop, credential: undefined, signal } as never)?.catch(() => undefined);
 	}
+	cachedBuiltinEnvNames = names;
 	return names;
 }
-const BUILTIN_ENV_NAMES = await builtinEnvNames();
 
 /** All built-in providers, with credentials resolved through the given store. */
 export function createAppModels(credentials: CredentialStore, extra: readonly Provider[] = []): MutableModels {
@@ -415,7 +427,7 @@ export function validateModelsFile(value: unknown, reserved: ReadonlySet<string>
 	const envNames = new Map<string, string>();
 	// Ids compare case-insensitively, and a custom id may not read a built-in provider's key variable either.
 	const reservedLower = new Set([...reserved].map((r) => r.toLowerCase()));
-	const reservedEnv = new Set([...reserved].map(apiKeyEnvName).concat([...BUILTIN_ENV_NAMES]));
+	const reservedEnv = new Set([...reserved].map(apiKeyEnvName).concat([...getBuiltinEnvNames()]));
 	for (const [id, provider] of Object.entries(isObj(value.providers) ? value.providers : {})) {
 		const at = `providers.${id}`;
 		if (id === "__proto__" || id === "constructor" || id === "prototype") { add(at, "provider_id", "forbidden provider id"); continue; }
@@ -590,7 +602,7 @@ export function deriveCustomProviderId(
 	}
 
 	const reservedLower = new Set([...reservedBuiltIn].map((r) => r.toLowerCase()));
-	const reservedEnv = new Set([...reservedBuiltIn].map(apiKeyEnvName).concat([...BUILTIN_ENV_NAMES]));
+	const reservedEnv = new Set([...reservedBuiltIn].map(apiKeyEnvName).concat([...getBuiltinEnvNames()]));
 	const existingLower = new Set(Object.keys(existingProviders).map((k) => k.toLowerCase()));
 	const existingEnv = new Set(Object.keys(existingProviders).map(apiKeyEnvName));
 

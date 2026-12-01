@@ -99,7 +99,7 @@ export function parseGitPorcelain(stdout: string): { tracked: string[]; untracke
 	return { tracked, untracked };
 }
 
-function defaultExec(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): NonNullable<UpdateDeps["exec"]> {
+export function defaultExec(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): NonNullable<UpdateDeps["exec"]> {
 	return (cmd, args, options) => {
 		const useCmdWrapper = platform === "win32" && (cmd === "npm" || cmd === "pnpm");
 		const bin = useCmdWrapper ? `${cmd}.cmd` : cmd;
@@ -171,7 +171,7 @@ function defaultExecAsync(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): Ex
 		});
 }
 
-function defaultHasCommand(exec: NonNullable<UpdateDeps["exec"]>): (name: string) => boolean {
+export function defaultHasCommand(exec: NonNullable<UpdateDeps["exec"]>): (name: string) => boolean {
 	return (name) => {
 		const res = exec(name, ["--version"], { timeoutMs: 5_000 });
 		return res.error === undefined && res.status === 0;
@@ -214,7 +214,7 @@ export function detectInstall(root: string, hasCommand: (name: string) => boolea
 	return { kind: "package", root: realRoot, name, version, manager };
 }
 
-function execErrorText(res: ExecResult): string {
+export function execErrorText(res: ExecResult): string {
 	if (res.error !== undefined) return redactSensitive(res.error.message);
 	const text = (res.stderr || res.stdout || `exit code ${res.status ?? "unknown"}`).trim();
 	return redactSensitive(text);

@@ -1,7 +1,8 @@
 // Consolidated Mnemosia retrieval orchestrator, session circuit breaker, trace persistence, and feedback logging (MIT; see NOTICE).
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { writeTextAtomic } from "../../atomic-fs.ts";
 import type { AkashicMemoryReader } from "./open.ts";
 import { runProgressiveRetrieval, type ProgressiveConfig, type ProgressiveRetrievalResult } from "./progressive.ts";
 import { filterAndExtractClaims, rankClaims, resolveConflicts, selectAndAssemble, type ArtifactEnvelope, type Briefing, type Claim, type ConflictResolution, type RankedCandidate, type RetrievalGap, type SelectionResult } from "./select.ts";
@@ -338,9 +339,7 @@ export function submitFeedback(entry: Omit<FeedbackEntry, "schemaVersion" | "at"
 			let kept = 0;
 			let from = lines.length;
 			while (from > 0 && kept + Buffer.byteLength(lines[from - 1]!) + 1 <= size / 2) kept += Buffer.byteLength(lines[--from]!) + 1;
-			const tmp = join(dirname(path), `.${basename(path)}.${process.pid}.tmp`);
-			writeFileSync(tmp, lines.slice(from).map((l) => `${l}\n`).join(""), "utf8");
-			renameSync(tmp, path);
+			writeTextAtomic(path, lines.slice(from).map((l) => `${l}\n`).join(""), 0o600);
 		}
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;

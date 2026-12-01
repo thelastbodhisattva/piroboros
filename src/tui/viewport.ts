@@ -1,5 +1,5 @@
 import stringWidth from "string-width";
-import { sanitizeTerminal } from "./sanitize.ts";
+import { sanitizeTerminal } from "./sanitize-text.ts";
 import { THEME } from "./theme.ts";
 
 // Pure layout helpers for the setup screens. Nothing here touches Ink or the terminal.

@@ -218,13 +218,13 @@ describe("TUI theme-switch cache invalidation parity", () => {
 			assert.ok(crimsonSegCode?.kind === "code" && crimsonSegCode.lines[0]?.some((s) => s.color === crimson.syntax.keyword));
 
 			const sizesBeforeSwitch = highlightCacheSizes();
-			assert.ok(sizesBeforeSwitch.spanLines > 0 && sizesBeforeSwitch.messageRows > 0 && sizesBeforeSwitch.segments > 0);
+			assert.ok(sizesBeforeSwitch.spanLines > 0 && sizesBeforeSwitch.messageBlocks > 0);
 
 			// Switch to Midnight Slate — highlight caches must flush to zero immediately
 			activateTuiTheme("midnight");
 			assert.equal(getActiveThemeId(), "midnight");
 			assert.equal(THEME.accentText, midnight.colors.accentText);
-			assert.deepEqual(highlightCacheSizes(), { spanLines: 0, segments: 0, messageRows: 0 });
+			assert.deepEqual(highlightCacheSizes(), { spanLines: 0, messageBlocks: 0 });
 
 			// Same immutable Line object + same width MUST re-render with Midnight Slate colors (no stale Crimson spans)
 			const rowsMidnight = framedRows(line, { label: true, blank: false, width: 80, formatTime: utcClock });

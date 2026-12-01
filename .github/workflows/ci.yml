@@ -9,8 +9,15 @@ on:
 
 jobs:
   test-and-build:
-    name: Typecheck, Build, Unit & FSM Tests
-    runs-on: ubuntu-latest
+    name: Typecheck, Build, Unit & FSM Tests (${{ matrix.os }}, Node ${{ matrix.node-version }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node-version: ["22", "26"]
+    runs-on: ${{ matrix.os }}
+    env:
+      PIROBOROS_WEB_NO_AUTOSTART: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -21,7 +28,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: ${{ matrix.node-version }}
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -37,6 +44,51 @@ jobs:
 
       - name: Run FSM verification suite
         run: npm run test:fsm
+
+  package-smoke:
+    name: Compiled dist & npm pack Tarball Smoke
+    runs-on: ubuntu-latest
+    env:
+      PIROBOROS_WEB_NO_AUTOSTART: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build compiled dist
+        run: npm run build
+
+      - name: Pack & smoke test tarball in clean temp directory
+        run: |
+          TARBALL="$(npm pack --ignore-scripts | tail -n 1)"
+          SMOKE_DIR="$RUNNER_TEMP/piroboros-tarball-smoke"
+          rm -rf "$SMOKE_DIR"
+          mkdir -p "$SMOKE_DIR"
+          tar -xzf "$TARBALL" -C "$SMOKE_DIR"
+          rm -f "$TARBALL"
+          cd "$SMOKE_DIR/package"
+          npm install --omit=dev --ignore-scripts
+          HELP_OUT="$(node bin/piroboros.mjs --help)"
+          echo "$HELP_OUT" | grep -q "usage: piroboros"
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { registerHooks } from "node:module";
+            const loaded = [];
+            registerHooks({ resolve(specifier, ctx, next) { const r = next(specifier, ctx); loaded.push(r.url); return r; } });
+            await import("./dist/web-server.js");
+            const bad = loaded.filter((u) => /(?:\/|^)(?:ink|react|react-reconciler|yoga-layout)(?:\/|$)/i.test(u));
+            assert.deepEqual(bad, [], "Unpacked dist/web-server.js imported TUI modules: " + bad.join(", "));
+          '
 
   verify-tla:
     name: TLA+ Model Checking (TLC)

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { writeTextAtomic } from "./config.ts";
+import { writeBytesAtomic, writeTextAtomic } from "./atomic-fs.ts";
 import { canonicalize, isInside, samePath } from "./paths.ts";
 import { initialUndoTransactionState, transitionUndoTransaction } from "./state/undo-fsm.ts";
 
@@ -40,7 +40,7 @@ export function ensureRun(home: string, run: number, cwd?: string): string {
 		mkdirSync(dir, { recursive: true, mode: 0o700 });
 	}
 	if (cwd !== undefined && !existsSync(join(dir, "cwd.txt"))) {
-		try { writeFileSync(join(dir, "cwd.txt"), canonicalize(cwd), { flag: "wx", mode: 0o600 }); } catch { /* ignore */ }
+		try { writeTextAtomic(join(dir, "cwd.txt"), canonicalize(cwd), 0o600); } catch { /* ignore */ }
 	}
 	return dir;
 }
@@ -77,15 +77,16 @@ export function capture(home: string, run: number, key: string, path: string, cw
 	}
 	// The JSON is the marker: a .bin without one is a crashed capture, and the write has not happened yet.
 	rmSync(bin, { force: true });
-	if (bytes !== undefined) writeFileSync(bin, bytes, { flag: "wx", mode: 0o600 });
-	try { writeFileSync(json, JSON.stringify(record), { flag: "wx", mode: 0o600 }); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+	if (bytes !== undefined) writeBytesAtomic(bin, bytes, 0o600);
+	if (!existsSync(json)) writeTextAtomic(json, JSON.stringify(record), 0o600);
 }
 
 /** After a failed capture: a JSON-only record so the undo preview still lists the file. Throws when even that cannot be stored. */
 export function captureLost(home: string, run: number, key: string, path: string, cwd: string, error: unknown): void {
 	const code = (error as NodeJS.ErrnoException | undefined)?.code ?? "unknown error";
 	const record: UndoRecord = { path, cwd, existed: existsSync(path), notRestorable: `the copy could not be saved: ${code}` };
-	try { writeFileSync(join(ensureRun(home, run), `${nameOf(key)}.json`), JSON.stringify(record), { flag: "wx", mode: 0o600 }); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
+	const json = join(ensureRun(home, run), `${nameOf(key)}.json`);
+	if (!existsSync(json)) writeTextAtomic(json, JSON.stringify(record), 0o600);
 }
 
 /** The hash Vesperia left behind; the last write wins. Nothing happens for a path that was not captured. */
@@ -231,14 +232,7 @@ export function apply(home: string, folder: RunFolder, allowed: (path: string, c
 				const bin = join(dirOf(home, folder.run), `${nameOf(foldKey(record.path))}.bin`);
 				const bytes = readBoundedFile(bin, FILE_CAP);
 				if (bytes === undefined) throw new Error("saved backup missing");
-				const tmp = `${record.path}.piro-undo-${process.pid}`;
-				try {
-					writeFileSync(tmp, bytes, { mode: st.mode & 0o777 });
-					renameSync(tmp, record.path);
-				} catch (err) {
-					rmSync(tmp, { force: true });
-					throw err;
-				}
+				writeBytesAtomic(record.path, bytes, st.mode & 0o777);
 			} else if (verdict.kind === "delete") {
 				const st = lstatSync(record.path);
 				if (st.isSymbolicLink()) throw new Error("target is a symbolic link");

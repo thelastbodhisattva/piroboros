@@ -23,7 +23,7 @@ import type { Workspaces, WsState } from "./workspace.ts";
 export const DEFAULT_BRANCH = LAYER_DEFAULT_BRANCH;
 export const LAYER_FILE_CAP = 10_000;
 const BRANCH_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,47}$/u;
-const SKIP_DIRS = new Set([
+export const SKIP_DIRS = new Set([
 	".git",
 	".aws",
 	".ssh",

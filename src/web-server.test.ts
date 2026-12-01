@@ -698,3 +698,63 @@ test("F-21: POST /api/overlay rejects stale/missing reqId with 409, supports no-
 		rmSync(home, { recursive: true, force: true });
 	}
 });
+
+test("GET /api/layers serves fast 304 on unchanged epoch and invalidates on external file write", async () => {
+	const home = mkdtempSync(join(tmpdir(), "piro-layers-epoch-home-"));
+	const project = mkdtempSync(join(tmpdir(), "piro-layers-epoch-proj-"));
+	writeFileSync(join(project, "init.txt"), "base\n", "utf8");
+	const srv = await startWeb({ host: "127.0.0.1", port: 0, home, cwd: project, registerSignalHandlers: false });
+	try {
+		const auth = { Host: `127.0.0.1:${srv.port}`, Authorization: `Bearer ${srv.sessionToken}` };
+		const cp = await rawRequest({
+			port: srv.port,
+			method: "POST",
+			path: "/api/layers/checkpoint",
+			headers: { ...auth, "Content-Type": "application/json" },
+			body: JSON.stringify({ note: "baseline" }),
+		});
+		assert.equal(cp.status, 200);
+
+		const first = await rawRequest({ port: srv.port, method: "GET", path: "/api/layers", headers: auth });
+		assert.equal(first.status, 200);
+		const etag1 = String(first.headers.etag ?? "");
+		assert.ok(etag1.length > 0, "GET /api/layers must return an ETag");
+		const firstBody = JSON.parse(first.body) as { dirtyCount?: number };
+		assert.equal(firstBody.dirtyCount, 0);
+
+		// Fast path 304 while unchanged
+		const second = await rawRequest({
+			port: srv.port,
+			method: "GET",
+			path: "/api/layers",
+			headers: { ...auth, "If-None-Match": etag1 },
+		});
+		assert.equal(second.status, 304);
+
+		// External write triggers fs.watch dirty-epoch invalidation immediately (poll bounded to 1.5s for CI scheduling).
+		writeFileSync(join(project, "external.txt"), "hello\n", "utf8");
+		let updated: Awaited<ReturnType<typeof rawRequest>> | undefined;
+		const deadline = Date.now() + 1_500;
+		while (Date.now() < deadline) {
+			const res = await rawRequest({
+				port: srv.port,
+				method: "GET",
+				path: "/api/layers",
+				headers: { ...auth, "If-None-Match": etag1 },
+			});
+			if (res.status === 200) {
+				updated = res;
+				break;
+			}
+			await new Promise((r) => setTimeout(r, 25));
+		}
+		assert.ok(updated, "Expected GET /api/layers to invalidate ETag and return 200 after external file write");
+		assert.notEqual(String(updated.headers.etag ?? ""), etag1);
+		const body = JSON.parse(updated.body) as { dirty?: Array<{ path: string }> };
+		assert.ok(body.dirty?.some((d) => d.path === "external.txt"), `Updated status should include external.txt, got: ${updated.body}`);
+	} finally {
+		await srv.close();
+		rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+		rmSync(project, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+	}
+});

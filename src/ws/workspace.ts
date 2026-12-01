@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { constants, existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
+import { workspaceHomeHash, wsRootFor } from "../config.ts";
 import { checkPath, checkRead, denyRoots, matchesSecretName, WIDE_SECRET, type GuardConfig } from "../guard.ts";
 import { canonicalize, isInside, samePath, stripTrailingDotsAndSpaces, TRAILING_DOTS_OR_SPACES } from "../paths.ts";
 import { ConflictFound, HoldError, realFs, Writer, type Fs, type Row } from "./apply.ts";
@@ -89,10 +90,7 @@ interface Plan {
 /** What a `/conclave merge` prompt showed; the merge after the answer goes ahead only when its new plan shows the same. */
 const shown = (p: Plan): string => JSON.stringify([p.headMoved?.to ?? null, p.deletes >= BULK_DELETE, p.oversize.map((o) => o.path).sort(), p.conflicts.map((c) => `${c.kind} ${c.liveSize > SNAPSHOT_MAX} ${c.path}`).sort()]);
 
-export const wsRootFor = (platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): string =>
-	platform === "win32" ? join(env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local"), "piroboros-ws")
-		: platform === "darwin" ? join(homedir(), "Library", "Application Support", "piroboros-ws")
-		: join(env.XDG_STATE_HOME ?? join(homedir(), ".local", "state"), "piroboros-ws");
+export { wsRootFor };
 
 /** The text a hold shows, one per code. */
 export function holdText(code: string | null, detail: string | null): string {
@@ -206,7 +204,7 @@ export class Workspaces {
 		mkdirSync(join(dir, "no-hooks"), { recursive: true });
 		this.cas = new Cas(join(dir, "store.sqlite"), this.now);
 		this.git = new HostGit(options.home, options.gitSpy);
-		this.hash = sha(canonicalize(options.home)).slice(0, 12);
+		this.hash = workspaceHomeHash(options.home);
 		this.wsRoot = options.wsRoot ?? wsRootFor(options.platform);
 		this.nextId = Number((this.cas.stmt("SELECT COALESCE(MAX(id), 0) AS m FROM workspaces").get() as { m: number }).m) + 1;
 		this.writer = new Writer({

@@ -351,11 +351,19 @@ export async function openRuntime(options: RuntimeOptions): Promise<Runtime> {
 		rootExtensions = [guard.extension, base, viewtools, ...(planningOn ? [planning] : []), memoryExtension, codemode.extension, stuck, chat, skills.extension, budget];
 
 		// Merge records a crash left are rolled back or finished before the scheduler can replay any run (the home lock is held).
-		for (const line of await workspaces.recover().catch((error: unknown) => [`workspace recovery: ${reportMessage(error)}`])) notice(line);
 		// A failure to open the store turns telemetry off, visibly; the run goes on without it.
-		if (withDefaults(settings).telemetry) {
-			try { telemetry = await openTelemetry(paths.telemetry); } catch (error) { report(`telemetry off: ${reportMessage(error)}`); }
-		}
+		const telemetryEnabled = withDefaults(settings).telemetry;
+		const [recoveryLines, openedTelemetry] = await Promise.all([
+			workspaces.recover().catch((error: unknown) => [`workspace recovery: ${reportMessage(error)}`]),
+			telemetryEnabled
+				? openTelemetry(paths.telemetry).catch((error: unknown) => {
+						report(`telemetry off: ${reportMessage(error)}`);
+						return undefined;
+					})
+				: Promise.resolve(undefined),
+		]);
+		for (const line of recoveryLines) notice(line);
+		telemetry = openedTelemetry;
 		harness = await openHarness({
 			path: options.persistent === false ? undefined : paths.chat,
 			storage: options.storage,

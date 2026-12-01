@@ -57,6 +57,23 @@ export function pack(bytes: Uint8Array): Packed {
 	return { id, size: bytes.length, codec: "raw", data: bytes };
 }
 
+const CAS_TABLES = [
+	"objects",
+	"commits",
+	"entries",
+	"workspaces",
+	"ws_stat",
+	"conflicts",
+	"merges",
+	"merge_paths",
+	"projects",
+	"layer_projects",
+	"layer_branches",
+	"layer_commits",
+	"layer_entries",
+	"layer_stat",
+] as const;
+
 export class Cas {
 	readonly db: DatabaseSync;
 	private readonly now: () => number;
@@ -66,21 +83,47 @@ export class Cas {
 	constructor(path: string, now: () => number = Date.now) {
 		this.now = now;
 		this.db = new DatabaseSync(path);
-		// auto_vacuum is fixed at file creation: set it before any table and before WAL, and fail loudly on a file that has another mode.
-		this.db.exec("PRAGMA auto_vacuum = INCREMENTAL");
-		const pragma = (name: string): number => Number((this.db.prepare(`PRAGMA ${name}`).get() as Record<string, unknown>)[name]);
-		if (pragma("auto_vacuum") !== 2) throw new Error(`workspace store ${path} is not incremental auto_vacuum`);
-		this.db.exec("PRAGMA journal_mode = WAL");
-		// FULL flushes the WAL at each commit: a merge record and its snapshot are on disk before the first live change they cover.
-		this.db.exec("PRAGMA synchronous = FULL");
-		if (pragma("synchronous") !== 2) throw new Error(`workspace store ${path} is not synchronous=FULL`);
-		this.db.exec("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;");
-		this.db.exec(SCHEMA);
-		// 0.3.1: `cleaned` marks a done merge whose cleanup finished (recover skips it). A store from 0.3.0 gets the column, its done rows read NULL and are cleaned once more.
-		if (!(this.db.prepare("PRAGMA table_info(merges)").all() as { name: string }[]).some((c) => c.name === "cleaned")) this.db.exec("ALTER TABLE merges ADD COLUMN cleaned INTEGER");
-		const statCols = new Set((this.db.prepare("PRAGMA table_info(layer_stat)").all() as { name: string }[]).map((c) => c.name));
-		if (!statCols.has("mtime_ns")) this.db.exec("ALTER TABLE layer_stat ADD COLUMN mtime_ns TEXT");
-		if (!statCols.has("ino")) this.db.exec("ALTER TABLE layer_stat ADD COLUMN ino TEXT");
+		try {
+			// auto_vacuum is fixed at file creation: set it before any table and before WAL, and fail loudly on a file that has another mode.
+			this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA auto_vacuum = INCREMENTAL");
+			const pragma = (name: string): number => Number((this.db.prepare(`PRAGMA ${name}`).get() as Record<string, unknown>)[name]);
+			if (pragma("auto_vacuum") !== 2) throw new Error(`workspace store ${path} is not incremental auto_vacuum`);
+			this.db.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 1000;");
+			// FULL flushes the WAL at each commit: a merge record and its snapshot are on disk before the first live change they cover.
+			this.db.exec("PRAGMA synchronous = FULL");
+			if (pragma("synchronous") !== 2) throw new Error(`workspace store ${path} is not synchronous=FULL`);
+			this.db.exec("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;");
+			const quickCheck = (this.db.prepare("PRAGMA quick_check(1)").get() as { quick_check?: unknown } | undefined)?.quick_check;
+			if (quickCheck !== "ok") throw new Error(`workspace store ${path} failed integrity check: ${String(quickCheck)}`);
+			if (!this.fastSchemaMatches()) {
+				this.db.exec(SCHEMA);
+				// 0.3.1: `cleaned` marks a done merge whose cleanup finished (recover skips it). A store from 0.3.0 gets the column, its done rows read NULL and are cleaned once more.
+				if (!(this.db.prepare("PRAGMA table_info(merges)").all() as { name: string }[]).some((c) => c.name === "cleaned")) this.db.exec("ALTER TABLE merges ADD COLUMN cleaned INTEGER");
+				const statCols = new Set((this.db.prepare("PRAGMA table_info(layer_stat)").all() as { name: string }[]).map((c) => c.name));
+				if (!statCols.has("mtime_ns")) this.db.exec("ALTER TABLE layer_stat ADD COLUMN mtime_ns TEXT");
+				if (!statCols.has("ino")) this.db.exec("ALTER TABLE layer_stat ADD COLUMN ino TEXT");
+			}
+		} catch (error) {
+			try { if (this.db.isOpen) this.db.close(); } catch { /* ignore */ }
+			throw error;
+		}
+	}
+
+	private fastSchemaMatches(): boolean {
+		const tables = new Set(
+			(this.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((r) => r.name),
+		);
+		for (const name of CAS_TABLES) {
+			if (!tables.has(name)) return false;
+		}
+		const mergesCols = new Set(
+			(this.db.prepare("PRAGMA table_info(merges)").all() as { name: string }[]).map((c) => c.name),
+		);
+		if (!mergesCols.has("cleaned")) return false;
+		const statCols = new Set(
+			(this.db.prepare("PRAGMA table_info(layer_stat)").all() as { name: string }[]).map((c) => c.name),
+		);
+		return statCols.has("mtime_ns") && statCols.has("ino");
 	}
 
 	stmt(sql: string): ReturnType<DatabaseSync["prepare"]> {
@@ -94,6 +137,11 @@ export class Cas {
 
 	close(): void {
 		this.stmtCache.clear();
+		try {
+			this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+		} catch {
+			/* ignore checkpoint errors on readonly or closing db */
+		}
 		this.db.close();
 	}
 

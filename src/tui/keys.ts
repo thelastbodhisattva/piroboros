@@ -1,5 +1,5 @@
 import { COMMANDS, type PickEntry } from "./commands.ts";
-import { overlayKey, type OverlayAction } from "./setup.ts";
+import { overlayKey, type OverlayAction } from "./setup-driver.ts";
 
 // Key rules of the chat app. Each function maps one key to an action and touches nothing; the single input
 // handler in app.ts applies the action. Which function sees a key depends on the owner: the overlay while a

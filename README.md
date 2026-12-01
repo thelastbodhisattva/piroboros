@@ -19,7 +19,7 @@ npm install -g piroboros
 piroboros
 ```
 
-With no `main` model set, `piroboros` starts a guided wizard: it checks your environment, lets you search models across all providers, add or manage custom endpoints (`models.json` generated automatically), pick (or skip) a compactor model, choose the main model and sign in, then writes `settings.json` once at the end. `piroboros setup` runs the same wizard later, `piroboros doctor` verifies environment health, and `piroboros update` checks for or installs updates. piroboros has no install hook of its own. Some dependencies (`@google/genai`, `protobufjs`) run install scripts; `--ignore-scripts` is safe to use.
+With no `main` model set, `piroboros` starts a guided wizard: it checks your environment, lets you search models across all providers, add or manage custom endpoints (`models.json` generated automatically), pick (or skip) a compactor model, choose the main model and sign in, then writes `settings.json` once at the end. `piroboros setup` runs the same wizard later, `piroboros doctor` verifies environment health, `piroboros update` checks for or installs updates, and `piroboros uninstall` cleanly removes the global package, `PIROBOROS_HOME`, and workspaces (`--dry-run` previews, `--keep-data` preserves user data). piroboros has no install hook of its own. Some dependencies (`@google/genai`, `protobufjs`) run install scripts; `--ignore-scripts` is safe to use.
 
 The package pins its dependencies to exact versions. The `overrides` in `package.json` apply only to installs made inside this repository; an install of the package resolves the same pins without them.
 
@@ -114,6 +114,7 @@ A compactor on a third-party provider needs your consent (`compactor.allowThirdP
 | `piroboros setup` / `npm run setup` | Runs the guided setup (also available in-chat as `/setup`) |
 | `piroboros doctor` / `npm run doctor` | Checks runtime dependencies, config integrity, and model auth (`/doctor`) |
 | `piroboros update` / `npm run update` | Checks for and applies updates (`--check`, `--yes`, `--manager`; `/update` checks in-chat) |
+| `piroboros uninstall` | Removes global package, `PIROBOROS_HOME`, and home workspaces (`--dry-run`, `--yes`, `--keep-data`, `--manager`) |
 | `--print <message>` | Sends one message and prints the answer |
 | `--model provider/model` | Uses another model for that run only |
 | `--backup <file>` | Writes a copy of the chat database |
@@ -137,13 +138,15 @@ A compactor on a third-party provider needs your consent (`compactor.allowThirdP
 
 ## Architecture & performance
 
-Critical lifecycle, focus, SSE synchronization, and LayerFS workflows run on explicit discriminated-union state machines in `src/state/` paired with TLA+ specifications in `specs/`. Chat rendering uses granular row-level memoization (`framedRows`, `linesOf`, `labelPlan`) with printable-ASCII fast paths, web updates use single-pass snapshot serialization plus RFC 7396 SSE merge-patches (`m` + append-only `la`), and `LayerStore` scans use an in-memory `layer_stat` mirror with live `mtime`/`size` checks and in-flight coalescing.
+Critical lifecycle, focus, SSE synchronization, and LayerFS workflows run on explicit discriminated-union state machines in `src/state/` paired with TLA+ specifications in `specs/` and runtime-to-TLA+ trace parity tests (`src/state/runtime-trace-parity.test.ts`). Atomic state and config writes go through one `fsync`-backed primitive (`src/atomic-fs.ts`) with SQLite startup `quick_check`, bounded WAL checkpointing, and `SIGKILL` crash-durability tests (`src/durability-chaos.test.ts`). The CLI and compiled Web UI server keep strict module isolation (`0` `ink`/`react` modules loaded by `src/web-server.ts` / `dist/web-server.js`, verified in `src/startup-isolation.test.ts`). Chat rendering uses granular row-level memoization (`framedRows`, `linesOf`, `labelPlan`) with printable-ASCII fast paths, web updates use single-pass snapshot serialization plus RFC 7396 SSE merge-patches (`m` + append-only `la`), and `LayerStore` scans use an in-memory `layer_stat` mirror, in-flight coalescing, and recursive `fs.watch` dirty-epoch tracking.
 
-Measured highlights from `benchmarks/bench.ts` (post-consolidation baseline -> current pass, Node v26.12.1):
+Measured highlights (`v0.5.0`, Node v26.12.1):
 
 | Area | Metric | Baseline | Current |
 | --- | --- | ---: | ---: |
-| Startup | Cold `startWeb()` | 1,609.15 ms | 264.28 ms |
+| Startup | Cold `bin/piroboros.mjs --help` | ~3,200 ms | 62.9 ms |
+| Startup | Cold `startWeb()` (`dist/web-server.js`) | 1,609.15 ms | 172.1 ms |
+| Isolation | `ink` / `react` modules in `dist/web-server.js` | coupled | 0 modules |
 | Wire protocol | `GET /` (Brotli) wire size | 29,028 B | 28,534 B |
 | Wire protocol | Live SSE 20-turn stream (`zstd`) | 1,270 B | 1,272 B |
 | Thinking parser | 30-paragraph trace (p50) | 0.53 ms | 0.12 ms |
@@ -153,7 +156,7 @@ Measured highlights from `benchmarks/bench.ts` (post-consolidation baseline -> c
 | TUI rendering | Search-highlighted 60-entry frame (p50) | 0.15 ms | 0.13 ms |
 | Event loop | Mixed-burst event-loop lag (p50 / p95) | 0.82 / 1.62 ms | 0.93 / 1.72 ms |
 | Memory bounds | Post-GC `heapUsed` across 2×183 uncached resize frames | 42.04 MB | 40.05 -> 39.98 MB (-0.07 MB) |
-| Package footprint | `npm pack` tarball / `dist/` compiled JS | 824.5 kB / 2,734.6 KB | 526.6 kB / 1,812.6 KB |
+| Package footprint | `npm pack` tarball / `dist/` compiled JS | 824.5 kB / 2,734.6 KB | 535.5 kB / 1,836.7 KB |
 
 Developer verification and benchmark commands:
 

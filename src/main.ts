@@ -1,32 +1,29 @@
-import { createInterface } from "node:readline/promises";
 import { existsSync, writeSync } from "node:fs";
 import { basename, resolve } from "node:path";
-import { FileCredentialStore } from "./auth.ts";
-import {
-	checkIntegrity, ConfigError, describeIntegrity, ensureHome, getDeviceId, homeOutsideProfileWarning, homePaths, isModelRef, readSettings, recordIntegrity, recordUnrecorded, resolveHome, splitModelRef, type IntegrityReport,
-} from "./config.ts";
-import { acquireLock, EXIT_LOCK_BUSY, LockBusyError } from "./lock.ts";
-import { createAppModels, customProviders, hasAuth, resolveModel, type MutableModels } from "./models.ts";
-import { openRuntime } from "./runtime.ts";
-import { runSetupTui } from "./tui/setup.ts";
-import { createStatusBus, ERROR_HINT, friendlyError, runApp } from "./tui/app.ts";
-import { failureText } from "./chat/turn.ts";
-import { sanitizeTerminal } from "./tui/sanitize.ts";
+import type { IntegrityReport } from "./config.ts";
+import type { DoctorDeps } from "./doctor.ts";
+import type { Storage } from "./durable.ts";
+import type { MutableModels } from "./models.ts";
+import type { runApp } from "./tui/app.ts";
+import { sanitizeTerminal } from "./tui/sanitize-text.ts";
 import { themeSequences, type TuiSurface } from "./tui/theme.ts";
-import { activateTuiTheme, loadAppearance, resolveTuiSurface } from "./tui/appearance.ts";
-import { SETUP_HINT, SetupError } from "./setup.ts";
-import { formatDoctorReport, runDoctor, type DoctorDeps } from "./doctor.ts";
-import { PACKAGE_MANAGERS, runUpdate, type PackageManager, type UpdateDeps } from "./update.ts";
-import { backupDatabase, recentEntries, SessionFailed, type Storage } from "./durable.ts";
+import type { PackageManager, UpdateDeps } from "./update.ts";
+import type { UninstallDeps } from "./uninstall.ts";
 
 // Command line entry. Exit codes: 0 success, 1 runtime failure or cancel, 2 missing requirement or no main
 // model, 3 another process holds the lock, 4 login required, 5 config files changed outside piroboros.
 
-export const EXIT = { ok: 0, failure: 1, requirement: 2, busy: EXIT_LOCK_BUSY, login: 4, tamper: 5, turnFailed: 6 } as const;
+export const EXIT = { ok: 0, failure: 1, requirement: 2, busy: 3, login: 4, tamper: 5, turnFailed: 6 } as const;
+
+const PACKAGE_MANAGERS: readonly PackageManager[] = ["npm", "bun", "pnpm"];
+
+function isSessionFailed(error: unknown): error is Error & { cause?: unknown } {
+	return error instanceof Error && error.name === "SessionFailed";
+}
 
 /** The one line printed when the durable session fails: the storage error that caused it, and how to recover. */
 export function storageFailureLine(error: unknown): string {
-	const cause = error instanceof SessionFailed && error.cause !== undefined ? error.cause : error;
+	const cause = isSessionFailed(error) && error.cause !== undefined ? error.cause : error;
 	return `piroboros: the chat database failed (${cause instanceof Error ? cause.message : String(cause)}); nothing more was saved. Start piroboros again to continue from the last saved state.\n`;
 }
 
@@ -47,6 +44,8 @@ export interface MainDeps {
 	app?: typeof runApp;
 	/** Test seam for `piroboros update`. */
 	updateDeps?: UpdateDeps;
+	/** Test seam for `piroboros uninstall`. */
+	uninstallDeps?: UninstallDeps;
 	/** Test seam for `piroboros doctor`. */
 	doctorDeps?: Partial<DoctorDeps>;
 }
@@ -61,6 +60,11 @@ export const USAGE = [
 	"      --check             check for updates without changing any files",
 	"      --yes, -y           apply update without prompting",
 	"      --manager <name>    package manager to use (npm, bun, pnpm)",
+	"  uninstall               remove piroboros (global package, config, chat database, and workspaces)",
+	"      --dry-run           show what would be removed without deleting anything",
+	"      --yes, -y           uninstall without prompting",
+	"      --keep-data         uninstall the package only; keep PIROBOROS_HOME and workspaces",
+	"      --manager <name>    package manager to use (npm, bun, pnpm)",
 	"  --print <message>       send one message, print the answer, and exit",
 	"      --model <p/m>       use this model for this run only",
 	"      --no-codemode       disable the codemode sandbox tool for this run",
@@ -72,12 +76,14 @@ export const USAGE = [
 ].join("\n");
 
 interface ParsedArgs {
-	command: "tui" | "setup" | "doctor" | "update" | "print" | "backup" | "help";
+	command: "tui" | "setup" | "doctor" | "update" | "uninstall" | "print" | "backup" | "help";
 	message?: string;
 	model?: string;
 	noCodemode?: boolean;
 	file?: string;
 	check?: boolean;
+	dryRun?: boolean;
+	keepData?: boolean;
 	yes?: boolean;
 	manager?: PackageManager;
 	error?: string;
@@ -129,12 +135,45 @@ function parse(argv: readonly string[]): ParsedArgs {
 		}
 		return { command: "update", ...(check ? { check } : {}), ...(yes ? { yes } : {}), ...(manager === undefined ? {} : { manager }) };
 	}
+	if (args[0] === "uninstall") {
+		if (model !== undefined || noCodemode) return { command: "help", error: "--model and --no-codemode cannot be used with uninstall" };
+		let dryRun = false;
+		let yes = false;
+		let keepData = false;
+		let manager: PackageManager | undefined;
+		for (let i = 1; i < args.length; i += 1) {
+			const flag = args[i]!;
+			if (flag === "--dry-run") dryRun = true;
+			else if (flag === "--yes" || flag === "-y") yes = true;
+			else if (flag === "--keep-data") keepData = true;
+			else if (flag === "--manager") {
+				const raw = args[i + 1];
+				if (raw === undefined || !(PACKAGE_MANAGERS as readonly string[]).includes(raw)) {
+					return { command: "help", error: `--manager must be one of: ${PACKAGE_MANAGERS.join(", ")}` };
+				}
+				manager = raw as PackageManager;
+				i += 1;
+			} else if (flag === "--help" || flag === "-h") {
+				return { command: "help" };
+			} else {
+				return { command: "help", error: `unknown uninstall flag: ${flag}` };
+			}
+		}
+		return {
+			command: "uninstall",
+			...(dryRun ? { dryRun } : {}),
+			...(yes ? { yes } : {}),
+			...(keepData ? { keepData } : {}),
+			...(manager === undefined ? {} : { manager }),
+		};
+	}
 	if (args[0] === "--print") return args[1] === undefined ? { command: "help", error: "--print needs a message" } : { command: "print", message: args.slice(1).join(" "), model, ...(noCodemode ? { noCodemode } : {}) };
 	if (args[0] === "--backup") return args[1] === undefined ? { command: "help", error: "--backup needs a file path" } : { command: "backup", file: args[1] };
 	return { command: "help", error: `unknown argument: ${args[0]}` };
 }
 
 async function defaultAsk(question: string): Promise<boolean> {
+	const { createInterface } = await import("node:readline/promises");
 	const rl = createInterface({ input: process.stdin, output: process.stdout });
 	try {
 		return /^y/iu.test((await rl.question(`${question} [y/N] `)).trim());
@@ -146,6 +185,7 @@ async function defaultAsk(question: string): Promise<boolean> {
 /** Show the files that changed outside piroboros and ask. On yes the new state is recorded, so the checked write accepts it. */
 export async function acceptConfigChanges(home: string, integrity: IntegrityReport, ask: (question: string) => Promise<boolean>, err: (text: string) => void): Promise<boolean> {
 	if (!integrity.tampered) return true;
+	const { describeIntegrity, recordIntegrity } = await import("./config.ts");
 	err(`config files changed outside piroboros:\n${describeIntegrity(integrity)}\n`);
 	if (!(await ask("Accept these changes and continue?"))) return false;
 	recordIntegrity(home);
@@ -201,8 +241,20 @@ export async function main(argv: readonly string[], deps: MainDeps = {}): Promis
 		return parsed.error ? EXIT.requirement : EXIT.ok;
 	}
 	if (parsed.command === "update" && parsed.check === true) {
+		const { runUpdate } = await import("./update.ts");
 		return runUpdate({ check: true, yes: parsed.yes, manager: parsed.manager }, { env, isTTY: tty, out, err, ask, ...deps.updateDeps });
 	}
+	if (parsed.command === "uninstall") {
+		const { runUninstall } = await import("./uninstall.ts");
+		return runUninstall(
+			{ dryRun: parsed.dryRun, yes: parsed.yes, keepData: parsed.keepData, manager: parsed.manager },
+			{ profile: deps.profile, env, isTTY: tty, out, err, ask, ...deps.uninstallDeps },
+		);
+	}
+
+	const {
+		checkIntegrity, ConfigError, describeIntegrity, ensureHome, getDeviceId, homeOutsideProfileWarning, homePaths, isModelRef, readSettings, recordUnrecorded, resolveHome, splitModelRef,
+	} = await import("./config.ts");
 
 	let home: string;
 	try {
@@ -213,6 +265,7 @@ export async function main(argv: readonly string[], deps: MainDeps = {}): Promis
 		return EXIT.requirement;
 	}
 	if (parsed.command === "doctor") {
+		const { formatDoctorReport, runDoctor } = await import("./doctor.ts");
 		const report = await runDoctor({
 			home,
 			profile: deps.profile,
@@ -224,6 +277,7 @@ export async function main(argv: readonly string[], deps: MainDeps = {}): Promis
 		return report.ok ? EXIT.ok : EXIT.failure;
 	}
 	const paths = homePaths(home);
+	const { acquireLock, LockBusyError } = await import("./lock.ts");
 
 	let lock;
 	try {
@@ -237,19 +291,17 @@ export async function main(argv: readonly string[], deps: MainDeps = {}): Promis
 	}
 	try {
 		if (parsed.command === "update") {
+			const { runUpdate } = await import("./update.ts");
 			return await runUpdate({ check: false, yes: parsed.yes, manager: parsed.manager }, { env, isTTY: tty, out, err, ask, ...deps.updateDeps });
 		}
 		recordUnrecorded(home);
 		const integrity = checkIntegrity(home);
-		const store = new FileCredentialStore(paths.auth, paths.authLock, (message) => err(`piroboros: ${message}\n`));
-		const models = deps.models ?? createAppModels(store);
-		const warning = homeOutsideProfileWarning(home, deps.profile);
-		const custom = customProviders(models, home);
 
 		if (parsed.command === "backup") {
 			if (!existsSync(paths.chat)) { err("piroboros: there is no chat database to back up yet\n"); return EXIT.failure; }
 			const target = resolve(parsed.file!);
 			if (existsSync(target)) { err(`piroboros: ${target} already exists; choose a new file name\n`); return EXIT.failure; }
+			const { backupDatabase } = await import("./durable.ts");
 			try {
 				backupDatabase(paths.chat, target);
 			} catch (error) {
@@ -259,6 +311,15 @@ export async function main(argv: readonly string[], deps: MainDeps = {}): Promis
 			out(`backup written to ${target}\n`);
 			return EXIT.ok;
 		}
+
+		const [{ FileCredentialStore }, { createAppModels, customProviders, hasAuth, resolveModel }] = await Promise.all([
+			import("./auth.ts"),
+			import("./models.ts"),
+		]);
+		const store = new FileCredentialStore(paths.auth, paths.authLock, (message) => err(`piroboros: ${message}\n`));
+		const models = deps.models ?? createAppModels(store);
+		const warning = homeOutsideProfileWarning(home, deps.profile);
+		const custom = customProviders(models, home);
 
 		// An invalid models.json is not fatal: start without custom providers and say why.
 		const loaded = custom.reload();
@@ -273,6 +334,10 @@ export async function main(argv: readonly string[], deps: MainDeps = {}): Promis
 		if (parsed.command === "setup") {
 			if (warning) err(`warning: ${warning}\n`);
 			if (!(await acceptChanges())) return EXIT.tamper;
+			const [{ SetupError }, { runSetupTui }] = await Promise.all([
+				import("./setup.ts"),
+				import("./tui/setup.ts"),
+			]);
 			try {
 				const result = await runSetupTui({ home, models, store, deviceId: () => getDeviceId(home), existing: readSettings(home), env, custom });
 				if (result.status === "cancelled") { err("setup cancelled; no settings were written\n"); return EXIT.failure; }
@@ -291,12 +356,19 @@ export async function main(argv: readonly string[], deps: MainDeps = {}): Promis
 		}
 
 		if (parsed.command === "print") {
+			const { SETUP_HINT } = await import("./setup.ts");
 			const settings = readSettings(home);
 			const ref = parsed.model ?? settings.main;
 			if (ref === undefined) { err(`piroboros: no main model is set; ${SETUP_HINT}\n`); return EXIT.requirement; }
 			if (!isModelRef(ref)) { err('piroboros: the model must be written as "provider/model"\n'); return EXIT.requirement; }
 			if (resolveModel(models, ref) === undefined) { err(`piroboros: unknown model ${ref}\n`); return EXIT.requirement; }
 			if (!(await hasAuth(models, splitModelRef(ref).provider))) { err("piroboros: login required: piroboros setup or /login <id>\n"); return EXIT.login; }
+			const [{ openRuntime }, { recentEntries, SessionFailed }, { failureText }, { ERROR_HINT, friendlyError }] = await Promise.all([
+				import("./runtime.ts"),
+				import("./durable.ts"),
+				import("./chat/turn.ts"),
+				import("./tui/session-core.ts"),
+			]);
 			const rt = await openRuntime({ home, models, customProviders: custom, cwd: deps.cwd, profile: deps.profile, env, main: ref, ...(parsed.noCodemode ? { noCodemode: true } : {}), storage: deps.storage, onReport: (m) => err(`piroboros: ${m}\n`) });
 			// No terminal to ask: project skills that were never answered stay out, and nothing is recorded.
 			const unanswered = rt.skills.state().pending.length;
@@ -341,9 +413,16 @@ export async function main(argv: readonly string[], deps: MainDeps = {}): Promis
 		const configured = parsed.model ?? readSettings(home).main;
 		if (configured === undefined || resolveModel(models, configured) === undefined) {
 			if (configured !== undefined) err(`piroboros: the main model ${configured} is not available${modelsProblem === undefined ? "" : `:\n${modelsProblem}`}\nopening setup\n`);
+			const { runSetupTui } = await import("./tui/setup.ts");
 			const result = await runSetupTui({ home, models, store, deviceId: () => getDeviceId(home), existing: readSettings(home), env, custom });
 			if (result.status === "cancelled") return EXIT.failure;
 		}
+		const [{ openRuntime }, { createStatusBus }, appMod, appearanceMod] = await Promise.all([
+			import("./runtime.ts"),
+			import("./tui/session-core.ts"),
+			deps.app === undefined ? import("./tui/app.ts") : Promise.resolve(undefined),
+			deps.app === undefined && process.stdout.isTTY ? import("./tui/appearance.ts") : Promise.resolve(undefined),
+		]);
 		const bus = createStatusBus();
 		const rt = await openRuntime({ home, models, customProviders: custom, cwd: deps.cwd, profile: deps.profile, env, ...(parsed.model === undefined ? {} : { main: parsed.model }), ...(parsed.noCodemode ? { noCodemode: true } : {}), onStatus: (s) => bus.set(s), onRestore: (text) => bus.restore(text), onReport: (m) => bus.set({ kind: "error", message: m }) });
 		let resetTheme: (() => void) | undefined;
@@ -355,13 +434,13 @@ export async function main(argv: readonly string[], deps: MainDeps = {}): Promis
 			const compactor = rt.compactor.state();
 			if (compactor.label === "not configured") banners.push("compactor: not configured");
 			else if (compactor.label === "disabled") banners.push(`compactor disabled: ${compactor.reason ?? "no reason recorded"}`);
-			if (deps.app === undefined && process.stdout.isTTY) {
+			if (appearanceMod !== undefined && process.stdout.isTTY) {
 				process.stdout.write(`\u{1B}]0;${windowTitle(deps.cwd ?? process.cwd())}\u{7}`);
-				const appAppearance = loadAppearance(home);
-				activateTuiTheme(appAppearance.theme);
-				resetTheme = applyTheme(env, true, undefined, resolveTuiSurface(appAppearance));
+				const appAppearance = appearanceMod.loadAppearance(home);
+				appearanceMod.activateTuiTheme(appAppearance.theme);
+				resetTheme = applyTheme(env, true, undefined, appearanceMod.resolveTuiSurface(appAppearance));
 			}
-			const outcome = await (deps.app ?? runApp)(rt, banners, bus);
+			const outcome = await (deps.app ?? appMod!.runApp)(rt, banners, bus);
 			if (outcome !== undefined) { err(storageFailureLine(outcome.failed)); return EXIT.failure; }
 		} finally {
 			resetTheme?.();

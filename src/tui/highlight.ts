@@ -1,7 +1,7 @@
 import pc from "picocolors";
 import stringWidth from "string-width";
 import { LruCache, SegmentedLruCache } from "../web-perf.ts";
-import { sanitizeTerminal } from "./sanitize.ts";
+import { sanitizeTerminal } from "./sanitize-text.ts";
 import { onThemeChange, SYNTAX, THEME } from "./theme.ts";
 import { clip, fastWidth, isAsciiPrintable, wrap, type FrameLine, type Span } from "./viewport.ts";
 
@@ -444,18 +444,14 @@ export function wrapSpans(spans: readonly Span[], width: number): Span[][] {
 }
 
 const spanLinesCache = new SegmentedLruCache<string, Span[][]>(256, { name: "tui.spanLinesCache", file: "src/tui/highlight.ts" });
-const segmentsCache = new SegmentedLruCache<string, HighlightedSegment[]>(256, { name: "tui.segmentsCache", file: "src/tui/highlight.ts" });
-const messageRowsCache = new SegmentedLruCache<string, FrameLine[]>(512, { name: "tui.messageRowsCache", file: "src/tui/highlight.ts" });
 
 export function clearHighlightCaches(): void {
 	spanLinesCache.clear();
-	segmentsCache.clear();
-	messageRowsCache.clear();
 	messageBlocksCache.clear();
 }
 
-export function highlightCacheSizes(): { spanLines: number; segments: number; messageRows: number } {
-	return { spanLines: spanLinesCache.size, segments: segmentsCache.size, messageRows: messageRowsCache.size };
+export function highlightCacheSizes(): { spanLines: number; messageBlocks: number } {
+	return { spanLines: spanLinesCache.size, messageBlocks: messageBlocksCache.size };
 }
 onThemeChange(clearHighlightCaches);
 
@@ -508,14 +504,14 @@ export function highlightCodeFrameLines(code: string, lang: string, width: numbe
 export function messageFrameRows(text: string, width: number, opts: { indent?: string; defaultColor?: string } = {}): FrameLine[] {
 	const indent = opts.indent ?? "";
 	const bodyW = Math.max(1, width);
-	const key = text.length <= 16_384 ? `${bodyW}\0${indent}\0${opts.defaultColor ?? ""}\0${text}` : "";
-	if (key) { const hit = messageRowsCache.get(key); if (hit !== undefined) return hit; }
 	const pushText = (out: FrameLine[], s: string) => {
 		for (const row of wrap(s, bodyW)) out.push(opts.defaultColor ? { text: indent + row, color: opts.defaultColor } : { text: indent + row });
 	};
 	const out: FrameLine[] = [];
 	if (text.includes("```") || text.includes("~~~")) {
-		const blocks = key ? (messageBlocksCache.get(text) ?? (() => { const b = parseMessageBlocks(text); messageBlocksCache.set(text, b); return b; })()) : parseMessageBlocks(text);
+		const blocks = text.length <= 16_384
+			? (messageBlocksCache.get(text) ?? (() => { const b = parseMessageBlocks(text); messageBlocksCache.set(text, b); return b; })())
+			: parseMessageBlocks(text);
 		for (const b of blocks) {
 			if (b.kind === "text") pushText(out, b.text);
 			else out.push(...highlightCodeFrameLines(b.code, b.lang, bodyW, b.closed, indent));
@@ -523,18 +519,16 @@ export function messageFrameRows(text: string, width: number, opts: { indent?: s
 	} else {
 		pushText(out, text);
 	}
-	if (key) messageRowsCache.set(key, out);
 	return out;
 }
 
 export function renderMessageSegments(text: string): HighlightedSegment[] {
-	const cacheable = text.length <= 65_536;
-	if (cacheable) { const hit = segmentsCache.get(text); if (hit !== undefined) return hit; }
-	const result: HighlightedSegment[] = parseMessageBlocks(text).map((block) =>
+	const blocks = text.length <= 65_536
+		? (messageBlocksCache.get(text) ?? (() => { const b = parseMessageBlocks(text); messageBlocksCache.set(text, b); return b; })())
+		: parseMessageBlocks(text);
+	return blocks.map((block) =>
 		block.kind === "text"
 			? { kind: "text", text: block.text }
 			: { kind: "code", lang: block.lang, displayLang: normalizeLang(block.lang) || "code", code: block.code, closed: block.closed, lines: highlightedSpanLines(block.code, block.lang) },
 	);
-	if (cacheable) segmentsCache.set(text, result);
-	return result;
 }

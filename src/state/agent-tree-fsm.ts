@@ -1,5 +1,6 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, unlinkSync } from "node:fs";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
+import { writeTextAtomic } from "../atomic-fs.ts";
 import { formatReport, REPORT_MAX } from "../conclave/report.ts";
 import { UNICODE_SPACES } from "../paths.ts";
 import { redactSensitive } from "../redact.ts";
@@ -1398,18 +1399,14 @@ export class AgentTreeController {
 
 	private persistTraces(): void {
 		if (!this.traceFile) return;
-		const tmp = `${this.traceFile}.tmp-${process.pid}-${++traceWriteSeq}`;
 		try {
-			mkdirSync(dirname(this.traceFile), { recursive: true });
 			const payload: PersistedTraceStore = {
 				version: 1,
 				traces: [...this.traces.values()].slice(-this.maxTraces),
 				evictedIds: [...this.evictedIds].slice(-MAX_EVICTED_TRACE_IDS),
 			};
-			writeFileSync(tmp, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
-			renameSync(tmp, this.traceFile);
+			writeTextAtomic(this.traceFile, JSON.stringify(payload), 0o600);
 		} catch {
-			try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
 			// Best-effort persistence: never crash an agent turn on trace-store I/O errors.
 		}
 	}

@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, watch, type FSWatcher } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -41,7 +41,7 @@ import {
 	type Flow,
 	type Line,
 	type StatusInput,
-} from "./tui/app.ts";
+} from "./tui/session-core.ts";
 import { suggest, type LoginOption, type ModelOption } from "./tui/commands.ts";
 import {
 	deleteBackgroundImage,
@@ -54,9 +54,9 @@ import {
 	type AppearanceConfig,
 } from "./tui/appearance.ts";
 import { renderMessageSegments } from "./tui/highlight.ts";
-import { formatDuration, paneVisible, readPane, seatsOf, textOf, type PaneModel } from "./tui/pane.ts";
-import { memoryText, webText, type PanelData } from "./tui/panel.ts";
-import { createSetupDriver, visibleOptions } from "./tui/setup.ts";
+import { formatDuration, paneVisible, readPane, seatsOf, textOf, type PaneModel } from "./tui/pane-model.ts";
+import { memoryText, webText, type PanelData } from "./tui/panel-model.ts";
+import { createSetupDriver, visibleOptions } from "./tui/setup-driver.ts";
 import { THEME } from "./tui/theme.ts";
 import { thinkingBlocksOf } from "./tui/thinking/state.ts";
 import { thinkingLines } from "./tui/thinking/view.ts";
@@ -80,7 +80,7 @@ import {
 } from "./web-perf.ts";
 import { BroadcastCoordinator } from "./state/broadcast.ts";
 import { renderWebHtml } from "./web-ui.ts";
-import { LayerError } from "./ws/layers.ts";
+import { LayerError, SKIP_DIRS } from "./ws/layers.ts";
 
 export const DEFAULT_HOST = "127.0.0.1";
 const MIN_BROADCAST_INTERVAL_MS = 20;
@@ -101,14 +101,14 @@ function getStaticHtmlAssetAsync(): Promise<PrecompressedAsset> {
 			const [br, gz] = await Promise.all([
 				brotliCompressAsync(raw, {
 					params: {
-						[zlibConstants.BROTLI_PARAM_QUALITY]: 6,
+						[zlibConstants.BROTLI_PARAM_QUALITY]: 4,
 						[zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
 					},
 				}),
-				gzipAsync(raw, { level: 6 }),
+				gzipAsync(raw, { level: 1 }),
 			]);
 			const asset: PrecompressedAsset = { raw, br, gzip: gz, etag: makeEtag(raw) };
-			// Upgrade to max-ratio q=11 Brotli asynchronously off the boot critical path.
+			// Upgrade to max-ratio q=11 Brotli and level-9 Gzip asynchronously off the boot critical path.
 			const timer = setTimeout(() => {
 				void brotliCompressAsync(raw, {
 					params: {
@@ -117,6 +117,9 @@ function getStaticHtmlAssetAsync(): Promise<PrecompressedAsset> {
 					},
 				}).then((maxBr) => {
 					if (maxBr.length < asset.br.length) asset.br = maxBr;
+				}, () => {});
+				void gzipAsync(raw, { level: 9 }).then((maxGz) => {
+					if (maxGz.length < asset.gzip.length) asset.gzip = maxGz;
 				}, () => {});
 			}, 300);
 			timer.unref();
@@ -591,6 +594,7 @@ export function resolveServerHome(explicitHome?: string): { home: string; epheme
 
 export interface WebServerOptions extends WebBindOptions {
 	home?: string;
+	cwd?: string;
 	sseMaxBufferedBytes?: number;
 	sseKeepaliveMs?: number;
 	onBuildSnapshot?: (durableDirty: boolean) => void | Promise<void>;
@@ -610,9 +614,7 @@ export interface WebServerInstance {
 }
 
 export async function startWeb(options: WebServerOptions = {}): Promise<WebServerInstance> {
-	// Begin asynchronous HTML minification & Brotli/Gzip pre-compression immediately in parallel with runtime startup.
-	const htmlAssetPromise = getStaticHtmlAssetAsync();
-	const serverCwd = process.cwd();
+	const serverCwd = options.cwd ?? process.cwd();
 	const canonicalServerCwd = canonicalize(serverCwd);
 	const bind = resolveWebBindConfig(options);
 	const bindHostLower = bind.host.trim().toLowerCase();
@@ -671,7 +673,7 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 		home: activeHome,
 		models,
 		customProviders: custom,
-		cwd: process.cwd(),
+		cwd: serverCwd,
 		env: process.env,
 		onStatus: (s) => bus.set(s),
 		onRestore: (text) => bus.restore(text),
@@ -682,14 +684,21 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 	if (compactorState.label === "not configured") banners.push("compactor: not configured");
 	else if (compactorState.label === "disabled") banners.push(`compactor disabled: ${compactorState.reason ?? "no reason recorded"}`);
 
-	// Load static Conclave member descriptions so the Session/Conclave right panel always shows them.
-	const defaultDescriptions: Record<string, string> = {};
-	try {
-		const defs = loadDefinitions();
-		for (const [seat, def] of defs.agents.entries()) defaultDescriptions[seat] = def.description;
-	} catch {
-		// ignore if agent definitions are unavailable
-	}
+	// Lazily load Conclave member descriptions on first snapshot instead of blocking startWeb().
+	let defaultDescriptions: Record<string, string> | undefined;
+	const getDefaultDescriptions = (): Record<string, string> => {
+		if (defaultDescriptions === undefined) {
+			const map: Record<string, string> = {};
+			try {
+				const defs = loadDefinitions();
+				for (const [seat, def] of defs.agents.entries()) map[seat] = def.description;
+			} catch {
+				// ignore if agent definitions are unavailable
+			}
+			defaultDescriptions = map;
+		}
+		return defaultDescriptions;
+	};
 
 	const keyMissing = missingKeyCheck(rt.paths.auth);
 	let restoredInputState: { seq: number; text: string } | undefined;
@@ -760,6 +769,26 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 				parts: string[];
 		  }
 		| undefined;
+	let cachedLayerBrief: Awaited<ReturnType<Runtime["layers"]["brief"]>> | undefined;
+	let layerBriefDirty = true;
+	let layerBriefRefreshing = false;
+	const scheduleLayerBriefRefresh = (): void => {
+		if (!layerBriefDirty || layerBriefRefreshing || shuttingDown) return;
+		layerBriefRefreshing = true;
+		layerBriefDirty = false;
+		void rt.layers.brief(canonicalServerCwd, { targetAlreadyCanonical: true }).then(
+			(brief) => {
+				layerBriefRefreshing = false;
+				if (shuttingDown) return;
+				const prev = cachedLayerBrief;
+				cachedLayerBrief = brief;
+				if (JSON.stringify(prev) !== JSON.stringify(brief)) coordinator.markDirty("meta", true);
+			},
+			() => {
+				layerBriefRefreshing = false;
+			},
+		);
+	};
 	let cachedHeaderState: { running: boolean; status: TurnStatus; value: ReturnType<typeof headerWords> } | undefined;
 	let cachedStandingState:
 		| { growing: string | undefined; compactorNote: string | undefined; bannersLen: number; items: readonly string[] }
@@ -800,7 +829,40 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 	});
 	const suggestSearchCache = new LruCache<string, CachedEncodedPayload>(64);
 	let skillsCache: (CachedEncodedPayload & { rev: number }) | undefined;
-	let lastLayersCache: { rawStr: string; entry: CachedEncodedPayload } | undefined;
+	let lastLayersCache: { epoch: number; at: number; rawStr: string; entry: CachedEncodedPayload } | undefined;
+	let layersWatchEpoch = 1;
+	let watchActive = false;
+	let watchInitialized = false;
+	let layersWatcher: FSWatcher | undefined;
+	const markLayersWatchDirty = (): void => {
+		layersWatchEpoch += 1;
+		layerBriefDirty = true;
+	};
+	const shouldIgnoreWatchEvent = (filename: string | Buffer | null | undefined): boolean => {
+		if (typeof filename !== "string" || filename === "") return false;
+		const parts = filename.split(/[\\/]/u);
+		for (const part of parts) {
+			if (part !== "" && SKIP_DIRS.has(part)) return true;
+		}
+		return false;
+	};
+	const ensureLayersWatcher = (): void => {
+		if (watchInitialized || shuttingDown) return;
+		watchInitialized = true;
+		try {
+			layersWatcher = watch(canonicalServerCwd, { recursive: true }, (_eventType, filename) => {
+				if (shouldIgnoreWatchEvent(filename)) return;
+				markLayersWatchDirty();
+			});
+			layersWatcher.on("error", () => {
+				watchActive = false;
+			});
+			layersWatcher.unref();
+			watchActive = true;
+		} catch {
+			watchActive = false;
+		}
+	};
 	const invalidateSuggestCaches = (): void => {
 		suggestRev += 1;
 		cachedModels = undefined;
@@ -889,15 +951,18 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 		coordinator.markDirty("meta", true);
 	};
 
-	// Mention ambient providers if no main model is configured yet.
+	let shuttingDown = false;
+
+	// Mention ambient providers asynchronously if no main model is configured yet so cold boot is never delayed.
 	if (rt.settings().main === undefined) {
 		const providers = providerChoices(rt.models);
-		const authFlags = await Promise.all(providers.map((p) => hasAuth(rt.models, p.id)));
-		const readyProviders = providers.filter((_p, i) => authFlags[i]).map((p) => p.id);
-		if (readyProviders.length > 0) {
-			notes.push(`Ambient credentials detected for: ${readyProviders.join(", ")}. Type /model to pick a main model.`);
-			notesSnapshot = [...notes];
-		}
+		void Promise.all(providers.map((p) => hasAuth(rt.models, p.id))).then((authFlags) => {
+			if (shuttingDown) return;
+			const readyProviders = providers.filter((_p, i) => authFlags[i]).map((p) => p.id);
+			if (readyProviders.length > 0) {
+				addNote(`Ambient credentials detected for: ${readyProviders.join(", ")}. Type /model to pick a main model.`);
+			}
+		}, () => {});
 	}
 	scheduleUpdateCheck(activeHome, (hint) => {
 		if (!banners.includes(hint.summary)) {
@@ -1101,7 +1166,8 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 			outcome: pane !== undefined && !visible ? pane.outcome : undefined,
 		};
 
-		const describe = pane?.descriptions === undefined ? defaultDescriptions : { ...defaultDescriptions, ...pane.descriptions };
+		const defaults = getDefaultDescriptions();
+		const describe = pane?.descriptions === undefined ? defaults : { ...defaults, ...pane.descriptions };
 		let members: Array<{ name: string; state: string; meta?: string; description?: string }>;
 		if (!visible && cachedIdleMembers !== undefined && cachedIdleDescriptions === pane?.descriptions) {
 			members = cachedIdleMembers;
@@ -1225,7 +1291,8 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 
 		const restoredInput = restoredInputState;
 
-		const layerBrief = await rt.layers.brief(canonicalServerCwd, { targetAlreadyCanonical: true }).catch(() => undefined);
+		scheduleLayerBriefRefresh();
+		const layerBrief = cachedLayerBrief;
 		const cmSummary = rt.codemode.summary();
 		const memTxt = memoryText(panelData.memory);
 		const webTxt = webText(panelData.web);
@@ -1423,7 +1490,10 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 	});
 	const stopThinking = rt.thinking.subscribe(() => coordinator.markDirty("meta", true));
 	const stopDriver = driver.subscribe(() => coordinator.markDirty("meta", true));
-	const stopLayers = rt.layers.subscribe(() => coordinator.markDirty("meta", true));
+	const stopLayers = rt.layers.subscribe(() => {
+		markLayersWatchDirty();
+		coordinator.markDirty("meta", true);
+	});
 	void rt.fatal.then(() => {
 		for (const entry of [...sseClients.values()]) entry.cleanup();
 		coordinator.close((res) => {
@@ -1431,40 +1501,99 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 		});
 	});
 
-	// Await pre-compressed static HTML (computed asynchronously in parallel with openRuntime) and warm initial snapshot.
-	const htmlAsset = await htmlAssetPromise;
-	function makeHtmlVariant<K extends ContentEncoding>(getBody: () => Buffer, encoding: K) {
-		const etag = encodedEtag(htmlAsset.etag, encoding);
-		const hdrs304: Record<string, string> = { ETag: etag, "Cache-Control": "no-cache", Vary: "Accept-Encoding", ...HTML_SECURITY_HEADERS };
-		let cachedBody: Buffer | undefined;
-		let cachedHdrs200: Record<string, string> | undefined;
-		const getMeta = () => {
-			const body = getBody();
-			if (body !== cachedBody || cachedHdrs200 === undefined) {
-				cachedBody = body;
-				cachedHdrs200 = {
-					"Content-Type": "text/html; charset=utf-8",
-					"Content-Length": String(body.length),
-					"Cache-Control": "no-cache",
-					ETag: etag,
-					Vary: "Accept-Encoding",
-					...HTML_SECURITY_HEADERS,
-					...(encoding !== "identity" ? { "Content-Encoding": encoding } : {}),
-				};
-			}
-			return { body, hdrs200: cachedHdrs200 };
-		};
-		return { encoding, etag, hdrs304, getMeta };
+	interface HtmlVariant {
+		encoding: ContentEncoding;
+		etag: string;
+		hdrs304: Record<string, string>;
+		getMeta: () => { body: Buffer; hdrs200: Record<string, string> };
 	}
-	const htmlVariants = {
-		br: makeHtmlVariant(() => htmlAsset.br, "br"),
-		gzip: makeHtmlVariant(() => htmlAsset.gzip, "gzip"),
-		zstd: htmlAsset.zstd !== undefined ? makeHtmlVariant(() => htmlAsset.zstd!, "zstd") : undefined,
-		identity: makeHtmlVariant(() => htmlAsset.raw, "identity"),
+	interface HtmlVariants {
+		br: HtmlVariant;
+		gzip: HtmlVariant;
+		zstd?: HtmlVariant;
+		identity: HtmlVariant;
+	}
+	let htmlVariants: HtmlVariants | undefined;
+	let htmlVariantsPromise: Promise<HtmlVariants> | undefined;
+	const ensureHtmlVariants = (): Promise<HtmlVariants> => {
+		if (htmlVariants !== undefined) return Promise.resolve(htmlVariants);
+		if (htmlVariantsPromise === undefined) {
+			htmlVariantsPromise = getStaticHtmlAssetAsync().then((htmlAsset) => {
+				function makeHtmlVariant<K extends ContentEncoding>(getBody: () => Buffer, encoding: K): HtmlVariant {
+					const etag = encodedEtag(htmlAsset.etag, encoding);
+					const hdrs304: Record<string, string> = { ETag: etag, "Cache-Control": "no-cache", Vary: "Accept-Encoding", ...HTML_SECURITY_HEADERS };
+					let cachedBody: Buffer | undefined;
+					let cachedHdrs200: Record<string, string> | undefined;
+					const getMeta = () => {
+						const body = getBody();
+						if (body !== cachedBody || cachedHdrs200 === undefined) {
+							cachedBody = body;
+							cachedHdrs200 = {
+								"Content-Type": "text/html; charset=utf-8",
+								"Content-Length": String(body.length),
+								"Cache-Control": "no-cache",
+								ETag: etag,
+								Vary: "Accept-Encoding",
+								...HTML_SECURITY_HEADERS,
+								...(encoding !== "identity" ? { "Content-Encoding": encoding } : {}),
+							};
+						}
+						return { body, hdrs200: cachedHdrs200 };
+					};
+					return { encoding, etag, hdrs304, getMeta };
+				}
+				const built: HtmlVariants = {
+					br: makeHtmlVariant(() => htmlAsset.br, "br"),
+					gzip: makeHtmlVariant(() => htmlAsset.gzip, "gzip"),
+					zstd: htmlAsset.zstd !== undefined ? makeHtmlVariant(() => htmlAsset.zstd!, "zstd") : undefined,
+					identity: makeHtmlVariant(() => htmlAsset.raw, "identity"),
+				};
+				htmlVariants = built;
+				return built;
+			});
+		}
+		return htmlVariantsPromise;
 	};
 
-	// Warm initial snapshot before accepting traffic so the very first client gets an instant hit.
-	await coordinator.getSnapshot();
+	const sendHtmlResponse = (req: IncomingMessage, res: ServerResponse, variants: HtmlVariants, shouldMintCookies: boolean): void => {
+		const negotiated = negotiateEncoding(req.headers["accept-encoding"]);
+		const variant =
+			negotiated === "br"
+				? variants.br
+				: negotiated === "gzip"
+					? variants.gzip
+					: negotiated === "zstd" && variants.zstd !== undefined
+						? variants.zstd
+						: variants.identity;
+		if (!shouldMintCookies) {
+			if (etagMatches(req.headers["if-none-match"], variant.etag)) {
+				res.writeHead(304, variant.hdrs304);
+				res.end();
+				return;
+			}
+			const { body, hdrs200 } = variant.getMeta();
+			res.writeHead(200, hdrs200);
+			res.end(body);
+			return;
+		}
+		const { body } = variant.getMeta();
+		const secureAttr = bind.remote || req.headers["x-forwarded-proto"] === "https" ? "; Secure" : "";
+		const headers: Record<string, string | string[]> = {
+			"Content-Type": "text/html; charset=utf-8",
+			"Content-Length": String(body.length),
+			"Cache-Control": "no-store",
+			ETag: variant.etag,
+			Vary: "Accept-Encoding",
+			...HTML_SECURITY_HEADERS,
+			"Set-Cookie": [
+				`piroboros_session=${sessionToken}; HttpOnly; SameSite=Strict; Path=/${secureAttr}`,
+				`piroboros_csrf=${csrfToken}; SameSite=Strict; Path=/${secureAttr}`,
+			],
+		};
+		if (variant.encoding !== "identity") headers["Content-Encoding"] = variant.encoding;
+		res.writeHead(200, headers);
+		res.end(body);
+	};
 
 	const sendServerError = (req: IncomingMessage, res: ServerResponse, error: unknown): void => {
 		if (!res.headersSent) {
@@ -1828,16 +1957,28 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 					return undefined;
 				};
 				const sendLayerResult = async (result?: unknown): Promise<void> => {
+					ensureLayersWatcher();
+					markLayersWatchDirty();
+					const epochBefore = layersWatchEpoch;
 					const status = await rt.layers.status(project, 25, { targetAlreadyCanonical: true });
+					const rawStr = JSON.stringify(status);
+					const cacheEpoch = watchActive && layersWatchEpoch === epochBefore ? epochBefore : -1;
+					const raw = Buffer.from(rawStr, "utf8");
+					lastLayersCache = { epoch: cacheEpoch, at: Date.now(), rawStr, entry: { raw, etag: makeEtag(raw) } };
 					sendCompressedJson(req, res, 200, result === undefined ? { ok: true, status } : { ok: true, result, status });
 				};
 				try {
 					if (req.method === "GET" && pathname === "/api/layers") {
+						ensureLayersWatcher();
+						const epochBefore = layersWatchEpoch;
 						const st = await rt.layers.status(project, 25, { targetAlreadyCanonical: true });
 						const rawStr = JSON.stringify(st);
+						const cacheEpoch = watchActive && layersWatchEpoch === epochBefore ? epochBefore : -1;
 						if (lastLayersCache === undefined || lastLayersCache.rawStr !== rawStr) {
 							const raw = Buffer.from(rawStr, "utf8");
-							lastLayersCache = { rawStr, entry: { raw, etag: makeEtag(raw) } };
+							lastLayersCache = { epoch: cacheEpoch, at: Date.now(), rawStr, entry: { raw, etag: makeEtag(raw) } };
+						} else {
+							lastLayersCache = { ...lastLayersCache, epoch: cacheEpoch, at: Date.now() };
 						}
 						sendCachedEncoded(req, res, lastLayersCache.entry);
 						return;
@@ -1949,43 +2090,16 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 				const shouldMintCookies = !requiresExplicitAuth
 					? !hasValidSessionCookie || !hasValidCsrfCookie
 					: hasValidBearer && (!hasValidSessionCookie || !hasValidCsrfCookie);
-				const negotiated = negotiateEncoding(req.headers["accept-encoding"]);
-				const variant =
-					negotiated === "br"
-						? htmlVariants.br
-						: negotiated === "gzip"
-							? htmlVariants.gzip
-							: negotiated === "zstd" && htmlVariants.zstd !== undefined
-								? htmlVariants.zstd
-								: htmlVariants.identity;
-				if (!shouldMintCookies) {
-					if (etagMatches(req.headers["if-none-match"], variant.etag)) {
-						res.writeHead(304, variant.hdrs304);
-						res.end();
-						return;
-					}
-					const { body, hdrs200 } = variant.getMeta();
-					res.writeHead(200, hdrs200);
-					res.end(body);
+				if (htmlVariants !== undefined) {
+					sendHtmlResponse(req, res, htmlVariants, shouldMintCookies);
 					return;
 				}
-				const { body } = variant.getMeta();
-				const secureAttr = bind.remote || req.headers["x-forwarded-proto"] === "https" ? "; Secure" : "";
-				const headers: Record<string, string | string[]> = {
-					"Content-Type": "text/html; charset=utf-8",
-					"Content-Length": String(body.length),
-					"Cache-Control": "no-store",
-					ETag: variant.etag,
-					Vary: "Accept-Encoding",
-					...HTML_SECURITY_HEADERS,
-					"Set-Cookie": [
-						`piroboros_session=${sessionToken}; HttpOnly; SameSite=Strict; Path=/${secureAttr}`,
-						`piroboros_csrf=${csrfToken}; SameSite=Strict; Path=/${secureAttr}`,
-					],
-				};
-				if (variant.encoding !== "identity") headers["Content-Encoding"] = variant.encoding;
-				res.writeHead(200, headers);
-				res.end(body);
+				void ensureHtmlVariants().then(
+					(variants) => {
+						if (!res.writableEnded && !res.destroyed) sendHtmlResponse(req, res, variants, shouldMintCookies);
+					},
+					(error) => sendServerError(req, res, error),
+				);
 				return;
 			}
 
@@ -2071,6 +2185,15 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 						}
 						sendCachedEncoded(req, res, entry);
 						return;
+					} else if (
+						pathname === "/api/layers" &&
+						watchActive &&
+						lastLayersCache !== undefined &&
+						lastLayersCache.epoch === layersWatchEpoch &&
+						Date.now() - lastLayersCache.at <= 5_000
+					) {
+						sendCachedEncoded(req, res, lastLayersCache.entry);
+						return;
 					}
 				}
 			}
@@ -2087,10 +2210,14 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 	server.keepAliveTimeout = 65_000;
 	server.headersTimeout = 66_000;
 
-	let shuttingDown = false;
+	let warmupTimer: ReturnType<typeof setTimeout> | undefined;
 	const close = async (): Promise<void> => {
 		if (shuttingDown) return;
 		shuttingDown = true;
+		if (warmupTimer !== undefined) {
+			clearTimeout(warmupTimer);
+			warmupTimer = undefined;
+		}
 		for (const controller of flows) controller.abort();
 		driver.cancelAll();
 		stopCommits();
@@ -2098,6 +2225,10 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 		stopThinking();
 		stopDriver();
 		stopLayers();
+		if (layersWatcher !== undefined) {
+			try { layersWatcher.close(); } catch { /* ignore */ }
+			layersWatcher = undefined;
+		}
 		for (const entry of [...sseClients.values()]) {
 			entry.cleanup();
 		}
@@ -2130,6 +2261,13 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 			resolveListen();
 		});
 	});
+	warmupTimer = setTimeout(() => {
+		if (shuttingDown) return;
+		ensureLayersWatcher();
+		void ensureHtmlVariants().catch(() => {});
+		void coordinator.getSnapshot().catch(() => {});
+	}, 0);
+	warmupTimer.unref();
 	const addr = server.address() as AddressInfo | null;
 	const actualPort = addr?.port ?? bind.port;
 	const displayHost = bind.host.includes(":") && !bind.host.startsWith("[") ? `[${bind.host}]` : bind.host;

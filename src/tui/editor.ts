@@ -1,5 +1,5 @@
 import stringWidth from "string-width";
-import { sanitizeTerminal } from "./sanitize.ts";
+import { sanitizeTerminal } from "./sanitize-text.ts";
 import { fastWidth, isAsciiPrintable } from "./viewport.ts";
 
 // Grapheme-aware single-line / multiline-safe TUI prompt buffer and viewport windowing.
