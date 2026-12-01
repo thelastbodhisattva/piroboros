@@ -155,7 +155,7 @@ test("F-03 + writerDenied: guard blocks report-only codemode, dangling-junction 
 });
 
 test("guard childReadScope and extraRoots add safe cross-directory flexibility without weakening denyRoots or Workspaces", async () => {
-	const root = mkdtempSync(join(tmpdir(), "piro-guard-scope-"));
+	const root = realpathSync.native(mkdtempSync(join(tmpdir(), "piro-guard-scope-")));
 	try {
 		const home = join(root, "home");
 		const denyDir = join(root, "secrets-deny");

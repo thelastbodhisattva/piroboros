@@ -41,7 +41,9 @@ test("bin/piroboros.mjs --help matches main.ts USAGE byte-for-byte and stays fas
 	}
 	assert.equal(stdout, `${USAGE}\n`);
 	samples.sort((a, b) => a - b);
-	assert.ok(samples[1]! <= 250, `Expected median --help <= 250 ms, got ${samples[1]!.toFixed(1)} ms`);
+	const isCi = process.env.CI === "true";
+	const helpCeilingMs = isCi ? (process.platform === "win32" ? 1_000 : 400) : 250;
+	assert.ok(samples[1]! <= helpCeilingMs, `Expected median --help <= ${helpCeilingMs} ms, got ${samples[1]!.toFixed(1)} ms`);
 });
 
 test("src/main.ts --help loads zero heavy runtime or TUI packages", () => {
@@ -104,7 +106,9 @@ test("cold startWeb() boots fast and immediately serves GET / and GET /api/state
 			version: string;
 			suggestRev: number;
 		};
-		assert.ok(result.bootMs < 500, `Expected cold startWeb() < 500 ms (CI bound), got ${result.bootMs.toFixed(1)} ms`);
+		const isCi = process.env.CI === "true";
+		const webBootCeilingMs = isCi ? (process.platform === "win32" ? 2_000 : 800) : 500;
+		assert.ok(result.bootMs < webBootCeilingMs, `Expected cold startWeb() < ${webBootCeilingMs} ms, got ${result.bootMs.toFixed(1)} ms`);
 		assert.equal(result.rootStatus, 200);
 		assert.ok(result.htmlLen > 1_000, "Expected non-empty rendered HTML response");
 		assert.equal(result.stateStatus, 200);

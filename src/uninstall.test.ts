@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, parse } from "node:path";
 import { describe, it } from "node:test";
@@ -25,7 +25,7 @@ function makeFakeGitCheckout(root: string): string {
 
 describe("planUninstall", () => {
 	it("detects global npm/bun/pnpm packages vs git checkouts and resolves wsHomeDir", () => {
-		const root = mkdtempSync(join(tmpdir(), "piro-uninst-plan-"));
+		const root = realpathSync.native(mkdtempSync(join(tmpdir(), "piro-uninst-plan-")));
 		try {
 			const profile = join(root, "profile");
 			const home = join(profile, ".piroboros-test");

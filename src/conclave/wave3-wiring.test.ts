@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -197,7 +197,7 @@ test("F-06.1: openRuntime and Conclave makeTask wire AgentTree root & child enfo
 });
 
 test("F-06.2: AgentTree & guard enforce boundary-safe ancestor/descendant overlap leases, args.path resolution, and signal abort checks", async () => {
-	const rootDir = mkdtempSync(join(tmpdir(), "piro-w3-overlap-"));
+	const rootDir = realpathSync.native(mkdtempSync(join(tmpdir(), "piro-w3-overlap-")));
 	try {
 		const home = join(rootDir, "home");
 		const repo = join(rootDir, "repo");

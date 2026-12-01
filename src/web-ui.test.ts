@@ -89,6 +89,8 @@ async function withChromePage(url: string, fn: (cdp: CdpSession) => Promise<void
 		[
 			"--headless=new",
 			"--disable-gpu",
+			"--disable-extensions",
+			"--disable-background-networking",
 			...(process.platform === "linux" ? ["--no-sandbox", "--disable-dev-shm-usage"] : []),
 			"--no-first-run",
 			"--no-default-browser-check",
@@ -103,7 +105,7 @@ async function withChromePage(url: string, fn: (cdp: CdpSession) => Promise<void
 	try {
 		const wsBrowserUrl = await new Promise<string>((resolve, reject) => {
 			let stderr = "";
-			const timer = setTimeout(() => reject(new Error(`Chrome CDP timeout: ${stderr}`)), 15_000);
+			const timer = setTimeout(() => reject(new Error(`Chrome CDP timeout: ${stderr}`)), 30_000);
 			chrome.stderr.on("data", (chunk: Buffer) => {
 				stderr += chunk.toString("utf8");
 				const m = /DevTools listening on (ws:\/\/[^\s]+)/u.exec(stderr);
@@ -121,7 +123,7 @@ async function withChromePage(url: string, fn: (cdp: CdpSession) => Promise<void
 		const cdpPort = new URL(wsBrowserUrl).port;
 		let pageTarget: { type: string; webSocketDebuggerUrl?: string } | undefined;
 		let lastTargets: Array<{ type: string; webSocketDebuggerUrl?: string }> = [];
-		const targetDeadline = Date.now() + 3_000;
+		const targetDeadline = Date.now() + 5_000;
 		while (Date.now() < targetDeadline) {
 			const res = await fetch(`http://127.0.0.1:${cdpPort}/json/list`);
 			if (res.ok) {

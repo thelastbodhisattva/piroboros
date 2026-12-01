@@ -554,7 +554,19 @@ test("6. Outer-realm VM error and return object seals on HTTP 500 & validation f
 
 test("7. Deterministic abort & per-call timeout settlement (zero hanging requests)", async () => {
 	let abortedOnServer = 0;
+	let requestCount = 0;
+	let onSecondRequest: (() => void) | undefined;
+	const waitFor = async (pred: () => boolean, maxMs = 1_500): Promise<boolean> => {
+		const deadline = Date.now() + maxMs;
+		while (Date.now() < deadline) {
+			if (pred()) return true;
+			await new Promise((r) => setTimeout(r, 15));
+		}
+		return pred();
+	};
 	const server = await startMockServer((req) => {
+		requestCount += 1;
+		if (requestCount === 2) onSecondRequest?.();
 		req.on("close", () => {
 			abortedOnServer += 1;
 		});
@@ -591,22 +603,39 @@ test("7. Deterministic abort & per-call timeout settlement (zero hanging request
 			assert.equal(val.timedOut, true);
 			assert.equal(val.isVmErr, true);
 			assert.match(val.msg, /timed out/i);
-			await new Promise((r) => setTimeout(r, 30));
-			assert.ok(abortedOnServer >= 1, "Timeout must abort server HTTP request");
+			assert.equal(await waitFor(() => abortedOnServer >= 1), true, "Timeout must abort server HTTP request");
 
 			// 7b. Parent AbortController aborts mid-flight HTTP request and settles without hanging
 			const ac = new AbortController();
-			setTimeout(() => ac.abort(new Error("parent cancelled")), 80);
-			const t0 = Date.now();
-			const abortRes = await sandbox.execute(`return await s1.noul("hang-abort", "will abort");`, { signal: ac.signal });
-			const elapsed = Date.now() - t0;
+			let abortFiredAt = 0;
+			let abortTimer: ReturnType<typeof setTimeout> | undefined;
+			let safetyTimer: ReturnType<typeof setTimeout> | undefined;
+			const triggerAbort = () => {
+				if (abortFiredAt !== 0) return;
+				abortFiredAt = Date.now();
+				ac.abort(new Error("parent cancelled"));
+			};
+			onSecondRequest = () => {
+				abortTimer = setTimeout(triggerAbort, 20);
+			};
+			safetyTimer = setTimeout(triggerAbort, 4_000);
+			let abortRes: Awaited<ReturnType<PiroborosCodemodeSandbox["execute"]>>;
+			let elapsed = 0;
+			try {
+				abortRes = await sandbox.execute(`return await s1.noul("hang-abort", "will abort");`, { signal: ac.signal });
+				elapsed = abortFiredAt > 0 ? Date.now() - abortFiredAt : 0;
+			} finally {
+				onSecondRequest = undefined;
+				if (abortTimer !== undefined) clearTimeout(abortTimer);
+				if (safetyTimer !== undefined) clearTimeout(safetyTimer);
+			}
+			assert.ok(abortFiredAt > 0, "Expected abort signal to fire");
 			assert.equal(abortRes.ok, false);
 			if (!abortRes.ok) {
 				assert.equal(abortRes.error.kind, "aborted");
 			}
 			assert.ok(elapsed < 2_000, `Abort took too long to settle (${elapsed} ms)`);
-			await new Promise((r) => setTimeout(r, 30));
-			assert.ok(abortedOnServer >= 2, "Parent abort must close server HTTP request");
+			assert.equal(await waitFor(() => abortedOnServer >= 2), true, "Parent abort must close server HTTP request");
 		} finally {
 			await sandbox.close();
 		}
