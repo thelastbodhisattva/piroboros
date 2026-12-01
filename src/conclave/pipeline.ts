@@ -640,32 +640,129 @@ export class Conclave {
 
 	/* --- AgentTree in-place execution modes (forked scouts, clean verifier, isolated writer) --------------------- */
 
-	/**
-	 * Run bounded concurrent read-only scouts sharing the root's byte-identical
-	 * `(provider, modelId, systemPrompt, tools, chat_tree)` prefix through `SingleFlightPrefixGate`.
-	 * Read-only safety is enforced strictly at runtime tool dispatch (NEVER by mutating `tools` JSON).
-	 */
+	private makeToolDispatcher(handle: SpawnHandle, branchKey?: string, blockedSuffix = " blocked") {
+		return async <R>(toolName: string, exec: () => Promise<R> | R): Promise<{ ok: true; value: R } | { ok: false; blocked: string }> => {
+			const verdict: CapabilityVerdict = this.agentTree.checkToolDispatch(
+				handle.id,
+				toolName,
+				branchKey === undefined ? undefined : { branchKey },
+			);
+			if (!verdict.allowed) {
+				const blocked = verdict.reason ?? `tool '${toolName}'${blockedSuffix}`;
+				handle.recordTrace("tool_result", `${toolName} [BLOCKED]`, blocked);
+				return { ok: false, blocked };
+			}
+			handle.recordTrace("tool_call", toolName, `dispatching ${toolName}`);
+			const value = await exec();
+			handle.recordTrace("tool_result", toolName, typeof value === "string" ? value : (JSON.stringify(value) ?? ""));
+			return { ok: true, value };
+		};
+	}
+
+	private async runSubagent<T>(opts: {
+		id: string;
+		displayName?: string;
+		mode: "scout" | "verifier" | "writer";
+		prefixMode: "forked" | "clean" | "isolated";
+		sameModelAsRoot: boolean;
+		prefixKey: string;
+		branchKey?: string;
+		reportMax: number;
+		spawnFailureLabel: string;
+		blockedSuffix?: string;
+		promptTrace?: { label: string; text: string };
+		sandbox?: { path?: string; protectedRoot?: string; cleanup?: () => Promise<void> | void };
+		settleBudgetOnExceed?: boolean;
+		run: (handle: SpawnHandle, dispatchTool: ReturnType<Conclave["makeToolDispatcher"]>) => Promise<{ summary: string; data?: T; steps?: number; tokens?: number }>;
+	}): Promise<SubagentRunResult<T>> {
+		const label = opts.displayName ?? opts.id;
+		const spawned = this.agentTree.spawn({
+			id: opts.id,
+			displayName: label,
+			mode: opts.mode,
+			prefixMode: opts.prefixMode,
+			sameModelAsRoot: opts.sameModelAsRoot,
+			prefixKey: opts.prefixKey,
+			...(opts.branchKey === undefined ? {} : { branchKey: opts.branchKey }),
+		});
+		if (!spawned.ok) {
+			return {
+				id: opts.id,
+				status: "failed",
+				summary: failedReport(label, opts.spawnFailureLabel, spawned.reason),
+				zoomRef: `zoom("${opts.id}")`,
+				error: spawned.reason,
+			};
+		}
+		const { handle } = spawned;
+		if (opts.sandbox?.path !== undefined && opts.sandbox.path.trim() !== "") {
+			const sandboxPath = opts.sandbox.path;
+			const ws = this.deps.workspaces;
+			handle.registerSandbox(sandboxPath, {
+				protectedRoot: opts.sandbox.protectedRoot ?? this.deps.cwd,
+				remove: opts.sandbox.cleanup ?? (ws ? () => ws.removeFolder(sandboxPath) : undefined),
+			});
+		}
+		if (opts.promptTrace !== undefined) {
+			handle.recordTrace("prompt", opts.promptTrace.label, opts.promptTrace.text);
+		}
+		const dispatchTool = this.makeToolDispatcher(handle, opts.branchKey, opts.blockedSuffix);
+		try {
+			const out = await opts.run(handle, dispatchTool);
+			if (handle.signal.aborted) {
+				const summary = handle.settle("cancelled", { error: "aborted", reportMax: opts.reportMax });
+				return { id: opts.id, status: "cancelled", summary, zoomRef: `zoom("${opts.id}")`, error: "aborted" };
+			}
+			if (out.steps !== undefined || out.tokens !== undefined) {
+				const withinBudget = handle.recordUsage(out.steps ?? 0, out.tokens ?? 0);
+				if (!withinBudget) {
+					const settledSummary = opts.settleBudgetOnExceed
+						? handle.settle("cancelled", { error: "budget_exceeded", reportMax: opts.reportMax })
+						: "";
+					return {
+						id: opts.id,
+						status: "cancelled",
+						summary: settledSummary || failedReport(label, "budget", "per-turn step/token budget exceeded"),
+						zoomRef: `zoom("${opts.id}")`,
+						error: "budget_exceeded",
+					};
+				}
+			}
+			if (opts.sandbox !== undefined) handle.keepSandbox();
+			handle.recordTrace("summary", label, out.summary);
+			const bounded = handle.settle("completed", { summary: out.summary, reportMax: opts.reportMax });
+			return { id: opts.id, status: "completed", summary: bounded, zoomRef: `zoom("${opts.id}")`, data: out.data };
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error);
+			const cancelled = handle.signal.aborted;
+			handle.recordTrace("error", label, reason);
+			const summary = handle.settle(cancelled ? "cancelled" : "failed", {
+				summary: failedReport(label, cancelled ? "cancelled" : "error", reason),
+				error: reason,
+				reportMax: opts.reportMax,
+			});
+			return { id: opts.id, status: cancelled ? "cancelled" : "failed", summary, zoomRef: `zoom("${opts.id}")`, error: reason };
+		}
+	}
+
+	/** Run bounded concurrent read-only scouts sharing the root's prefix through `SingleFlightPrefixGate`. */
 	async runForkedScouts<T = unknown>(opts: {
 		rootPrefix: PrefixKeyInput;
 		scouts: readonly ForkedScoutTask<T>[];
 		reportMax?: number;
 	}): Promise<SubagentRunResult<T>[]> {
 		const rootKey = forkedPrefixFingerprint(opts.rootPrefix);
-		let startedHere = false;
-		if (this.agentTree.state().rootStatus === "idle") {
-			startedHere = this.agentTree.startRootTurn(rootKey).ok;
-		}
+		const startedHere = this.agentTree.state().rootStatus === "idle" ? this.agentTree.startRootTurn(rootKey).ok : false;
 		const maxFanOut = this.agentTree.state().budgets.maxFanOut;
 		const reportMax = opts.reportMax ?? REPORT_MAX;
 		const results = new Array<SubagentRunResult<T>>(opts.scouts.length);
 		let nextIdx = 0;
 
-		const runOne = async (idx: number): Promise<void> => {
+		const runOne = (idx: number): Promise<SubagentRunResult<T>> => {
 			const scout = opts.scouts[idx]!;
 			const provider = scout.provider ?? opts.rootPrefix.provider;
 			const modelId = scout.modelId ?? opts.rootPrefix.modelId;
 			const sameModel = provider === opts.rootPrefix.provider && modelId === opts.rootPrefix.modelId;
-			const prefixMode = sameModel ? "forked" : "isolated";
 			const prefixInput: PrefixKeyInput = {
 				provider,
 				modelId,
@@ -674,42 +771,20 @@ export class Conclave {
 				prefix: opts.rootPrefix.prefix,
 			};
 			const prefixKey = sameModel ? rootKey : forkedPrefixFingerprint(prefixInput);
-			const spawned = this.agentTree.spawn({
+			const prefixTokens = estimatePrefixTokens(prefixInput);
+			const minTokens = minCacheablePrefixTokens(provider, modelId);
+			return this.runSubagent<T>({
 				id: scout.id,
-				displayName: scout.displayName ?? scout.id,
+				displayName: scout.displayName,
 				mode: "scout",
-				prefixMode,
+				prefixMode: sameModel ? "forked" : "isolated",
 				sameModelAsRoot: sameModel,
 				prefixKey,
-			});
-			if (!spawned.ok) {
-				results[idx] = {
-					id: scout.id,
-					status: "failed",
-					summary: failedReport(scout.displayName ?? scout.id, "spawn rejected", spawned.reason),
-					zoomRef: `zoom("${scout.id}")`,
-					error: spawned.reason,
-				};
-				return;
-			}
-			const { handle } = spawned;
-			handle.recordTrace("prompt", "scout-question", scout.question);
-			const dispatchTool = async <R>(toolName: string, exec: () => Promise<R> | R): Promise<{ ok: true; value: R } | { ok: false; blocked: string }> => {
-				const verdict: CapabilityVerdict = this.agentTree.checkToolDispatch(handle.id, toolName);
-				if (!verdict.allowed) {
-					const blocked = verdict.reason ?? `tool '${toolName}' blocked by runtime capability firewall`;
-					handle.recordTrace("tool_result", `${toolName} [BLOCKED]`, blocked);
-					return { ok: false, blocked };
-				}
-				handle.recordTrace("tool_call", toolName, `dispatching ${toolName}`);
-				const value = await exec();
-				handle.recordTrace("tool_result", toolName, typeof value === "string" ? value : JSON.stringify(value));
-				return { ok: true, value };
-			};
-			try {
-				const prefixTokens = estimatePrefixTokens(prefixInput);
-				const minTokens = minCacheablePrefixTokens(provider, modelId);
-				const out = await this.prefixGate.run(
+				reportMax,
+				spawnFailureLabel: "spawn rejected",
+				blockedSuffix: " blocked by runtime capability firewall",
+				promptTrace: { label: "scout-question", text: scout.question },
+				run: (handle, dispatchTool) => this.prefixGate.run(
 					prefixKey,
 					() => scout.run({
 						handle,
@@ -721,39 +796,8 @@ export class Conclave {
 						dispatchTool,
 					}),
 					{ signal: handle.signal, prefixTokens, minTokens },
-				);
-				if (handle.signal.aborted) {
-					const summary = handle.settle("cancelled", { error: "aborted", reportMax });
-					results[idx] = { id: scout.id, status: "cancelled", summary, zoomRef: `zoom("${scout.id}")`, error: "aborted" };
-					return;
-				}
-				if (out.steps !== undefined || out.tokens !== undefined) {
-					const withinBudget = handle.recordUsage(out.steps ?? 0, out.tokens ?? 0);
-					if (!withinBudget) {
-						results[idx] = {
-							id: scout.id,
-							status: "cancelled",
-							summary: failedReport(scout.displayName ?? scout.id, "budget", "per-turn step/token budget exceeded"),
-							zoomRef: `zoom("${scout.id}")`,
-							error: "budget_exceeded",
-						};
-						return;
-					}
-				}
-				handle.recordTrace("summary", scout.displayName ?? scout.id, out.summary);
-				const bounded = handle.settle("completed", { summary: out.summary, reportMax });
-				results[idx] = { id: scout.id, status: "completed", summary: bounded, zoomRef: `zoom("${scout.id}")`, data: out.data };
-			} catch (error) {
-				const reason = error instanceof Error ? error.message : String(error);
-				const cancelled = handle.signal.aborted;
-				handle.recordTrace("error", scout.displayName ?? scout.id, reason);
-				const summary = handle.settle(cancelled ? "cancelled" : "failed", {
-					summary: failedReport(scout.displayName ?? scout.id, cancelled ? "cancelled" : "error", reason),
-					error: reason,
-					reportMax,
-				});
-				results[idx] = { id: scout.id, status: cancelled ? "cancelled" : "failed", summary, zoomRef: `zoom("${scout.id}")`, error: reason };
-			}
+				),
+			});
 		};
 
 		try {
@@ -771,7 +815,7 @@ export class Conclave {
 						};
 						continue;
 					}
-					await runOne(idx);
+					results[idx] = await runOne(idx);
 				}
 			});
 			await Promise.all(workers);
@@ -781,11 +825,7 @@ export class Conclave {
 		}
 	}
 
-	/**
-	 * Run a clean-context adversarial verifier that sees ONLY LayerStore diff, test output,
-	 * and targeted files (ZERO parent reasoning tokens), keyed separately in `SingleFlightPrefixGate`
-	 * and protected by the runtime read-only capability firewall.
-	 */
+	/** Run a clean-context adversarial verifier that sees ONLY LayerStore diff, test output, and targeted files. */
 	async runCleanVerifier<T = unknown>(opts: {
 		id: string;
 		displayName?: string;
@@ -811,8 +851,7 @@ export class Conclave {
 		let diffFiles: LayerDiffFile[] | undefined;
 		if (opts.rawDiff === undefined && this.deps.layers !== undefined) {
 			try {
-				const d = await this.deps.layers.diff(this.deps.cwd, opts.diffRef ?? "HEAD");
-				diffFiles = d.files;
+				diffFiles = (await this.deps.layers.diff(this.deps.cwd, opts.diffRef ?? "HEAD")).files;
 			} catch {
 				diffFiles = [];
 			}
@@ -825,98 +864,37 @@ export class Conclave {
 			testOutput: opts.testOutput,
 			targetedFiles: opts.targetedFiles,
 		});
-		const prefixInput: PrefixKeyInput = {
-			provider: opts.provider,
-			modelId: opts.modelId,
-			systemPrompt,
-			tools: opts.tools,
-			prefix: userPrompt,
-		};
+		const prefixInput: PrefixKeyInput = { provider: opts.provider, modelId: opts.modelId, systemPrompt, tools: opts.tools, prefix: userPrompt };
 		const prefixKey = cleanContextPrefixFingerprint({ ...prefixInput, verifierScope: `clean-verifier:${opts.id}` });
-		let startedHere = false;
-		if (this.agentTree.state().rootStatus === "idle") {
-			startedHere = this.agentTree.startRootTurn(`root-implicit:${opts.provider}:${opts.modelId}`).ok;
-		}
+		const startedHere = this.agentTree.state().rootStatus === "idle"
+			? this.agentTree.startRootTurn(`root-implicit:${opts.provider}:${opts.modelId}`).ok
+			: false;
 		try {
-			const spawned = this.agentTree.spawn({
+			const prefixTokens = estimatePrefixTokens(prefixInput);
+			const minTokens = minCacheablePrefixTokens(opts.provider, opts.modelId);
+			return await this.runSubagent<T>({
 				id: opts.id,
-				displayName: opts.displayName ?? opts.id,
+				displayName: opts.displayName,
 				mode: "verifier",
 				prefixMode: "clean",
 				sameModelAsRoot: false,
 				prefixKey,
-			});
-			if (!spawned.ok) {
-				return {
-					id: opts.id,
-					status: "failed",
-					summary: failedReport(opts.displayName ?? opts.id, "spawn rejected", spawned.reason),
-					zoomRef: `zoom("${opts.id}")`,
-					error: spawned.reason,
-				};
-			}
-			const { handle } = spawned;
-			handle.recordTrace("prompt", "clean-verifier-brief", userPrompt);
-			const dispatchTool = async <R>(toolName: string, exec: () => Promise<R> | R): Promise<{ ok: true; value: R } | { ok: false; blocked: string }> => {
-				const verdict = this.agentTree.checkToolDispatch(handle.id, toolName);
-				if (!verdict.allowed) {
-					const blocked = verdict.reason ?? `tool '${toolName}' blocked by runtime capability firewall`;
-					handle.recordTrace("tool_result", `${toolName} [BLOCKED]`, blocked);
-					return { ok: false, blocked };
-				}
-				handle.recordTrace("tool_call", toolName, `dispatching ${toolName}`);
-				const value = await exec();
-				handle.recordTrace("tool_result", toolName, typeof value === "string" ? value : JSON.stringify(value));
-				return { ok: true, value };
-			};
-			try {
-				const prefixTokens = estimatePrefixTokens(prefixInput);
-				const minTokens = minCacheablePrefixTokens(opts.provider, opts.modelId);
-				const out = await this.prefixGate.run(
+				reportMax,
+				spawnFailureLabel: "spawn rejected",
+				blockedSuffix: " blocked by runtime capability firewall",
+				promptTrace: { label: "clean-verifier-brief", text: userPrompt },
+				run: (handle, dispatchTool) => this.prefixGate.run(
 					prefixKey,
 					() => opts.run({ handle, signal: handle.signal, prefixKey, systemPrompt, userPrompt, dispatchTool }),
 					{ signal: handle.signal, prefixTokens, minTokens },
-				);
-				if (handle.signal.aborted) {
-					const summary = handle.settle("cancelled", { error: "aborted", reportMax });
-					return { id: opts.id, status: "cancelled", summary, zoomRef: `zoom("${opts.id}")`, error: "aborted" };
-				}
-				if (out.steps !== undefined || out.tokens !== undefined) {
-					const withinBudget = handle.recordUsage(out.steps ?? 0, out.tokens ?? 0);
-					if (!withinBudget) {
-						return {
-							id: opts.id,
-							status: "cancelled",
-							summary: failedReport(opts.displayName ?? opts.id, "budget", "per-turn step/token budget exceeded"),
-							zoomRef: `zoom("${opts.id}")`,
-							error: "budget_exceeded",
-						};
-					}
-				}
-				handle.recordTrace("summary", opts.displayName ?? opts.id, out.summary);
-				const bounded = handle.settle("completed", { summary: out.summary, reportMax });
-				return { id: opts.id, status: "completed", summary: bounded, zoomRef: `zoom("${opts.id}")`, data: out.data };
-			} catch (error) {
-				const reason = error instanceof Error ? error.message : String(error);
-				const cancelled = handle.signal.aborted;
-				handle.recordTrace("error", opts.displayName ?? opts.id, reason);
-				const summary = handle.settle(cancelled ? "cancelled" : "failed", {
-					summary: failedReport(opts.displayName ?? opts.id, cancelled ? "cancelled" : "error", reason),
-					error: reason,
-					reportMax,
-				});
-				return { id: opts.id, status: cancelled ? "cancelled" : "failed", summary, zoomRef: `zoom("${opts.id}")`, error: reason };
-			}
+				),
+			});
 		} finally {
 			if (startedHere) this.agentTree.endRootTurn();
 		}
 	}
 
-	/**
-	 * Run a write-capable subagent holding an exclusive `AgentTree` write lease on `branchKey`
-	 * (canonical physical directory or isolated Workspace sandbox path). Deterministically rejects
-	 * concurrent writes on the same branch/directory and always releases the lease on exit or abort.
-	 */
+	/** Run a write-capable subagent holding an exclusive `AgentTree` write lease on `branchKey`. */
 	async runIsolatedWriter<T = unknown>(opts: {
 		id: string;
 		displayName?: string;
@@ -925,11 +903,8 @@ export class Conclave {
 		sameModelAsRoot?: boolean;
 		prefixMode?: "isolated" | "forked";
 		reportMax?: number;
-		/** Optional temporary Workspace sandbox folder created for this worker; deterministically deleted on abort/failure. */
 		sandboxPath?: string;
-		/** Protected primary project root that sandbox cleanup must NEVER touch (defaults to Conclave cwd). */
 		protectedRoot?: string;
-		/** Optional custom sandbox cleanup hook (e.g., removing container/WSL state after host folder unlink). */
 		cleanupSandbox?: () => Promise<void> | void;
 		run: (ctx: {
 			handle: SpawnHandle;
@@ -938,86 +913,25 @@ export class Conclave {
 			dispatchTool: <R>(toolName: string, exec: () => Promise<R> | R) => Promise<{ ok: true; value: R } | { ok: false; blocked: string }>;
 		}) => Promise<{ summary: string; data?: T; steps?: number; tokens?: number }>;
 	}): Promise<SubagentRunResult<T>> {
-		const reportMax = opts.reportMax ?? REPORT_MAX;
 		const canonicalBranch = canonicalizeBranchKey(opts.branchKey);
-		let startedHere = false;
-		if (this.agentTree.state().rootStatus === "idle") {
-			startedHere = this.agentTree.startRootTurn(`root-writer-implicit:${opts.id}:${opts.prefixKey}`).ok;
-		}
+		const startedHere = this.agentTree.state().rootStatus === "idle"
+			? this.agentTree.startRootTurn(`root-writer-implicit:${opts.id}:${opts.prefixKey}`).ok
+			: false;
 		try {
-			const spawned = this.agentTree.spawn({
+			return await this.runSubagent<T>({
 				id: opts.id,
-				displayName: opts.displayName ?? opts.id,
+				displayName: opts.displayName,
 				mode: "writer",
 				prefixMode: opts.prefixMode ?? "isolated",
 				sameModelAsRoot: opts.sameModelAsRoot ?? false,
 				prefixKey: opts.prefixKey,
 				branchKey: canonicalBranch,
+				reportMax: opts.reportMax ?? REPORT_MAX,
+				spawnFailureLabel: "write lease refused",
+				sandbox: { path: opts.sandboxPath, protectedRoot: opts.protectedRoot, cleanup: opts.cleanupSandbox },
+				settleBudgetOnExceed: true,
+				run: (handle, dispatchTool) => opts.run({ handle, signal: handle.signal, branchKey: canonicalBranch, dispatchTool }),
 			});
-			if (!spawned.ok) {
-				return {
-					id: opts.id,
-					status: "failed",
-					summary: failedReport(opts.displayName ?? opts.id, "write lease refused", spawned.reason),
-					zoomRef: `zoom("${opts.id}")`,
-					error: spawned.reason,
-				};
-			}
-			const { handle } = spawned;
-			if (opts.sandboxPath !== undefined && opts.sandboxPath.trim() !== "") {
-				const sandboxPath = opts.sandboxPath;
-				const ws = this.deps.workspaces;
-				handle.registerSandbox(sandboxPath, {
-					protectedRoot: opts.protectedRoot ?? this.deps.cwd,
-					remove: opts.cleanupSandbox ?? (ws ? () => ws.removeFolder(sandboxPath) : undefined),
-				});
-			}
-			const dispatchTool = async <R>(toolName: string, exec: () => Promise<R> | R): Promise<{ ok: true; value: R } | { ok: false; blocked: string }> => {
-				const verdict = this.agentTree.checkToolDispatch(handle.id, toolName, { branchKey: canonicalBranch });
-				if (!verdict.allowed) {
-					const blocked = verdict.reason ?? `tool '${toolName}' blocked`;
-					handle.recordTrace("tool_result", `${toolName} [BLOCKED]`, blocked);
-					return { ok: false, blocked };
-				}
-				handle.recordTrace("tool_call", toolName, `dispatching ${toolName}`);
-				const value = await exec();
-				handle.recordTrace("tool_result", toolName, typeof value === "string" ? value : (JSON.stringify(value) ?? ""));
-				return { ok: true, value };
-			};
-			try {
-				const out = await opts.run({ handle, signal: handle.signal, branchKey: canonicalBranch, dispatchTool });
-				if (handle.signal.aborted) {
-					const summary = handle.settle("cancelled", { error: "aborted", reportMax });
-					return { id: opts.id, status: "cancelled", summary, zoomRef: `zoom("${opts.id}")`, error: "aborted" };
-				}
-				if (out.steps !== undefined || out.tokens !== undefined) {
-					const withinBudget = handle.recordUsage(out.steps ?? 0, out.tokens ?? 0);
-					if (!withinBudget) {
-						const summary = handle.settle("cancelled", { error: "budget_exceeded", reportMax });
-						return {
-							id: opts.id,
-							status: "cancelled",
-							summary: summary || failedReport(opts.displayName ?? opts.id, "budget", "per-turn step/token budget exceeded"),
-							zoomRef: `zoom("${opts.id}")`,
-							error: "budget_exceeded",
-						};
-					}
-				}
-				handle.keepSandbox();
-				handle.recordTrace("summary", opts.displayName ?? opts.id, out.summary);
-				const bounded = handle.settle("completed", { summary: out.summary, reportMax });
-				return { id: opts.id, status: "completed", summary: bounded, zoomRef: `zoom("${opts.id}")`, data: out.data };
-			} catch (error) {
-				const reason = error instanceof Error ? error.message : String(error);
-				const cancelled = handle.signal.aborted;
-				handle.recordTrace("error", opts.displayName ?? opts.id, reason);
-				const summary = handle.settle(cancelled ? "cancelled" : "failed", {
-					summary: failedReport(opts.displayName ?? opts.id, cancelled ? "cancelled" : "error", reason),
-					error: reason,
-					reportMax,
-				});
-				return { id: opts.id, status: cancelled ? "cancelled" : "failed", summary, zoomRef: `zoom("${opts.id}")`, error: reason };
-			}
 		} finally {
 			if (startedHere) this.agentTree.endRootTurn();
 		}

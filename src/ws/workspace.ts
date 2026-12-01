@@ -208,7 +208,7 @@ export class Workspaces {
 		this.git = new HostGit(options.home, options.gitSpy);
 		this.hash = sha(canonicalize(options.home)).slice(0, 12);
 		this.wsRoot = options.wsRoot ?? wsRootFor(options.platform);
-		this.nextId = Number((this.cas.db.prepare("SELECT COALESCE(MAX(id), 0) AS m FROM workspaces").get() as { m: number }).m) + 1;
+		this.nextId = Number((this.cas.stmt("SELECT COALESCE(MAX(id), 0) AS m FROM workspaces").get() as { m: number }).m) + 1;
 		this.writer = new Writer({
 			cas: this.cas, fs: this.fs, storeDir: dir, now: this.now, notice: options.notice, removeFolder: (folder) => this.removeFolder(folder),
 			allowed: (abs) => checkPath(abs, undefined, options.guard(), true).allowed, ...(options.platform === undefined ? {} : { platform: options.platform }), ...(options.sleep === undefined ? {} : { sleep: options.sleep }),
@@ -221,7 +221,7 @@ export class Workspaces {
 	/* --- rows --------------------------------------------------------------------------------------------------- */
 
 	private rows(where: string, ...params: (string | number)[]): WsRow[] {
-		return this.cas.db.prepare(`SELECT * FROM workspaces WHERE ${where} ORDER BY created DESC, id DESC`).all(...params) as unknown as WsRow[];
+		return this.cas.stmt(`SELECT * FROM workspaces WHERE ${where} ORDER BY created DESC, id DESC`).all(...params) as unknown as WsRow[];
 	}
 
 	row(id: number): WsRow | undefined { return this.rows("id = ?", id)[0]; }
@@ -229,12 +229,12 @@ export class Workspaces {
 	/** The newest Workspace of a project that is still in play. */
 	forProject(project: string, alreadyCanonical = false): WsRow | undefined {
 		const target = alreadyCanonical ? project : canonicalize(project);
-		return (this.cas.stmt("SELECT * FROM workspaces WHERE project = ? AND state IN ('open', 'held', 'conflicted') ORDER BY created DESC, id DESC").all(target) as unknown as WsRow[])[0];
+		return this.rows("project = ? AND state IN ('open', 'held', 'conflicted')", target)[0];
 	}
 
 	private set(id: number, patch: Partial<Pick<WsRow, "state" | "hold" | "hold_detail" | "key" | "conv" | "head">>): void {
 		const entries = Object.entries(patch);
-		this.cas.db.prepare(`UPDATE workspaces SET ${entries.map(([k]) => `${k} = ?`).join(", ")} WHERE id = ?`).run(...entries.map(([, v]) => v as string | number | null), id);
+		this.cas.stmt(`UPDATE workspaces SET ${entries.map(([k]) => `${k} = ?`).join(", ")} WHERE id = ?`).run(...entries.map(([, v]) => v as string | number | null), id);
 		this.refresh(id);
 	}
 
@@ -796,23 +796,37 @@ export class Workspaces {
 		return { ignoredNew, ignoreFailed, unreadable: [...new Set([...unreadable, ...cpUnreadable])] };
 	}
 
-	/** Insert the changed paths as `checkpoint` commits, in batches by the CAS rule, each batch with its objects in one transaction. */
-	private async checkpoint(row: WsRow, changed: { path: string; hash: string; size: number; mtime: number; link: boolean }[], deleted: string[], touch: { path: string; size: number; mtime: number; hash: string }[], kind: "checkpoint" | "refresh" = "checkpoint"): Promise<string[]> {
-		if (touch.length > 0) this.cas.tx(() => { const st = this.cas.db.prepare("UPDATE ws_stat SET size = ?, mtime = ? WHERE workspace = ? AND path = ?"); for (const t of touch) st.run(t.size, t.mtime, row.id, t.path); });
+	/** Insert the changed paths as `checkpoint` commits, in batches by the CAS rule. */
+	private async checkpoint(
+		row: WsRow,
+		changed: { path: string; hash: string; size: number; mtime: number; link: boolean }[],
+		deleted: string[],
+		touch: { path: string; size: number; mtime: number; hash: string }[],
+		kind: "checkpoint" | "refresh" = "checkpoint",
+	): Promise<string[]> {
+		if (touch.length > 0) {
+			this.cas.tx(() => {
+				const st = this.cas.stmt("UPDATE ws_stat SET size = ?, mtime = ? WHERE workspace = ? AND path = ?");
+				for (const t of touch) st.run(t.size, t.mtime, row.id, t.path);
+			});
+		}
 		let batch: { c: (typeof changed)[number]; p?: Packed }[] = [];
 		let held = 0;
 		const unreadable: string[] = [];
 		const commit = (list: typeof batch, gone: string[]): void => {
 			this.cas.tx(() => {
 				this.cas.insert(list.flatMap((b) => (b.p === undefined ? [] : [b.p])));
-				const parent = (this.cas.db.prepare("SELECT head FROM workspaces WHERE id = ?").get(row.id) as { head: number }).head;
-				const id = Number(this.cas.db.prepare("INSERT INTO commits(workspace, parent, kind, at, note) VALUES (?, ?, ?, ?, NULL)").run(row.id, parent, kind, this.now()).lastInsertRowid);
-				const entry = this.cas.db.prepare('INSERT INTO entries("commit", path, object, hash, size, kind) VALUES (?, ?, ?, ?, ?, ?)');
-				const stat = this.cas.db.prepare("INSERT INTO ws_stat VALUES (?, ?, ?, ?, ?) ON CONFLICT(workspace, path) DO UPDATE SET size = excluded.size, mtime = excluded.mtime, hash = excluded.hash");
-				for (const b of list) { entry.run(id, b.c.path, b.p?.id ?? null, b.c.hash, b.c.size, b.c.link ? "link" : "file"); stat.run(row.id, b.c.path, b.c.size, b.c.mtime, b.c.hash); }
-				const unstat = this.cas.db.prepare("DELETE FROM ws_stat WHERE workspace = ? AND path = ?");
+				const parent = (this.cas.stmt("SELECT head FROM workspaces WHERE id = ?").get(row.id) as { head: number }).head;
+				const id = Number(this.cas.stmt("INSERT INTO commits(workspace, parent, kind, at, note) VALUES (?, ?, ?, ?, NULL)").run(row.id, parent, kind, this.now()).lastInsertRowid);
+				const entry = this.cas.stmt('INSERT INTO entries("commit", path, object, hash, size, kind) VALUES (?, ?, ?, ?, ?, ?)');
+				const stat = this.cas.stmt("INSERT INTO ws_stat VALUES (?, ?, ?, ?, ?) ON CONFLICT(workspace, path) DO UPDATE SET size = excluded.size, mtime = excluded.mtime, hash = excluded.hash");
+				for (const b of list) {
+					entry.run(id, b.c.path, b.p?.id ?? null, b.c.hash, b.c.size, b.c.link ? "link" : "file");
+					stat.run(row.id, b.c.path, b.c.size, b.c.mtime, b.c.hash);
+				}
+				const unstat = this.cas.stmt("DELETE FROM ws_stat WHERE workspace = ? AND path = ?");
 				for (const path of gone) { entry.run(id, path, null, null, 0, "file"); unstat.run(row.id, path); }
-				this.cas.db.prepare("UPDATE workspaces SET head = ? WHERE id = ?").run(id, row.id);
+				this.cas.stmt("UPDATE workspaces SET head = ? WHERE id = ?").run(id, row.id);
 			});
 		};
 		for (const c of changed) {
@@ -1233,14 +1247,14 @@ export class Workspaces {
 	/** Write nothing live: keep Vesperia's version of each conflicted path in the store, mark the Workspace conflicted, and write the marker text of each text conflict into the Workspace. */
 	private async storeConflicts(row: WsRow, plan: Plan, why?: string): Promise<{ text: string; state: WsState; code: string }> {
 		if (plan.conflicts.length === 0) { this.hold(row.id, "preflight", `${row.project}: ${why ?? "a path changed during the merge"}`); return { text: `Merge held: ${why ?? "a path changed during the merge"}`, state: "held", code: "preflight" }; }
-		const before = plan.conflicts.map((c) => (this.cas.db.prepare("SELECT theirs FROM conflicts WHERE workspace = ? AND path = ?").get(row.id, c.path) as { theirs: string | null } | undefined)?.theirs);
+		const before = plan.conflicts.map((c) => (this.cas.stmt("SELECT theirs FROM conflicts WHERE workspace = ? AND path = ?").get(row.id, c.path) as { theirs: string | null } | undefined)?.theirs);
 		const puts = plan.conflicts.map((c) => (c.ours === null ? undefined : pack(c.ours)));
 		const theirs = plan.conflicts.map((c) => (c.theirs === null ? undefined : pack(c.theirs)));
 		this.cas.tx(() => {
 			this.cas.insert([...puts, ...theirs].filter((p): p is Packed => p !== undefined));
-			const stmt = this.cas.db.prepare("INSERT OR REPLACE INTO conflicts VALUES (?, ?, ?, ?, ?)");
+			const stmt = this.cas.stmt("INSERT OR REPLACE INTO conflicts VALUES (?, ?, ?, ?, ?)");
 			plan.conflicts.forEach((c, i) => stmt.run(row.id, c.path, c.kind, puts[i]?.id ?? null, c.theirsHash));
-			this.cas.db.prepare("UPDATE workspaces SET state = 'conflicted', hold = 'conflicts', hold_detail = ? WHERE id = ?").run(String(plan.conflicts.length), row.id);
+			this.cas.stmt("UPDATE workspaces SET state = 'conflicted', hold = 'conflicts', hold_detail = ? WHERE id = ?").run(String(plan.conflicts.length), row.id);
 		});
 		this.refresh(row.id);
 		const conflictDocker = (JSON.parse(this.row(row.id)?.confine ?? "{}") as Confine).docker;
@@ -1539,7 +1553,10 @@ export class Workspaces {
 			if (initialState === "open") return { text: "", verdict: "failed", merge };
 			if (w.state === "held" || w.state === "conflicted") return { text: `Vesperia's run was cancelled; its Workspace stays ${w.state}: ${w.state === "conflicted" ? holdText("conflicts", w.hold_detail) : holdText(w.hold, w.hold_detail)}`, verdict: "failed", merge };
 			if (w.state === "merged" && r !== undefined && r.state === "done") return { text: `Vesperia's run was cancelled after its merge: ${r.summary}`, verdict: "done", merge };
-			if (w.state === "merged") return { text: `ended after /conclave merge: ${(this.cas.db.prepare("SELECT summary FROM merges WHERE workspace = ? ORDER BY id DESC LIMIT 1").get(w.id) as { summary: string } | undefined)?.summary ?? "nothing was merged"}`, verdict: "failed", merge };
+			if (w.state === "merged") {
+				const summary = (this.cas.stmt("SELECT summary FROM merges WHERE workspace = ? ORDER BY id DESC LIMIT 1").get(w.id) as { summary: string } | undefined)?.summary;
+				return { text: `ended after /conclave merge: ${summary ?? "nothing was merged"}`, verdict: "failed", merge };
+			}
 			return { text: w.hold_detail === "nothing left to merge" ? "ended after /conclave merge, which had nothing left to merge" : "ended after /conclave discard", verdict: "failed", merge };
 		});
 	}
@@ -1548,8 +1565,17 @@ export class Workspaces {
 	statusLines(project: string, from?: string, parked = false): string[] {
 		const w = this.rows("project = ?", canonicalize(project))[0];
 		if (w === undefined) return [];
-		const commits = Number((this.cas.db.prepare("SELECT COUNT(*) AS n FROM commits WHERE workspace = ? AND kind = 'checkpoint'").get(w.id) as { n: number }).n);
-		return [`Workspace ${w.id}: ${w.state}${w.hold === null ? "" : ` (${holdText(w.hold, w.hold_detail)})`}${parked ? " [task parked]" : ""}`, `  mode ${w.mode}${from === undefined ? "" : ` (${from})`}, folder ${w.folder}, ${commits} checkpoint${commits === 1 ? "" : "s"}`, (() => { const c = JSON.parse(w.confine) as Confine; return c.name !== "none" ? `  shell confinement: ${c.name}${c.docker === undefined ? "" : ` (${c.docker.image})`}${c.wsl === undefined && c.docker?.remote === undefined ? "" : ` in WSL (${(c.wsl ?? c.docker!.remote!).distro})`}, network ${c.net === false ? "off" : "on"}` : `  shell confinement: none; commands are not confined${c.why === undefined ? "" : ` (${c.why})`}`; })()];
+		const commits = Number((this.cas.stmt("SELECT COUNT(*) AS n FROM commits WHERE workspace = ? AND kind = 'checkpoint'").get(w.id) as { n: number }).n);
+		const c = JSON.parse(w.confine) as Confine;
+		const remote = c.wsl ?? c.docker?.remote;
+		const confineLine = c.name !== "none"
+			? `  shell confinement: ${c.name}${c.docker === undefined ? "" : ` (${c.docker.image})`}${remote === undefined ? "" : ` in WSL (${remote.distro})`}, network ${c.net === false ? "off" : "on"}`
+			: `  shell confinement: none; commands are not confined${c.why === undefined ? "" : ` (${c.why})`}`;
+		return [
+			`Workspace ${w.id}: ${w.state}${w.hold === null ? "" : ` (${holdText(w.hold, w.hold_detail)})`}${parked ? " [task parked]" : ""}`,
+			`  mode ${w.mode}${from === undefined ? "" : ` (${from})`}, folder ${w.folder}, ${commits} checkpoint${commits === 1 ? "" : "s"}`,
+			confineLine,
+		];
 	}
 
 	/** Compact status of any open, held, or conflicted Conclave Workspace for `project`. */
@@ -1571,7 +1597,7 @@ export class Workspaces {
 
 	/** The newest merge record of a project, for `/conclave undo`. */
 	latestRecord(project: string): { id: number; state: string; ws: number; caseless: boolean } | undefined {
-		const r = this.cas.db.prepare("SELECT m.id, m.state, m.workspace AS ws, w.live_caseless AS c FROM merges m JOIN workspaces w ON w.id = m.workspace WHERE m.project = ? ORDER BY m.id DESC LIMIT 1").get(canonicalize(project)) as { id: number; state: string; ws: number; c: number } | undefined;
+		const r = this.cas.stmt("SELECT m.id, m.state, m.workspace AS ws, w.live_caseless AS c FROM merges m JOIN workspaces w ON w.id = m.workspace WHERE m.project = ? ORDER BY m.id DESC LIMIT 1").get(canonicalize(project)) as { id: number; state: string; ws: number; c: number } | undefined;
 		return r === undefined ? undefined : { id: r.id, state: r.state, ws: r.ws, caseless: r.c === 1 };
 	}
 

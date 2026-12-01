@@ -452,6 +452,11 @@ function cancelAllActive(
 /** Pure deterministic transition function matching specs/AgentTree.tla 1:1. */
 export function transitionAgentTree(state: AgentTreeState, event: AgentTreeEvent): AgentTreeTransitionResult {
 	const reject = (reason: string): AgentTreeTransitionResult => ({ ok: false, state, reason, cancelledIds: [] });
+	const ok = (next: Partial<AgentTreeState>, cancelledIds: string[] = []): AgentTreeTransitionResult => ({
+		ok: true,
+		state: { ...state, ...next },
+		cancelledIds,
+	});
 
 	switch (event.type) {
 		case "start_root_turn": {
@@ -459,21 +464,16 @@ export function transitionAgentTree(state: AgentTreeState, event: AgentTreeEvent
 			if (activeChildren(state).length > 0) return reject("cannot start root turn while subagents are still active");
 			if (event.rootPrefixKey === "") return reject("rootPrefixKey must be non-empty");
 			const branch = event.rootWriteBranch && event.rootWriteBranch.trim() !== "" ? event.rootWriteBranch.trim() : null;
-			return {
-				ok: true,
-				state: {
-					...state,
-					rootStatus: "running",
-					rootPrefixKey: event.rootPrefixKey,
-					rootWriteBranch: branch,
-					spawnsUsed: 0,
-					stepsUsed: 0,
-					tokensUsed: 0,
-					nodes: {},
-					writeLeases: branch === null ? {} : { [branch]: "root" },
-				},
-				cancelledIds: [],
-			};
+			return ok({
+				rootStatus: "running",
+				rootPrefixKey: event.rootPrefixKey,
+				rootWriteBranch: branch,
+				spawnsUsed: 0,
+				stepsUsed: 0,
+				tokensUsed: 0,
+				nodes: {},
+				writeLeases: branch === null ? {} : { [branch]: "root" },
+			});
 		}
 
 		case "acquire_root_write_lease": {
@@ -485,21 +485,12 @@ export function transitionAgentTree(state: AgentTreeState, event: AgentTreeEvent
 					return reject(`SingleWriterPerBranch: branch '${branch}' overlaps active write lease '${leased}' held by '${holder}'`);
 				}
 			}
-			// Release any prior root lease on a different branch so root holds at most one active branch pointer.
 			const nextLeases = { ...state.writeLeases };
 			if (state.rootWriteBranch !== null && state.rootWriteBranch !== branch && nextLeases[state.rootWriteBranch] === "root") {
 				delete nextLeases[state.rootWriteBranch];
 			}
 			nextLeases[branch] = "root";
-			return {
-				ok: true,
-				state: {
-					...state,
-					rootWriteBranch: branch,
-					writeLeases: nextLeases,
-				},
-				cancelledIds: [],
-			};
+			return ok({ rootWriteBranch: branch, writeLeases: nextLeases });
 		}
 
 		case "release_root_write_lease": {
@@ -507,15 +498,7 @@ export function transitionAgentTree(state: AgentTreeState, event: AgentTreeEvent
 			if (state.writeLeases[branch] !== "root") return { ok: true, state, cancelledIds: [] };
 			const nextLeases = { ...state.writeLeases };
 			delete nextLeases[branch];
-			return {
-				ok: true,
-				state: {
-					...state,
-					rootWriteBranch: state.rootWriteBranch === branch ? null : state.rootWriteBranch,
-					writeLeases: nextLeases,
-				},
-				cancelledIds: [],
-			};
+			return ok({ rootWriteBranch: state.rootWriteBranch === branch ? null : state.rootWriteBranch, writeLeases: nextLeases });
 		}
 
 		case "spawn_child": {
@@ -1199,30 +1182,33 @@ export class AgentTreeController {
 		});
 	}
 
-	/** Deterministically abort root & all active children, releasing all write leases, timers, and unkept sandboxes. */
-	abortRoot(reason = "root aborted"): string[] {
-		this.interactiveRootActive = false;
-		this.interactiveRootEndedPending = false;
-		const res = transitionAgentTree(this.current, { type: "abort_root", reason });
-		this.current = res.state;
-		for (const id of res.cancelledIds) {
-			this.abortAndCleanup(id, reason);
+	private cancelChildren(ids: readonly string[], reason: string, dropDurable = false, removeSandbox = true): void {
+		for (const id of ids) {
+			if (dropDurable) this.durableIds.delete(id);
+			this.abortAndCleanup(id, reason, removeSandbox);
 			const trace = this.traces.get(id);
 			if (trace) {
 				trace.status = "cancelled";
 				trace.endedAt = this.now();
 			}
 		}
-		// Defensive sweep: remove any unkept sandbox whose child already transitioned out of running (unless externally owned).
+		if (ids.length > 0) this.persistTraces();
+	}
+
+	/** Deterministically abort root & all active children, releasing all write leases, timers, and unkept sandboxes. */
+	abortRoot(reason = "root aborted"): string[] {
+		this.interactiveRootActive = false;
+		this.interactiveRootEndedPending = false;
+		const res = transitionAgentTree(this.current, { type: "abort_root", reason });
+		this.current = res.state;
+		this.cancelChildren(res.cancelledIds, reason);
 		for (const [id, sb] of [...this.sandboxes.entries()]) {
 			if (!sb.kept && !sb.externalOwned) {
 				this.sandboxes.delete(id);
 				this.runSandboxRemoval(sb);
 			}
 		}
-		const done = transitionAgentTree(this.current, { type: "finish_root_abort" });
-		this.current = done.state;
-		if (res.cancelledIds.length > 0) this.persistTraces();
+		this.current = transitionAgentTree(this.current, { type: "finish_root_abort" }).state;
 		return res.cancelledIds;
 	}
 
@@ -1232,23 +1218,11 @@ export class AgentTreeController {
 		this.interactiveRootEndedPending = false;
 		const res = transitionAgentTree(this.current, { type: "end_root_turn" });
 		this.current = res.state;
-		for (const id of res.cancelledIds) {
-			this.durableIds.delete(id);
-			this.abortAndCleanup(id, "root turn ended");
-			const trace = this.traces.get(id);
-			if (trace) {
-				trace.status = "cancelled";
-				trace.endedAt = this.now();
-			}
-		}
-		if (res.cancelledIds.length > 0) this.persistTraces();
+		this.cancelChildren(res.cancelledIds, "root turn ended", true);
 		return res.cancelledIds;
 	}
 
-	/**
-	 * End an interactive root turn without killing active background durable Conclave seats.
-	 * Only cancels non-durable subagents, and transitions rootStatus to idle once no durable children remain live.
-	 */
+	/** End an interactive root turn without killing active background durable Conclave seats. */
 	endInteractiveRootTurn(): string[] {
 		this.interactiveRootActive = false;
 		const cancelled: string[] = [];
@@ -1260,24 +1234,17 @@ export class AgentTreeController {
 		this.interactiveRootEndedPending = true;
 		for (const [id, node] of Object.entries(this.current.nodes)) {
 			if (node.status === "running" && !this.durableIds.has(id)) {
-				const s = transitionAgentTree(this.current, {
+				this.current = transitionAgentTree(this.current, {
 					type: "settle_child",
 					id,
 					status: "cancelled",
 					summary: "",
 					error: "interactive root turn ended",
-				});
-				this.current = s.state;
-				this.abortAndCleanup(id, "interactive root turn ended", true);
-				const trace = this.traces.get(id);
-				if (trace) {
-					trace.status = "cancelled";
-					trace.endedAt = this.now();
-				}
+				}).state;
 				cancelled.push(id);
 			}
 		}
-		if (cancelled.length > 0) this.persistTraces();
+		this.cancelChildren(cancelled, "interactive root turn ended");
 		return cancelled;
 	}
 

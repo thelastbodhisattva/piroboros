@@ -240,8 +240,6 @@ export async function openRuntime(options: RuntimeOptions): Promise<Runtime> {
 	let mnemosia!: ReturnType<typeof createMnemosiaTools>;
 	let codemode!: ReturnType<typeof createCodemodeExtension>;
 	let skills!: ReturnType<typeof createSkills>;
-	let thinking_ref: unknown;
-	void thinking_ref;
 	let stopReason: string | undefined;
 	let stopRun!: (id: number, message: string) => void;
 	let stuck!: ReturnType<typeof createStuck>;

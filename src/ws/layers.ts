@@ -609,13 +609,11 @@ export class LayerStore {
 
 		const statUpdates: Array<{ path: string; size: number; mtime: number; mtimeNs: bigint; ino: bigint; hash: string }> = [];
 		if (needsRead.length > 0) {
-			let idx = 0;
-			const worker = async (): Promise<void> => {
-				while (idx < needsRead.length) {
-					const item = needsRead[idx++]!;
+			if (needsRead.length <= 24) {
+				for (const item of needsRead) {
 					let bytes: Buffer;
 					try {
-						bytes = await fsp.readFile(item.abs);
+						bytes = readFileSync(item.abs);
 					} catch {
 						continue;
 					}
@@ -636,8 +634,37 @@ export class LayerStore {
 						statUpdates.push({ path: item.rel, size: bytes.length, mtime: item.mtime, mtimeNs: item.mtimeNs, ino: item.ino, hash });
 					}
 				}
-			};
-			await Promise.all(Array.from({ length: Math.min(12, needsRead.length) }, () => worker()));
+			} else {
+				let idx = 0;
+				const worker = async (): Promise<void> => {
+					while (idx < needsRead.length) {
+						const item = needsRead[idx++]!;
+						let bytes: Buffer;
+						try {
+							bytes = await fsp.readFile(item.abs);
+						} catch {
+							continue;
+						}
+						if (bytes.length > TEXT_MAX) {
+							oversized.add(item.rel);
+							continue;
+						}
+						const hash = sha(bytes);
+						out.set(item.rel, { path: item.rel, size: bytes.length, mtime: item.mtime, mode: item.mode, hash, bytes });
+						const prevStat = statCache.get(item.rel);
+						if (
+							prevStat === undefined ||
+							prevStat.size !== bytes.length ||
+							prevStat.mtimeNs !== item.mtimeNs ||
+							prevStat.ino !== item.ino ||
+							prevStat.hash !== hash
+						) {
+							statUpdates.push({ path: item.rel, size: bytes.length, mtime: item.mtime, mtimeNs: item.mtimeNs, ino: item.ino, hash });
+						}
+					}
+				};
+				await Promise.all(Array.from({ length: Math.min(12, needsRead.length) }, () => worker()));
+			}
 		}
 
 		// Refresh SQLite + in-memory stat cache; never drop unvisited entries if cap truncated the walk.
@@ -1547,6 +1574,31 @@ export class LayerStore {
 		});
 	}
 
+	private treeDiffDeltas(
+		fromTree: ReadonlyMap<string, TreeEntry>,
+		toTree: ReadonlyMap<string, TreeEntry>,
+		context: string,
+	): Array<{ path: string; bytes?: Buffer; mode?: number }> {
+		const deltas: Array<{ path: string; bytes?: Buffer; mode?: number }> = [];
+		for (const [path, entry] of toTree) {
+			const prev = fromTree.get(path);
+			if (prev === undefined || prev.hash !== entry.hash || prev.mode !== entry.mode) {
+				const bytes = this.cas.get(entry.object);
+				if (bytes === undefined) throw new LayerError(`Missing content object for "${path}" in workspace CAS during ${context}.`);
+				deltas.push({ path, bytes, mode: entry.mode });
+			}
+		}
+		for (const path of fromTree.keys()) {
+			if (!toTree.has(path)) deltas.push({ path });
+		}
+		return deltas;
+	}
+
+	private async safetyCheckpointId(project: string, note: string): Promise<number | undefined> {
+		const safety = await this.checkpointUnlocked(project, note, { kind: "safety" });
+		return safety.created && safety.commit ? safety.commit.id : undefined;
+	}
+
 	/** Create an O(1) zero-copy branch pointing at current HEAD (auto-creates initial baseline or safety commit if needed). */
 	async createBranch(
 		projectIn: string,
@@ -1559,14 +1611,8 @@ export class LayerStore {
 		return this.chained(project, async () => {
 			const active = this.ensureProject(project);
 			const switchTo = options.switchTo !== false;
-			const fsm = transitionLayerModel(this.modelStateFor(project, active, true), {
-				type: "create_branch",
-				name,
-				switchTo,
-			});
-			if (!fsm.ok) {
-				throw new LayerError(`Branch "${name}" already exists.`);
-			}
+			const fsm = transitionLayerModel(this.modelStateFor(project, active, true), { type: "create_branch", name, switchTo });
+			if (!fsm.ok) throw new LayerError(`Branch "${name}" already exists.`);
 			let headId = this.branchRow(project, active)?.head ?? null;
 			let baselineCommitId: number | undefined;
 			let safetyCommitId: number | undefined;
@@ -1575,22 +1621,13 @@ export class LayerStore {
 				headId = base.commit?.id ?? null;
 				baselineCommitId = headId ?? undefined;
 			} else if (fsm.safetySaved) {
-				const safety = await this.checkpointUnlocked(project, `auto: before branch -> ${name}`, { kind: "safety" });
-				if (safety.created && safety.commit) {
-					headId = safety.commit.id;
-					safetyCommitId = headId;
-				}
+				safetyCommitId = await this.safetyCheckpointId(project, `auto: before branch -> ${name}`);
+				if (safetyCommitId !== undefined) headId = safetyCommitId;
 			}
 			const ts = this.now();
 			this.cas.tx(() => {
-				this.cas.db
-					.prepare("INSERT INTO layer_branches(project, name, head, created) VALUES (?, ?, ?, ?)")
-					.run(project, name, headId, ts);
-				if (switchTo) {
-					this.cas.db
-						.prepare("UPDATE layer_projects SET active_branch = ?, updated = ? WHERE project = ?")
-						.run(name, ts, project);
-				}
+				this.stmt("INSERT INTO layer_branches(project, name, head, created) VALUES (?, ?, ?, ?)").run(project, name, headId, ts);
+				if (switchTo) this.stmt("UPDATE layer_projects SET active_branch = ?, updated = ? WHERE project = ?").run(name, ts, project);
 			});
 			this.notify(project);
 			return {
@@ -1609,37 +1646,17 @@ export class LayerStore {
 		this.beginMutation(project);
 		return this.chained(project, async () => {
 			const previousBranch = this.ensureProject(project);
-			const fsm = transitionLayerModel(this.modelStateFor(project, previousBranch, true), {
-				type: "switch_branch",
-				name,
-			});
-			if (!fsm.ok) {
-				throw new LayerError(`Branch "${name}" does not exist.`);
-			}
-			if (previousBranch === name) {
-				return { branch: name, previousBranch, written: 0, deleted: 0 };
-			}
+			const fsm = transitionLayerModel(this.modelStateFor(project, previousBranch, true), { type: "switch_branch", name });
+			if (!fsm.ok) throw new LayerError(`Branch "${name}" does not exist.`);
+			if (previousBranch === name) return { branch: name, previousBranch, written: 0, deleted: 0 };
 			const targetRow = this.branchRow(project, name)!;
-			// Auto-save dirty edits on previousBranch so switching never loses work.
-			let safetyCommitId: number | undefined;
-			if (fsm.safetySaved) {
-				const safety = await this.checkpointUnlocked(project, `auto: before switch -> ${name}`, { kind: "safety" });
-				if (safety.created && safety.commit) safetyCommitId = safety.commit.id;
-			}
-
+			const safetyCommitId = fsm.safetySaved ? await this.safetyCheckpointId(project, `auto: before switch -> ${name}`) : undefined;
 			const scan = await this.scanProject(project);
-			if (scan.truncated) {
-				throw new LayerError("Project exceeds scan limits; refusing branch switch to avoid deleting untracked files.");
-			}
-			const live = scan.files;
-			const targetTree = this.treeAt(targetRow.head);
-			const { written, deleted } = await this.materialize(project, live, targetTree);
-
+			if (scan.truncated) throw new LayerError("Project exceeds scan limits; refusing branch switch to avoid deleting untracked files.");
+			const { written, deleted } = await this.materialize(project, scan.files, this.treeAt(targetRow.head));
 			const ts = this.now();
 			this.cas.tx(() => {
-				this.cas.db
-					.prepare("UPDATE layer_projects SET active_branch = ?, updated = ? WHERE project = ?")
-					.run(name, ts, project);
+				this.stmt("UPDATE layer_projects SET active_branch = ?, updated = ? WHERE project = ?").run(name, ts, project);
 			});
 			this.notify(project);
 			return {
@@ -1666,13 +1683,11 @@ export class LayerStore {
 				throw new LayerError(`Branch "${name}" does not exist.`);
 			}
 			this.cas.tx(() => {
-				this.cas.db.prepare("DELETE FROM layer_branches WHERE project = ? AND name = ?").run(project, name);
-				const tips = this.cas.db
-					.prepare("SELECT head FROM layer_branches WHERE project = ? AND head IS NOT NULL")
-					.all(project) as Array<{ head: number }>;
+				this.stmt("DELETE FROM layer_branches WHERE project = ? AND name = ?").run(project, name);
+				const tips = this.stmt("SELECT head FROM layer_branches WHERE project = ? AND head IS NOT NULL").all(project) as Array<{ head: number }>;
 				const reachable = new Set<number>();
 				const queue = tips.map((t) => t.head);
-				const getParents = this.cas.db.prepare("SELECT parent, merge_parent FROM layer_commits WHERE id = ?");
+				const getParents = this.stmt("SELECT parent, merge_parent FROM layer_commits WHERE id = ?");
 				while (queue.length > 0) {
 					const cid = queue.pop()!;
 					if (reachable.has(cid)) continue;
@@ -1681,11 +1696,9 @@ export class LayerStore {
 					if (row?.parent != null) queue.push(row.parent);
 					if (row?.merge_parent != null) queue.push(row.merge_parent);
 				}
-				const allCommits = this.cas.db
-					.prepare("SELECT id FROM layer_commits WHERE project = ?")
-					.all(project) as Array<{ id: number }>;
-				const delEntries = this.cas.db.prepare('DELETE FROM layer_entries WHERE "commit" = ?');
-				const delCommit = this.cas.db.prepare("DELETE FROM layer_commits WHERE id = ?");
+				const allCommits = this.stmt("SELECT id FROM layer_commits WHERE project = ?").all(project) as Array<{ id: number }>;
+				const delEntries = this.stmt('DELETE FROM layer_entries WHERE "commit" = ?');
+				const delCommit = this.stmt("DELETE FROM layer_commits WHERE id = ?");
 				for (const c of allCommits) {
 					if (!reachable.has(c.id)) {
 						delEntries.run(c.id);
@@ -1700,68 +1713,24 @@ export class LayerStore {
 		});
 	}
 
-	/**
-	 * Rewind the active branch to any checkpoint `#id` or branch tip.
-	 * Always captures a safety checkpoint first if the working tree has unsaved changes,
-	 * and records a new `rewind` commit so even a rewind can be undone cleanly!
-	 */
+	/** Rewind the active branch to any checkpoint `#id` or branch tip with automatic safety checkpoint. */
 	async rewind(projectIn: string, ref: string): Promise<LayerRewindResult> {
 		const project = canonicalize(projectIn);
 		this.beginMutation(project);
 		return this.chained(project, async () => {
 			const branch = this.ensureProject(project);
 			const targetId = this.resolveRef(project, ref);
-			const fsm = transitionLayerModel(this.modelStateFor(project, branch, true), {
-				type: "rewind",
-				targetCommitId: targetId,
-			});
-			if (!fsm.ok) {
-				throw new LayerError(fsm.reason ?? `Target commit #${targetId} does not exist.`);
-			}
-			let safetyCommitId: number | undefined;
-			if (fsm.safetySaved) {
-				const safety = await this.checkpointUnlocked(project, `auto: before rewind -> #${targetId}`, { kind: "safety" });
-				if (safety.created && safety.commit) safetyCommitId = safety.commit.id;
-			}
-
+			const fsm = transitionLayerModel(this.modelStateFor(project, branch, true), { type: "rewind", targetCommitId: targetId });
+			if (!fsm.ok) throw new LayerError(fsm.reason ?? `Target commit #${targetId} does not exist.`);
+			const safetyCommitId = fsm.safetySaved ? await this.safetyCheckpointId(project, `auto: before rewind -> #${targetId}`) : undefined;
 			const currentHead = this.branchRow(project, branch)?.head ?? null;
 			const currentTree = this.treeAt(currentHead);
 			const targetTree = this.treeAt(targetId);
 			const live = (await this.scanProject(project)).files;
-
 			const { written, deleted } = await this.materialize(project, live, targetTree);
-
-			const deltas: Array<{ path: string; bytes?: Buffer; mode?: number }> = [];
-			for (const [path, entry] of targetTree) {
-				const prev = currentTree.get(path);
-				if (prev === undefined || prev.hash !== entry.hash || prev.mode !== entry.mode) {
-					const bytes = this.cas.get(entry.object);
-					if (bytes === undefined) {
-						throw new LayerError(`Missing content object for "${path}" in workspace CAS during rewind.`);
-					}
-					deltas.push({ path, bytes, mode: entry.mode });
-				}
-			}
-			for (const path of currentTree.keys()) {
-				if (!targetTree.has(path)) deltas.push({ path });
-			}
-
-			const commit = await this.packAndRecordCommit(
-				project,
-				branch,
-				currentHead,
-				null,
-				"rewind",
-				`rewind to #${targetId}`,
-				deltas,
-			);
-			return {
-				targetId,
-				commit,
-				...(safetyCommitId === undefined ? {} : { safetyCommitId }),
-				written,
-				deleted,
-			};
+			const deltas = this.treeDiffDeltas(currentTree, targetTree, "rewind");
+			const commit = await this.packAndRecordCommit(project, branch, currentHead, null, "rewind", `rewind to #${targetId}`, deltas);
+			return { targetId, commit, ...(safetyCommitId === undefined ? {} : { safetyCommitId }), written, deleted };
 		});
 	}
 

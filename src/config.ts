@@ -270,137 +270,98 @@ export function validateSettings(value: unknown): Settings {
 			if (v !== undefined && (typeof v !== "number" || !Number.isInteger(v) || v < min || v > max)) issues.push(`${path}: must be an integer from ${min}${max === Number.MAX_SAFE_INTEGER ? " up" : ` to ${max}`}`);
 		},
 	};
+	const section = (parent: Obj, key: string, allowed: readonly string[], prefix: string, body: (obj: Obj, path: string) => void): void => {
+		const sub = parent[key];
+		if (sub === undefined) return;
+		const path = prefix ? `${prefix}.${key}` : key;
+		if (!isObj(sub)) {
+			issues.push(`${path}: must be an object`);
+			return;
+		}
+		known(sub, allowed, path);
+		body(sub, path);
+	};
 	known(value, ["main", "thinking", "compactor", "learning", "conclave", "gateTimeoutMs", "cacheRetention", "shellEnvAllow", "shellTimeoutMs", "guard", "workspace", "tui", "planning", "telemetry", "web", "codemode"], "");
 	check.ref(value.main, "main");
 	check.level(value.thinking, "thinking");
-	if (value.compactor !== undefined) {
-		if (!isObj(value.compactor)) issues.push("compactor: must be an object");
-		else {
-			known(value.compactor, ["enabled", "model", "thinking", "maxConcurrent", "allowThirdParty"], "compactor");
-			check.bool(value.compactor.enabled, "compactor.enabled");
-			check.ref(value.compactor.model, "compactor.model");
-			check.level(value.compactor.thinking, "compactor.thinking");
-			check.int(value.compactor.maxConcurrent, "compactor.maxConcurrent", 1, 8);
-			check.bool(value.compactor.allowThirdParty, "compactor.allowThirdParty");
-		}
-	}
-	if (value.learning !== undefined) {
-		if (!isObj(value.learning)) issues.push("learning: must be an object");
-		else {
-			known(value.learning, ["model", "thinking", "everyTurns", "allowThirdParty"], "learning");
-			check.ref(value.learning.model, "learning.model");
-			check.level(value.learning.thinking, "learning.thinking");
-			check.int(value.learning.everyTurns, "learning.everyTurns", 3, 100);
-			check.bool(value.learning.allowThirdParty, "learning.allowThirdParty");
-		}
-	}
-	if (value.conclave !== undefined) {
-		if (!isObj(value.conclave)) issues.push("conclave: must be an object");
-		else {
-			known(value.conclave, ["defaultModel", "maxTurns", "idleTimeoutMs", "reportMaxChars", "members"], "conclave");
-			check.ref(value.conclave.defaultModel, "conclave.defaultModel");
-			check.int(value.conclave.maxTurns, "conclave.maxTurns", 1);
-			check.int(value.conclave.idleTimeoutMs, "conclave.idleTimeoutMs", 1_000);
-			check.int(value.conclave.reportMaxChars, "conclave.reportMaxChars", 1_000);
-			if (value.conclave.members !== undefined) {
-				if (!isObj(value.conclave.members)) issues.push("conclave.members: must be an object");
-				else {
-					for (const [name, member] of Object.entries(value.conclave.members)) {
-						const path = `conclave.members.${name}`;
-						if (!(CONCLAVE_MEMBERS as readonly string[]).includes(name)) { issues.push(`${path}: unknown member (expected one of ${CONCLAVE_MEMBERS.join(", ")})`); continue; }
-						if (!isObj(member)) { issues.push(`${path}: must be an object`); continue; }
-						known(member, ["model", "thinking", "maxTurns", "idleTimeoutMs"], path);
-						check.ref(member.model, `${path}.model`);
-						check.level(member.thinking, `${path}.thinking`);
-						check.int(member.maxTurns, `${path}.maxTurns`, 1);
-						check.int(member.idleTimeoutMs, `${path}.idleTimeoutMs`, 1_000);
-					}
-				}
+	section(value, "compactor", ["enabled", "model", "thinking", "maxConcurrent", "allowThirdParty"], "", (c) => {
+		check.bool(c.enabled, "compactor.enabled");
+		check.ref(c.model, "compactor.model");
+		check.level(c.thinking, "compactor.thinking");
+		check.int(c.maxConcurrent, "compactor.maxConcurrent", 1, 8);
+		check.bool(c.allowThirdParty, "compactor.allowThirdParty");
+	});
+	section(value, "learning", ["model", "thinking", "everyTurns", "allowThirdParty"], "", (l) => {
+		check.ref(l.model, "learning.model");
+		check.level(l.thinking, "learning.thinking");
+		check.int(l.everyTurns, "learning.everyTurns", 3, 100);
+		check.bool(l.allowThirdParty, "learning.allowThirdParty");
+	});
+	section(value, "conclave", ["defaultModel", "maxTurns", "idleTimeoutMs", "reportMaxChars", "members"], "", (c) => {
+		check.ref(c.defaultModel, "conclave.defaultModel");
+		check.int(c.maxTurns, "conclave.maxTurns", 1);
+		check.int(c.idleTimeoutMs, "conclave.idleTimeoutMs", 1_000);
+		check.int(c.reportMaxChars, "conclave.reportMaxChars", 1_000);
+		section(c, "members", [], "conclave", (members) => {
+			for (const [name, member] of Object.entries(members)) {
+				const path = `conclave.members.${name}`;
+				if (!(CONCLAVE_MEMBERS as readonly string[]).includes(name)) { issues.push(`${path}: unknown member (expected one of ${CONCLAVE_MEMBERS.join(", ")})`); continue; }
+				if (!isObj(member)) { issues.push(`${path}: must be an object`); continue; }
+				known(member, ["model", "thinking", "maxTurns", "idleTimeoutMs"], path);
+				check.ref(member.model, `${path}.model`);
+				check.level(member.thinking, `${path}.thinking`);
+				check.int(member.maxTurns, `${path}.maxTurns`, 1);
+				check.int(member.idleTimeoutMs, `${path}.idleTimeoutMs`, 1_000);
 			}
-		}
-	}
+		});
+	});
 	check.int(value.gateTimeoutMs, "gateTimeoutMs", 1);
 	if (value.cacheRetention !== undefined && value.cacheRetention !== "short" && value.cacheRetention !== "long") issues.push('cacheRetention: must be "short" or "long"');
 	if (value.shellEnvAllow !== undefined && !(Array.isArray(value.shellEnvAllow) && value.shellEnvAllow.every((item) => typeof item === "string" && /^[A-Za-z_][A-Za-z0-9_()]*$/u.test(item)))) issues.push("shellEnvAllow: must be an array of environment variable names");
 	check.int(value.shellTimeoutMs, "shellTimeoutMs", 1_000);
 	if (value.planning !== undefined && typeof value.planning !== "boolean") issues.push("planning: must be true or false");
 	if (value.telemetry !== undefined && typeof value.telemetry !== "boolean") issues.push("telemetry: must be true or false");
-	if (value.guard !== undefined) {
-		if (!isObj(value.guard)) issues.push("guard: must be an object");
-		else {
-			known(value.guard, ["deny", "allow"], "guard");
-			if (value.guard.deny !== undefined && !(Array.isArray(value.guard.deny) && value.guard.deny.every((item) => typeof item === "string" && isAbsolute(item)))) issues.push("guard.deny: must be an array of absolute paths");
-			// Structural only: the profile-dependent rules (allowEntryProblem) run on save and at use, so a settings.json moved between machines still loads.
-			const { allow, deny } = value.guard;
-			if (allow !== undefined && !(Array.isArray(allow) && allow.every((item) => typeof item === "string" && isAbsolute(item)))) issues.push("guard.allow: must be an array of absolute paths");
-			else if (Array.isArray(allow) && Array.isArray(deny) && allow.some((item: string) => deny.some((root) => typeof root === "string" && isAbsolute(root) && samePath(resolve(root), resolve(item))))) issues.push("guard.allow: an entry equals a guard.deny entry");
+	section(value, "guard", ["deny", "allow"], "", (g) => {
+		if (g.deny !== undefined && !(Array.isArray(g.deny) && g.deny.every((item) => typeof item === "string" && isAbsolute(item)))) issues.push("guard.deny: must be an array of absolute paths");
+		// Structural only: the profile-dependent rules (allowEntryProblem) run on save and at use, so a settings.json moved between machines still loads.
+		const { allow, deny } = g;
+		if (allow !== undefined && !(Array.isArray(allow) && allow.every((item) => typeof item === "string" && isAbsolute(item)))) issues.push("guard.allow: must be an array of absolute paths");
+		else if (Array.isArray(allow) && Array.isArray(deny) && allow.some((item: string) => deny.some((root) => typeof root === "string" && isAbsolute(root) && samePath(resolve(root), resolve(item))))) issues.push("guard.allow: an entry equals a guard.deny entry");
+	});
+	section(value, "workspace", ["enabled", "nested", "confine", "network", "wsl", "docker"], "", (w) => {
+		check.bool(w.enabled, "workspace.enabled");
+		check.bool(w.network, "workspace.network");
+		if (w.confine !== undefined && !["auto", "none", "docker"].includes(w.confine as string)) issues.push('workspace.confine: must be "auto", "none" or "docker"');
+		section(w, "docker", ["image"], "workspace", (docker) => {
+			if (docker.image !== undefined && !(typeof docker.image === "string" && /^[a-z0-9][a-z0-9._/:@-]{0,254}$/u.test(docker.image))) issues.push("workspace.docker.image: must be an image reference such as node:26.12.1-trixie@sha256:<digest>");
+		});
+		if (w.confine === "docker" && !(isObj(w.docker) && typeof w.docker.image === "string")) issues.push('workspace.confine "docker" needs workspace.docker.image');
+		if (w.nested !== undefined && !["ask", "copy", "inplace"].includes(w.nested as string)) issues.push('workspace.nested: must be "ask", "copy" or "inplace"');
+		section(w, "wsl", ["distro"], "workspace", (wsl) => {
+			if (wsl.distro !== undefined && !(typeof wsl.distro === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(wsl.distro) && !/^docker-desktop/iu.test(wsl.distro))) issues.push("workspace.wsl.distro: must be a WSL distribution name (letters, digits, . _ -), not docker-desktop");
+		});
+	});
+	section(value, "web", ["enabled", "maxFetches", "maxSearches", "search", "allowHosts", "queryHosts"], "", (w) => {
+		check.bool(w.enabled, "web.enabled");
+		check.int(w.maxFetches, "web.maxFetches", 1, 100);
+		check.int(w.maxSearches, "web.maxSearches", 1, 100);
+		section(w, "search", ["provider"], "web", (s) => {
+			if (s.provider !== undefined && s.provider !== "tinyfish" && s.provider !== "exa") issues.push('web.search.provider: must be "tinyfish" or "exa"');
+		});
+		for (const key of ["allowHosts", "queryHosts"] as const) {
+			const list = w[key];
+			if (list !== undefined && !(Array.isArray(list) && list.every((item) => typeof item === "string" && WEB_HOST.test(item)))) issues.push(`web.${key}: must be an array of lower case host names such as "docs.example.org" (no scheme, port or path)`);
 		}
-	}
-	if (value.workspace !== undefined) {
-		if (!isObj(value.workspace)) issues.push("workspace: must be an object");
-		else {
-			known(value.workspace, ["enabled", "nested", "confine", "network", "wsl", "docker"], "workspace");
-			check.bool(value.workspace.enabled, "workspace.enabled");
-			check.bool(value.workspace.network, "workspace.network");
-			if (value.workspace.confine !== undefined && !["auto", "none", "docker"].includes(value.workspace.confine as string)) issues.push('workspace.confine: must be "auto", "none" or "docker"');
-			const docker = value.workspace.docker;
-			if (docker !== undefined) {
-				if (!isObj(docker)) issues.push("workspace.docker: must be an object");
-				else {
-					known(docker, ["image"], "workspace.docker");
-					if (docker.image !== undefined && !(typeof docker.image === "string" && /^[a-z0-9][a-z0-9._/:@-]{0,254}$/u.test(docker.image))) issues.push("workspace.docker.image: must be an image reference such as node:26.12.1-trixie@sha256:<digest>");
-				}
-			}
-			if (value.workspace.confine === "docker" && !(isObj(docker) && typeof docker.image === "string")) issues.push('workspace.confine "docker" needs workspace.docker.image');
-			if (value.workspace.nested !== undefined && !["ask", "copy", "inplace"].includes(value.workspace.nested as string)) issues.push('workspace.nested: must be "ask", "copy" or "inplace"');
-			const wsl = value.workspace.wsl;
-			if (wsl !== undefined) {
-				if (!isObj(wsl)) issues.push("workspace.wsl: must be an object");
-				else {
-					known(wsl, ["distro"], "workspace.wsl");
-					if (wsl.distro !== undefined && !(typeof wsl.distro === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(wsl.distro) && !/^docker-desktop/iu.test(wsl.distro))) issues.push("workspace.wsl.distro: must be a WSL distribution name (letters, digits, . _ -), not docker-desktop");
-				}
-			}
-		}
-	}
-	if (value.web !== undefined) {
-		if (!isObj(value.web)) issues.push("web: must be an object");
-		else {
-			known(value.web, ["enabled", "maxFetches", "maxSearches", "search", "allowHosts", "queryHosts"], "web");
-			check.bool(value.web.enabled, "web.enabled");
-			check.int(value.web.maxFetches, "web.maxFetches", 1, 100);
-			check.int(value.web.maxSearches, "web.maxSearches", 1, 100);
-			if (value.web.search !== undefined) {
-				if (!isObj(value.web.search)) issues.push("web.search: must be an object");
-				else {
-					known(value.web.search, ["provider"], "web.search");
-					const provider = value.web.search.provider;
-					if (provider !== undefined && provider !== "tinyfish" && provider !== "exa") issues.push('web.search.provider: must be "tinyfish" or "exa"');
-				}
-			}
-			for (const key of ["allowHosts", "queryHosts"] as const) {
-				const list = value.web[key];
-				if (list !== undefined && !(Array.isArray(list) && list.every((item) => typeof item === "string" && WEB_HOST.test(item)))) issues.push(`web.${key}: must be an array of lower case host names such as "docs.example.org" (no scheme, port or path)`);
-			}
-		}
-	}
-	if (value.tui !== undefined) {
-		if (!isObj(value.tui)) issues.push("tui: must be an object");
-		else {
-			known(value.tui, ["thinkingSteps"], "tui");
-			if (value.tui.thinkingSteps !== undefined && !(THINKING_STEP_MODES as readonly unknown[]).includes(value.tui.thinkingSteps)) issues.push(`tui.thinkingSteps: must be one of ${THINKING_STEP_MODES.join(", ")}`);
-		}
-	}
-	if (value.codemode !== undefined) {
-		if (!isObj(value.codemode)) issues.push("codemode: must be an object");
-		else {
-			known(value.codemode, ["enabled", "timeoutMs", "memoryLimitMb", "maxToolCalls"], "codemode");
-			check.bool(value.codemode.enabled, "codemode.enabled");
-			check.int(value.codemode.timeoutMs, "codemode.timeoutMs", 1_000, 300_000);
-			check.int(value.codemode.memoryLimitMb, "codemode.memoryLimitMb", 16, 256);
-			check.int(value.codemode.maxToolCalls, "codemode.maxToolCalls", 1, 500);
-		}
-	}
+	});
+	section(value, "tui", ["thinkingSteps"], "", (t) => {
+		if (t.thinkingSteps !== undefined && !(THINKING_STEP_MODES as readonly unknown[]).includes(t.thinkingSteps)) issues.push(`tui.thinkingSteps: must be one of ${THINKING_STEP_MODES.join(", ")}`);
+	});
+	section(value, "codemode", ["enabled", "timeoutMs", "memoryLimitMb", "maxToolCalls"], "", (cm) => {
+		check.bool(cm.enabled, "codemode.enabled");
+		check.int(cm.timeoutMs, "codemode.timeoutMs", 1_000, 300_000);
+		check.int(cm.memoryLimitMb, "codemode.memoryLimitMb", 16, 256);
+		check.int(cm.maxToolCalls, "codemode.maxToolCalls", 1, 500);
+	});
 	if (issues.length > 0) throw new SettingsError(issues);
 	return value as Settings;
 }
@@ -582,41 +543,21 @@ function fileFor(home: string, name: IntegrityFile): string {
 
 const sha = (text: string): string => createHash("sha256").update(text).digest("hex");
 
+const SECURITY_KEY_PATHS = [
+	"main", "compactor.model", "compactor.allowThirdParty", "learning.model", "learning.allowThirdParty",
+	"conclave.defaultModel", "shellEnvAllow", "shellTimeoutMs", "guard.deny", "guard.allow",
+	"workspace.enabled", "workspace.nested", "workspace.confine", "workspace.network", "workspace.wsl.distro", "workspace.docker.image",
+	"web.enabled", "web.maxFetches", "web.maxSearches", "web.search.provider", "web.allowHosts", "web.queryHosts",
+	"codemode.enabled", "codemode.timeoutMs", "codemode.memoryLimitMb", "codemode.maxToolCalls",
+] as const;
+
 function securityKeys(settings: unknown): Record<string, unknown> {
 	if (!isObj(settings)) return {};
 	// Only members that have a model: a member with just a thinking level or a limit is not a security change.
 	const withModel = isObj(settings.conclave) && isObj(settings.conclave.members) ? Object.entries(settings.conclave.members).flatMap(([name, member]) => (isObj(member) && member.model !== undefined ? [[name, member.model] as const] : [])) : [];
-	const members = withModel.length === 0 ? undefined : Object.fromEntries(withModel);
-	return {
-		main: settings.main,
-		"compactor.model": isObj(settings.compactor) ? settings.compactor.model : undefined,
-		"compactor.allowThirdParty": isObj(settings.compactor) ? settings.compactor.allowThirdParty : undefined,
-		"learning.model": isObj(settings.learning) ? settings.learning.model : undefined,
-		"learning.allowThirdParty": isObj(settings.learning) ? settings.learning.allowThirdParty : undefined,
-		"conclave.defaultModel": isObj(settings.conclave) ? settings.conclave.defaultModel : undefined,
-		"conclave.members.models": members,
-		shellEnvAllow: settings.shellEnvAllow,
-		shellTimeoutMs: settings.shellTimeoutMs,
-		"guard.deny": isObj(settings.guard) ? settings.guard.deny : undefined,
-		"guard.allow": isObj(settings.guard) ? settings.guard.allow : undefined,
-		// Whether Vesperia writes live files directly (in place) is a trust decision.
-		"workspace.enabled": isObj(settings.workspace) ? settings.workspace.enabled : undefined,
-		"workspace.nested": isObj(settings.workspace) ? settings.workspace.nested : undefined,
-		"workspace.confine": isObj(settings.workspace) ? settings.workspace.confine : undefined,
-		"workspace.network": isObj(settings.workspace) ? settings.workspace.network : undefined,
-		"workspace.wsl.distro": isObj(settings.workspace) && isObj(settings.workspace.wsl) ? settings.workspace.wsl.distro : undefined,
-		"workspace.docker.image": isObj(settings.workspace) && isObj(settings.workspace.docker) ? settings.workspace.docker.image : undefined,
-		"web.enabled": isObj(settings.web) ? settings.web.enabled : undefined,
-		"web.maxFetches": isObj(settings.web) ? settings.web.maxFetches : undefined,
-		"web.maxSearches": isObj(settings.web) ? settings.web.maxSearches : undefined,
-		"web.search.provider": isObj(settings.web) && isObj(settings.web.search) ? settings.web.search.provider : undefined,
-		"web.allowHosts": isObj(settings.web) ? settings.web.allowHosts : undefined,
-		"web.queryHosts": isObj(settings.web) ? settings.web.queryHosts : undefined,
-		"codemode.enabled": isObj(settings.codemode) ? settings.codemode.enabled : undefined,
-		"codemode.timeoutMs": isObj(settings.codemode) ? settings.codemode.timeoutMs : undefined,
-		"codemode.memoryLimitMb": isObj(settings.codemode) ? settings.codemode.memoryLimitMb : undefined,
-		"codemode.maxToolCalls": isObj(settings.codemode) ? settings.codemode.maxToolCalls : undefined,
-	};
+	const out: Record<string, unknown> = { "conclave.members.models": withModel.length === 0 ? undefined : Object.fromEntries(withModel) };
+	for (const path of SECURITY_KEY_PATHS) out[path] = getSetting(settings, path);
+	return out;
 }
 
 function readIntegrityRaw(home: string): { present: boolean; corrupt: boolean; record: Partial<Record<IntegrityFile, IntegrityRecord>> } {

@@ -23,39 +23,34 @@ import {
 } from "./store.ts";
 import { initialVaultSyncState, transitionVaultSync, type VaultSyncState } from "../../state/vault-sync-fsm.ts";
 
-// All vault child processes (gh/git) flow through this promisified execFile so every call awaits a
-// real child exit instead of blocking the event loop (P2-21).
+// All vault child processes (gh/git) await real child exits instead of blocking the event loop.
 const execFileAsync = promisify(execFile);
 
-// The lifecycle vocabulary lives with the columns that persist it; vault callers keep importing it here.
 export { MEMORY_STATES, resolveGovernance, type MemoryGovernance, type MemoryState, type VaultMemoryRecord };
 
 export const VAULT_DIRECTORIES = ["decisions", "people", "project-state", "open-loops", "preferences", "procedures"] as const;
-/** Pinned commit identity (D15): every vault commit uses it, whatever git is configured with. */
 export const VAULT_COMMIT_IDENTITY = { name: "piroboros", email: "piroboros@localhost" } as const;
-
-// Vault boundary (goal R1, binding): a closed set of source tags whose records are never published
-// by automated vault flows. The gate bites at the memory→vault-file write seam in mutate(): a gated
-// record's file is never written into the clone, so it cannot enter an auto-commit or an auto-push,
-// not even via a later push of the worktree. The local SQLite store stays authoritative and
-// unaffected for gated records; the only publication path is an explicit operator command
-// (/akashic vault commit, which syncs gated records into the worktree for the human's commit).
 export const VAULT_GATED_TAGS = ["source=archive", "source=compaction-extraction"] as const;
 const VAULT_GATED_TAG_SET: ReadonlySet<string> = new Set(VAULT_GATED_TAGS);
 
-// Atomic vault write (A2-27): temp file in the same directory, then rename, so a crash never leaves a torn record.
 function lstatOrNull(path: string): ReturnType<typeof lstatSync> | undefined {
-	try {
-		return lstatSync(path);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return undefined;
-		throw error;
-	}
+	try { return lstatSync(path); }
+	catch (error) { if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return undefined; throw error; }
+}
+
+function assertNotSymlinkRoot(cloneRoot: string): ReturnType<typeof lstatSync> | undefined {
+	const rootStat = lstatOrNull(cloneRoot);
+	if (rootStat?.isSymbolicLink()) throw new VaultError(`symbolic links are not allowed in the vault: ${cloneRoot}`);
+	return rootStat;
+}
+
+function assertRealInside(cloneRoot: string, target: string, label: string, msgPrefix = "vault path"): void {
+	const rel = relative(realpathSync(cloneRoot), realpathSync(target));
+	if (rel.startsWith("..") || isAbsolute(rel)) throw new VaultError(`${msgPrefix} escapes clone: ${label}`);
 }
 
 function assertContainedDir(cloneRoot: string, dirPath: string, label: string): void {
-	const rootStat = lstatOrNull(cloneRoot);
-	if (rootStat?.isSymbolicLink()) throw new VaultError(`symbolic links are not allowed in the vault: ${cloneRoot}`);
+	const rootStat = assertNotSymlinkRoot(cloneRoot);
 	const rel = relative(cloneRoot, dirPath);
 	if (rel.startsWith("..") || isAbsolute(rel)) throw new VaultError(`vault path escapes clone: ${label}`);
 	let cur = cloneRoot;
@@ -67,14 +62,9 @@ function assertContainedDir(cloneRoot: string, dirPath: string, label: string): 
 		if (!st.isDirectory()) throw new VaultError(`invalid vault directory: ${label}`);
 	}
 	if (rootStat?.isDirectory()) {
-		const realRoot = realpathSync(cloneRoot);
 		let existing = dirPath;
 		while (!existsSync(existing) && dirname(existing) !== existing) existing = dirname(existing);
-		if (existsSync(existing)) {
-			const realParent = realpathSync(existing);
-			const realRel = relative(realRoot, realParent);
-			if (realRel.startsWith("..") || isAbsolute(realRel)) throw new VaultError(`vault path escapes clone: ${label}`);
-		}
+		if (existsSync(existing)) assertRealInside(cloneRoot, existing, label);
 	}
 }
 
@@ -87,17 +77,13 @@ function assertSafeVaultFile(cloneRoot: string, filePath: string, label: string)
 }
 
 function assertSafeVaultCategories(cloneRoot: string): void {
-	const rootStat = lstatOrNull(cloneRoot);
-	if (rootStat?.isSymbolicLink()) throw new VaultError(`symbolic links are not allowed in the vault: ${cloneRoot}`);
+	const rootStat = assertNotSymlinkRoot(cloneRoot);
 	for (const directory of VAULT_DIRECTORIES) {
 		const dir = join(cloneRoot, directory);
 		const st = lstatOrNull(dir);
 		if (st === undefined) continue;
 		if (st.isSymbolicLink() || !st.isDirectory()) throw new VaultError(`invalid vault directory: ${directory}`);
-		if (rootStat?.isDirectory()) {
-			const realRel = relative(realpathSync(cloneRoot), realpathSync(dir));
-			if (realRel.startsWith("..") || isAbsolute(realRel)) throw new VaultError(`vault directory escapes clone: ${directory}`);
-		}
+		if (rootStat?.isDirectory()) assertRealInside(cloneRoot, dir, directory, "vault directory");
 	}
 }
 

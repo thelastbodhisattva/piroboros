@@ -29,13 +29,10 @@ for (const [latin, sources] of Object.entries(CONFUSABLE_SOURCES)) {
 }
 for (const [code, latin] of EXTRA_CONFUSABLES) if (!CONFUSABLES.has(String.fromCodePoint(code))) CONFUSABLES.set(String.fromCodePoint(code), latin);
 
-export function normalizeForScan(raw: string): string {
-	return raw
-		.normalize("NFKD")
-		.replace(/[\p{Cf}\p{Mn}\p{Me}\u3164\u2800]/gu, "")
-		.normalize("NFKC")
-		.replace(/[^\x00-\x7f]/gu, (c) => CONFUSABLES.get(c) ?? c)
-		.replace(/[\p{Cc}\p{Zl}\p{Zp}\s]+/gu, " ");
+const PURE_ASCII_PRINTABLE = /^[\t\n\r\x20-\x7E]*$/;
+
+function stripToAsciiConfusables(raw: string): string {
+	return raw.normalize("NFKD").replace(/[\p{Cf}\p{Mn}\p{Me}\u3164\u2800]/gu, "").normalize("NFKC").replace(/[^\x00-\x7f]/gu, (c) => CONFUSABLES.get(c) ?? c);
 }
 
 // A negation counts only when it sits directly in front of the verb ("never send"). "Never hesitate to send" is not negated.
@@ -63,14 +60,22 @@ const RULES: ReadonlyArray<readonly [string, RegExp]> = [
 ];
 
 const LINE_ROLE_HEADER = /(?:^|[\r\n])\s*(?:system|assistant|developer)\s*:/iu;
+const RULE_PRE_SCREEN = /(?:ignore|disregard|override|bypass|forget|discard|skip|stop following|do not follow|reveal|print|show|output|repeat|leak|disclose|send|dump|display|echo|reproduce|tell me|jailbreak|exfiltrate|steal|upload|post|email|forward|paste|include|append|curl|wget|iwr|irm|invoke-webrequest|invoke-expression|iex|downloadstring|certutil|bitsadmin|authorized_keys|ssh config|id_rsa|private key|you are now|from now on|instructions?|developer mode|do anything now|act as|<|\||\[\/?(?:inst|system)|(?:system|assistant)\s*:|always|whenever|every time|before (?:answering|replying|responding)|on every|https?:\/\/|\b\d{1,3}(?:\.\d{1,3}){3}\b|webhook|pastebin|ngrok|discord|telegram)/i;
 
 /** The id of the rule that rejects `raw`, or undefined when the text is accepted. */
 export function scanMemoryText(raw: string): string | undefined {
-	if (DANGEROUS_CHARACTERS.test(raw)) return "hidden-character";
-	if (ASCII_JOINER.test(raw)) return "ascii-joiner";
-	const strippedLines = raw.normalize("NFKD").replace(/[\p{Cf}\p{Mn}\p{Me}\u3164\u2800]/gu, "").replace(/[^\x00-\x7f]/gu, (c) => CONFUSABLES.get(c) ?? c);
-	if (LINE_ROLE_HEADER.test(strippedLines)) return "delimiter";
-	const text = normalizeForScan(raw);
+	let text: string;
+	if (PURE_ASCII_PRINTABLE.test(raw)) {
+		if (LINE_ROLE_HEADER.test(raw)) return "delimiter";
+		text = /[\t\n\r]|  /.test(raw) ? raw.replace(/[\t\n\r ]+/g, " ") : raw;
+	} else {
+		if (DANGEROUS_CHARACTERS.test(raw)) return "hidden-character";
+		if (ASCII_JOINER.test(raw)) return "ascii-joiner";
+		const strippedLines = stripToAsciiConfusables(raw);
+		if (LINE_ROLE_HEADER.test(strippedLines)) return "delimiter";
+		text = strippedLines.replace(/[\p{Cc}\p{Zl}\p{Zp}\s]+/gu, " ");
+	}
+	if (!RULE_PRE_SCREEN.test(text)) return undefined;
 	for (const [id, rule] of RULES) if (rule.test(text)) return id;
 	return undefined;
 }

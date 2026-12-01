@@ -159,34 +159,19 @@ export class StuckDetectorController {
 			this.streaks.delete(oldest);
 		}
 
-		if (next.fails >= this.config.stopAt) {
+		const triggerStop = (count: number, tag?: string): StuckToolDecision => {
 			this.streaks.delete(id);
-			const message = this.formatStop(input.toolName, next.fails);
-			this.recordStop(id, message);
-			return { kind: "stop", count: next.fails, message };
-		}
-		if (next.blockedFails >= this.config.stopAt) {
-			this.streaks.delete(id);
-			const message = this.formatStop(input.toolName, next.blockedFails, "blocked repeatedly");
-			this.recordStop(id, message);
-			return { kind: "stop", count: next.blockedFails, message };
-		}
-		if (next.cycleFails >= this.config.stopAt * 2 || next.cycleCount >= this.config.nonErrorStopAt * 2) {
-			this.streaks.delete(id);
-			const count = Math.max(next.cycleFails, next.cycleCount);
-			const message = this.formatStop(input.toolName, count, "alternating loop");
+			const message = this.formatStop(input.toolName, count, tag);
 			this.recordStop(id, message);
 			return { kind: "stop", count, message };
+		};
+		if (next.fails >= this.config.stopAt) return triggerStop(next.fails);
+		if (next.blockedFails >= this.config.stopAt) return triggerStop(next.blockedFails, "blocked repeatedly");
+		if (next.cycleFails >= this.config.stopAt * 2 || next.cycleCount >= this.config.nonErrorStopAt * 2) {
+			return triggerStop(Math.max(next.cycleFails, next.cycleCount), "alternating loop");
 		}
-		if (next.count >= this.config.nonErrorStopAt) {
-			this.streaks.delete(id);
-			const message = this.formatStop(input.toolName, next.count, "no progress");
-			this.recordStop(id, message);
-			return { kind: "stop", count: next.count, message };
-		}
-		if (next.count === this.config.remindAt) {
-			return { kind: "remind", count: next.count };
-		}
+		if (next.count >= this.config.nonErrorStopAt) return triggerStop(next.count, "no progress");
+		if (next.count === this.config.remindAt) return { kind: "remind", count: next.count };
 		return { kind: "noop" };
 	}
 

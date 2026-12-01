@@ -17,6 +17,7 @@ import { rememberHeld } from "./memory/akashic/tools.ts";
 import type { MemoryHost } from "./memory/host.ts";
 import { clean, INDEX_BUDGET_BYTES, parseSkill, type Skills } from "./skills.ts";
 import { initialLearnPipelineState, nextUndoTargetHash, transitionLearnPipeline } from "./state/learn-fsm.ts";
+import { SerialLoopController } from "./state/turn-loop.ts";
 import { COMMANDS } from "./tui/commands.ts";
 
 // The learning loop (P27c, after Hermes). Every few user turns one background task sends the recent chat to the
@@ -808,44 +809,27 @@ export interface LearnLoopDeps {
 
 /** Wakes the learner at every commit, like CompactLoop: passes are serial and several wakes while one is queued collapse into one. */
 export class LearnLoop {
-	private readonly deps: LearnLoopDeps;
-	private chain: Promise<void> = Promise.resolve();
-	private unsubscribe: (() => void) | undefined;
-	private stopped = true;
-	private queued = false;
+	private readonly loop: SerialLoopController;
 
 	constructor(deps: LearnLoopDeps) {
-		this.deps = deps;
-	}
-
-	start(): void {
-		if (!this.stopped) return;
-		this.stopped = false;
-		// The listener only schedules; it never calls Session APIs.
-		this.unsubscribe = this.deps.harness.subscribeCommits(() => this.wake());
-		this.wake();
-	}
-
-	async stop(): Promise<void> {
-		this.stopped = true;
-		this.unsubscribe?.();
-		await this.chain;
-	}
-
-	wake(): void {
-		if (this.stopped || this.queued) return;
-		this.queued = true;
-		this.chain = this.chain.then(async () => {
-			this.queued = false;
-			if (this.stopped) return;
-			try {
-				await this.deps.learner.pass();
-			} catch (error) {
-				this.deps.onReport?.(error);
-			}
+		this.loop = new SerialLoopController({
+			subscribe: (onWake) => deps.harness.subscribeCommits(onWake),
+			runPass: async () => { await deps.learner.pass(); },
+			onError: (error) => deps.onReport?.(error),
 		});
 	}
 
+	start(): void {
+		this.loop.start();
+	}
+
+	async stop(): Promise<void> {
+		await this.loop.stop();
+	}
+
+	wake(): void {
+		this.loop.wake();
+	}
 }
 
 /* --- the task ---------------------------------------------------------------------------------------------------- */

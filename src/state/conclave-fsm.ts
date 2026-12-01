@@ -65,176 +65,66 @@ export function transitionConclavePipeline(
 	state: ConclavePipelineState,
 	event: ConclavePipelineEvent,
 ): ConclaveTransitionResult {
+	const ok = (next: Partial<ConclavePipelineState>): ConclaveTransitionResult => ({ ok: true, state: { ...state, ...next } });
+	const fail = (reason: string): ConclaveTransitionResult => ({ ok: false, state, reason });
+	const active = isConclaveActivePhase(state.phase);
+
 	switch (event.type) {
-		case "reset": {
-			if (isConclaveActivePhase(state.phase)) {
-				return { ok: false, state, reason: "cannot reset active pipeline" };
-			}
-			return { ok: true, state: initialConclavePipelineState() };
-		}
-
-		case "start_review": {
-			if (isConclaveActivePhase(state.phase)) {
-				return { ok: false, state, reason: "SingleActivePipeline: pipeline already active" };
-			}
-			return {
-				ok: true,
-				state: {
-					phase: "review_seat",
-					mode: "review",
-					activeTaskId: event.taskId,
-					seatIndex: 0,
-					totalSeats: Math.max(1, event.totalSeats),
-					consolidationRequired: true,
-					writerSeatActive: false,
-					workspaceKey: null,
-					error: null,
-				},
-			};
-		}
-
-		case "start_exec": {
-			if (isConclaveActivePhase(state.phase)) {
-				return { ok: false, state, reason: "SingleActivePipeline: pipeline already active" };
-			}
-			return {
-				ok: true,
-				state: {
-					phase: "exec_running",
-					mode: "execute",
-					activeTaskId: event.taskId,
-					seatIndex: 0,
-					totalSeats: 1,
-					consolidationRequired: false,
-					writerSeatActive: true,
-					workspaceKey: event.workspaceKey ?? null,
-					error: null,
-				},
-			};
-		}
-
+		case "reset":
+			return active ? fail("cannot reset active pipeline") : { ok: true, state: initialConclavePipelineState() };
+		case "start_review":
+			return active
+				? fail("SingleActivePipeline: pipeline already active")
+				: {
+						ok: true,
+						state: {
+							phase: "review_seat", mode: "review", activeTaskId: event.taskId, seatIndex: 0,
+							totalSeats: Math.max(1, event.totalSeats), consolidationRequired: true,
+							writerSeatActive: false, workspaceKey: null, error: null,
+						},
+					};
+		case "start_exec":
+			return active
+				? fail("SingleActivePipeline: pipeline already active")
+				: {
+						ok: true,
+						state: {
+							phase: "exec_running", mode: "execute", activeTaskId: event.taskId, seatIndex: 0,
+							totalSeats: 1, consolidationRequired: false, writerSeatActive: true,
+							workspaceKey: event.workspaceKey ?? null, error: null,
+						},
+					};
 		case "advance_seat": {
-			if (state.phase !== "review_seat") {
-				return { ok: false, state, reason: `cannot advance seat in phase ${state.phase}` };
-			}
+			if (state.phase !== "review_seat") return fail(`cannot advance seat in phase ${state.phase}`);
 			const nextSeat = state.seatIndex + 1;
 			const consolidationRequired = event.needsConsolidation ?? state.consolidationRequired;
-			if (nextSeat >= state.totalSeats - 1 && consolidationRequired) {
-				return {
-					ok: true,
-					state: {
-						...state,
-						phase: "review_consolidate",
-						seatIndex: nextSeat,
-						consolidationRequired: true,
-					},
-				};
+			if (nextSeat >= state.totalSeats - 1) {
+				return consolidationRequired
+					? ok({ phase: "review_consolidate", seatIndex: nextSeat, consolidationRequired: true })
+					: ok({ phase: "completed", seatIndex: nextSeat, consolidationRequired: false, activeTaskId: null });
 			}
-			if (nextSeat >= state.totalSeats - 1 && !consolidationRequired) {
-				return {
-					ok: true,
-					state: {
-						...state,
-						phase: "completed",
-						seatIndex: nextSeat,
-						consolidationRequired: false,
-						activeTaskId: null,
-					},
-				};
-			}
-			return {
-				ok: true,
-				state: {
-					...state,
-					seatIndex: nextSeat,
-					consolidationRequired,
-				},
-			};
+			return ok({ seatIndex: nextSeat, consolidationRequired });
 		}
-
-		case "start_consolidate": {
-			if (state.phase !== "review_seat" && state.phase !== "review_consolidate") {
-				return { ok: false, state, reason: `cannot enter consolidation from ${state.phase}` };
-			}
-			return {
-				ok: true,
-				state: { ...state, phase: "review_consolidate", consolidationRequired: true },
-			};
-		}
-
-		case "pause": {
-			if (state.phase !== "exec_running" && state.phase !== "review_seat" && state.phase !== "review_consolidate") {
-				return { ok: false, state, reason: `cannot pause in phase ${state.phase}` };
-			}
-			return {
-				ok: true,
-				state: {
-					...state,
-					phase: "paused",
-					error: event.reason ?? null,
-				},
-			};
-		}
-
+		case "start_consolidate":
+			return state.phase === "review_seat" || state.phase === "review_consolidate"
+				? ok({ phase: "review_consolidate", consolidationRequired: true })
+				: fail(`cannot enter consolidation from ${state.phase}`);
+		case "pause":
+			return ["exec_running", "review_seat", "review_consolidate"].includes(state.phase)
+				? ok({ phase: "paused", error: event.reason ?? null })
+				: fail(`cannot pause in phase ${state.phase}`);
 		case "resume": {
-			if (state.phase !== "paused" || state.mode === null) {
-				return { ok: false, state, reason: "pipeline is not paused" };
-			}
-			const restored: ConclavePhase =
-				state.mode === "execute" ? "exec_running" : state.consolidationRequired && state.seatIndex >= state.totalSeats - 1 ? "review_consolidate" : "review_seat";
-			return {
-				ok: true,
-				state: { ...state, phase: restored, error: null },
-			};
+			if (state.phase !== "paused" || state.mode === null) return fail("pipeline is not paused");
+			const restored: ConclavePhase = state.mode === "execute" ? "exec_running"
+				: state.consolidationRequired && state.seatIndex >= state.totalSeats - 1 ? "review_consolidate" : "review_seat";
+			return ok({ phase: restored, error: null });
 		}
-
-		case "complete": {
-			if (!isConclaveActivePhase(state.phase)) {
-				return { ok: false, state, reason: `cannot complete in phase ${state.phase}` };
-			}
-			return {
-				ok: true,
-				state: {
-					...state,
-					phase: "completed",
-					activeTaskId: null,
-					writerSeatActive: false,
-					error: null,
-				},
-			};
-		}
-
-		case "fail": {
-			if (!isConclaveActivePhase(state.phase)) {
-				return { ok: false, state, reason: `cannot fail in phase ${state.phase}` };
-			}
-			return {
-				ok: true,
-				state: {
-					...state,
-					phase: "failed",
-					activeTaskId: null,
-					writerSeatActive: false,
-					error: event.reason,
-				},
-			};
-		}
-
-		case "cancel": {
-			if (!isConclaveActivePhase(state.phase)) {
-				return { ok: false, state, reason: `cannot cancel in phase ${state.phase}` };
-			}
-			return {
-				ok: true,
-				state: {
-					...state,
-					phase: "cancelled",
-					activeTaskId: null,
-					writerSeatActive: false,
-					error: "cancelled",
-				},
-			};
-		}
+		case "complete":
+			return active ? ok({ phase: "completed", activeTaskId: null, writerSeatActive: false, error: null }) : fail(`cannot complete in phase ${state.phase}`);
+		case "fail":
+			return active ? ok({ phase: "failed", activeTaskId: null, writerSeatActive: false, error: event.reason }) : fail(`cannot fail in phase ${state.phase}`);
+		case "cancel":
+			return active ? ok({ phase: "cancelled", activeTaskId: null, writerSeatActive: false, error: "cancelled" }) : fail(`cannot cancel in phase ${state.phase}`);
 	}
 }
 
