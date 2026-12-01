@@ -19,7 +19,7 @@ npm install -g piroboros
 piroboros
 ```
 
-With no `main` model set, `piroboros` starts a guided wizard: it checks your environment, lets you pick (or skip) a compactor model, choose the main model and sign in, then writes `settings.json` once at the end. `piroboros setup` runs the same wizard later. piroboros has no install hook of its own. Some dependencies (`@google/genai`, `protobufjs`) run install scripts; `--ignore-scripts` is safe to use.
+With no `main` model set, `piroboros` starts a guided wizard: it checks your environment, lets you search models across all providers, add or manage custom endpoints (`models.json` generated automatically), pick (or skip) a compactor model, choose the main model and sign in, then writes `settings.json` once at the end. `piroboros setup` runs the same wizard later, `piroboros doctor` verifies environment health, and `piroboros update` checks for or installs updates. piroboros has no install hook of its own. Some dependencies (`@google/genai`, `protobufjs`) run install scripts; `--ignore-scripts` is safe to use.
 
 The package pins its dependencies to exact versions. The `overrides` in `package.json` apply only to installs made inside this repository; an install of the package resolves the same pins without them.
 
@@ -111,19 +111,26 @@ A compactor on a third-party provider needs your consent (`compactor.allowThirdP
 | Command | What it does |
 | --- | --- |
 | `piroboros` / `npm start` | Opens the chat; runs setup first when no main model is set |
-| `piroboros setup` / `npm run setup` | Runs the guided setup |
+| `piroboros setup` / `npm run setup` | Runs the guided setup (also available in-chat as `/setup`) |
+| `piroboros doctor` / `npm run doctor` | Checks runtime dependencies, config integrity, and model auth (`/doctor`) |
+| `piroboros update` / `npm run update` | Checks for and applies updates (`--check`, `--yes`, `--manager`; `/update` checks in-chat) |
 | `--print <message>` | Sends one message and prints the answer |
 | `--model provider/model` | Uses another model for that run only |
 | `--backup <file>` | Writes a copy of the chat database |
-| `/model`, `/settings`, `/login` | Change the main model, edit `settings.json`, sign in |
+| `/model`, `/thinking`, `/settings`, `/login` | Change the main model or thinking effort, edit `settings.json`, sign in |
+| `/theme`, `/bg`, `/help` | Switch color theme, set TUI background surface (`preset`, `#rrggbb`, `terminal`), show help |
 | `/reload`, `/status` | Re-read the config files, show the view and cache state |
 | `/learn` | Learning loop: status, proposals, accept, reject, undo |
 | `/telemetry` | Model requests, latency and cost of the last 24 hours |
 | `/conclave <task>`, `approve`, `cancel`, `status`, `undo` | Run and control the Conclave |
 | `/conclave merge`, `discard`, `retry` | Merge, drop or retry a held Workspace |
+| `/layer`, `/codemode` | Instant checkpoints/branches/diff/rewind/merge and isolated Worker+VM sandbox control |
 | `/akashic` | Memory and vault commands |
 | `/thinking-steps`, `/skills`, `/<skill-name>` | Thinking panel mode, skill list, run a skill |
 | `/` as the first character | Opens the command list |
+| `Ctrl+F`, `Left`/`Right`/`Home`/`End` | Search chat history, move cursor across the grapheme-aware prompt |
+| `Ctrl+W`, `Ctrl+D`, `Ctrl+U` | Delete previous word, delete forward character, clear prompt (or overlay filter) |
+| `Shift+Enter`, `Alt+Enter`, `Ctrl+J` | Insert a newline in the prompt |
 | Esc, Ctrl+C | Stop the turn and put your unanswered messages back in the input; Ctrl+C twice within 2 seconds exits |
 | Ctrl+T, Alt+T | Next thinking level, next thinking-steps view |
 | PgUp, PgDn, End | Scroll the chat, return to the newest line |
@@ -132,18 +139,21 @@ A compactor on a third-party provider needs your consent (`compactor.allowThirdP
 
 Critical lifecycle, focus, SSE synchronization, and LayerFS workflows run on explicit discriminated-union state machines in `src/state/` paired with TLA+ specifications in `specs/`. Chat rendering uses granular row-level memoization (`framedRows`, `linesOf`, `labelPlan`) with printable-ASCII fast paths, web updates use single-pass snapshot serialization plus RFC 7396 SSE merge-patches (`m` + append-only `la`), and `LayerStore` scans use an in-memory `layer_stat` mirror with live `mtime`/`size` checks and in-flight coalescing.
 
-Measured highlights from `benchmarks/metrics.md` (`baseline` -> `blindspots-audit`, Node v22.23.5):
+Measured highlights from `benchmarks/bench.ts` (post-consolidation baseline -> current pass, Node v26.12.1):
 
 | Area | Metric | Baseline | Current |
 | --- | --- | ---: | ---: |
-| TUI rendering | Steady-state 60-entry tick (p50 / p99) | 8.09 / 33.46 ms | 0.10 / 0.40 ms |
-| TUI rendering | Monotonic uncached resize `w=120→60` (p50 / p99) | — | 1.48 / 13.76 ms |
-| Wire protocol | Metadata-only SSE patch (raw) | 365 B | 132 B |
-| Wire protocol | 20-turn session outbound traffic (Brotli) | 15,592 B | 10,858 B |
-| Snapshot pipeline | `indexSnapshot` latency (p50 / p99) | 0.34 / 0.46 ms | 0.08 / 0.20 ms |
-| LayerFS scan | `GET /api/layers` latency (p50 / p99) | 14.83 / 38.42 ms | 4.74 / 9.33 ms |
-| Event loop | Mixed-burst event-loop lag (p50 / p99) | 9.09 / 24.81 ms | 1.25 / 2.52 ms |
-| Memory bounds | Post-GC `heapUsed` across 2×183 uncached resize frames | — | 47.00 -> 47.00 MB (+0.00 MB) |
+| Startup | Cold `startWeb()` | 1,609.15 ms | 264.28 ms |
+| Wire protocol | `GET /` (Brotli) wire size | 29,028 B | 28,534 B |
+| Wire protocol | Live SSE 20-turn stream (`zstd`) | 1,270 B | 1,272 B |
+| Thinking parser | 30-paragraph trace (p50) | 0.53 ms | 0.12 ms |
+| AkashicStore | 50 inserts | 61.37 ms | 37.60 ms |
+| TUI rendering | Steady-state 60-entry tick (p50) | 0.02 ms | 0.03 ms |
+| TUI rendering | Monotonic uncached resize `w=120→60` (p50) | 0.34 ms | 0.42 ms |
+| TUI rendering | Search-highlighted 60-entry frame (p50) | 0.15 ms | 0.13 ms |
+| Event loop | Mixed-burst event-loop lag (p50 / p95) | 0.82 / 1.62 ms | 0.93 / 1.72 ms |
+| Memory bounds | Post-GC `heapUsed` across 2×183 uncached resize frames | 42.04 MB | 40.05 -> 39.98 MB (-0.07 MB) |
+| Package footprint | `npm pack` tarball / `dist/` compiled JS | 824.5 kB / 2,734.6 KB | 526.6 kB / 1,812.6 KB |
 
 Developer verification and benchmark commands:
 

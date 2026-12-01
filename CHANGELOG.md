@@ -4,6 +4,25 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+### Added
+
+- Self-update CLI and slash command (`piroboros update`, `npm run update`, `/update`) supporting git-checkout pulls with dependency sync/build and global `npm`/`bun`/`pnpm` package updates, dirty-tree safety checks, `--check`, `--yes` / `-y`, `--manager <name>`, and non-blocking cached background update notifications (`src/update.ts`, `src/update.test.ts`).
+- Read-only environment and configuration diagnostics via `piroboros doctor`, `npm run doctor`, and `/doctor` (`src/doctor.ts`).
+- Cross-provider model search (`Find a model across all providers...`), sequential custom provider onboarding (`Add a custom provider (generate models.json)` prompting for API key, base URL, model slug, and thinking effort with auto-inferred wire API dialect, `contextWindow`, and `maxTokens`), custom provider management (`Manage custom providers`: `/models` reachability check, API key update, model/provider removal), and `Ctrl+U` filter clearing plus placeholder hints in the setup overlay (`src/setup.ts`, `src/models.ts`, `src/tui/setup.ts`, `src/setup.test.ts`).
+- Native TUI surface color switcher via `/bg [preset | #rrggbb | theme | terminal]` emitting single-write OSC 10/11 escape sequences with `tmux` passthrough, WCAG auto-contrast foreground selection, persistence in `appearance.json`, and clean terminal color reset on exit (`src/tui/appearance.ts`, `src/tui/theme.ts`, `src/main.ts`).
+- Grapheme-aware TUI prompt editor (`src/tui/editor.ts`) with cursor navigation (`Left`/`Right`/`Home`/`End`), `Ctrl+W` word delete, `Ctrl+D` forward delete, `Ctrl+U` clear, and `Shift+Enter`/`Alt+Enter`/`Ctrl+J` multiline input; added `/setup`, `/thinking`, `/help [command]`, `/doctor`, `/update`, and `/bg` slash commands plus UX regression suite (`src/ux-suite.test.ts`).
+
+### Changed
+
+- **Codebase consolidation, deduplication & lean build (-26 prod files, -17,355 prod LOC [-27.7%], `dist/` -33.7%, `npm pack` tarball -36.1%):**
+  - Consolidated `src/memory/mnemosia/` from 32 files (14,075 LOC) into 6 modules (1,516 LOC: `task.ts`, `select.ts`, `progressive.ts`, `orchestrator.ts`, `open.ts`, `tools.ts`) and removed the no-op `rerank.ts` stub and 25 redundant port/adapter files.
+  - Rewrote `src/tui/thinking/parse.ts` (1,243 -> 206 LOC) as a linear-time single-engine parser/classifier (**4.42x faster** on 30-paragraph traces: `0.53 ms -> 0.12 ms` p50); deduplicated `src/tui/highlight.ts` (1,287 -> 540 LOC), `src/tui/appearance.ts` (610 -> 432 LOC), and `src/web-ui.ts` (4,423 -> 2,324 LOC; `GET /` Brotli `29,028 B -> 28,534 B`).
+  - Unified `Conclave` subagent execution (`runForkedScouts`, `runCleanVerifier`, `runIsolatedWriter`) through shared `makeToolDispatcher`/`runSubagent` helpers (`src/conclave/pipeline.ts`); migrated `LearnLoop` onto `SerialLoopController` (`src/learn.ts`); deduplicated settings validation and `securityKeys` (`src/config.ts`); parallelized `hasAuth` resolution (`readyProviderMap` in `src/setup.ts`); streamlined HTTP encoding and plain-text error helpers (`src/web-server.ts`); factored shared state/vault/workspace/TUI editor helpers; and removed dead code (`normalizeForScan`, `thinking_ref`).
+  - Enabled `"removeComments": true` in `tsconfig.build.json`, reducing compiled `dist/` from `2,734.6 KB` (149 files) to `1,812.6 KB` (123 files) and `npm pack` archive from `824.5 kB` (`3.0 MB` unpacked) to `526.6 kB` (`2.1 MB` unpacked).
+- **Core startup & hot-path optimizations:**
+  - Made update checks async and cache-first with deferred `.unref()` background checks (`src/update.ts`) and upgraded static HTML Brotli pre-compression to quality 6 at boot with a background quality 11 swap preserving `ETag` (`src/web-server.ts`), cutting cold `startWeb()` from `1,609.15 ms` to `264.28 ms` (**6.09x faster**).
+  - Added printable-ASCII fast paths and `RULE_PRE_SCREEN`/token pre-guards in `src/memory/akashic/scanner.ts` and `src/redact.ts`; routed remaining `AkashicStore`, `LayerStore`, and `Workspaces` SQLite queries through cached prepared statements (`stmt()`) with fast schema checks and SQL-bounded `ensureCapacity()` (`AkashicStore` 50 inserts `61.37 ms -> 37.60 ms`, **1.63x faster**); and added a `readFileSync` fast path for small dirty batches (`<= 24` files) in `src/ws/layers.ts`.
+
 ## [0.4.1] - 2026-11-28
 
 ### Fixed
