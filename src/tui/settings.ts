@@ -27,6 +27,8 @@ const FIELD_HELP: Record<string, string> = {
 	"guard.extraRoots": " Additional project directories Conclave members may read, and that in-place Vesperia may edit (protected credential roots and .env files stay denied).",
 	"conclave.readScope": ' How broadly Conclave children may read files outside their cwd: "project" (cwd + enclosing git repo + guard.extraRoots, default), "cwd" (working directory + guard.extraRoots only), or "anywhere" (any non-protected location).',
 	cacheRetention: ' "short" keeps the prompt cache for about 5 minutes. "long" keeps it for an hour and costs more per cache write, so it pays off when you pause longer than 5 minutes between turns.',
+	"systemOne.model": ' Decision-model ID exposed inside codemode as `s1` (e.g. "jev-1.14", "gemini-decision-1", "gpt-6-luna-decision").',
+	"systemOne.baseUrl": ' Base URL for the System One endpoint (default "https://opencode.ai/inference/go/systemone/v1").',
 };
 
 const ENTRY_HELP = { env: "an environment variable name such as GIT_SSH_COMMAND", host: 'a lower case host name such as "docs.example.org"', path: "an absolute path" } as const;
@@ -181,6 +183,18 @@ async function editField(rt: Runtime, io: SetupIO, signal: AbortSignal, f: Setti
 			}
 		}
 		return commit(rt, io, f, change);
+	}
+
+	if (f.type === "string") {
+		for (;;) {
+			const answer = (await io.text(`${f.path}: enter a value, or "default" to reset`, signal, undefined, stored === undefined ? (fallback === undefined ? "" : String(fallback)) : String(stored))).trim();
+			if (answer === "") return `${f.path} not changed`;
+			if (answer.toLowerCase() === "default") return commit(rt, io, f, unset);
+			const change = setTo(answer);
+			const problem = problemWith(rt, change);
+			if (problem === undefined) return commit(rt, io, f, change);
+			io.notify("error", problem);
+		}
 	}
 
 	// list: entries are removed by picking them, so commas and spaces in paths are safe.

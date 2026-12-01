@@ -947,6 +947,7 @@ export class AgentTreeController {
 	private readonly maxTraces: number;
 	private readonly traceFile?: string;
 	private readonly now: () => number;
+	private s1Usage = { calls: 0, inputTokens: 0, outputTokens: 0, cost: 0, listCost: 0, allowance: 0 };
 
 	constructor(opts?: {
 		budgets?: Partial<AgentTreeBudgets>;
@@ -969,11 +970,57 @@ export class AgentTreeController {
 		return this.maxTraces;
 	}
 
+	systemOneUsage(): { calls: number; inputTokens: number; outputTokens: number; cost: number; listCost: number; allowance: number } {
+		return { ...this.s1Usage };
+	}
+
+	/**
+	 * Charge auxiliary (e.g. System One) step/token usage against a conversation or root turn,
+	 * accumulating System One counters without mutating root AgentTreeState transitions.
+	 */
+	recordUsage(
+		conversationId: number | "root",
+		steps: number,
+		tokens: number,
+		s1Meta?: { inputTokens?: number; outputTokens?: number; cost?: number; listCost?: number; allowance?: number },
+	): boolean {
+		if (s1Meta !== undefined) {
+			const num = (v: number | undefined): number => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
+			this.s1Usage.calls += 1;
+			this.s1Usage.inputTokens += Math.floor(num(s1Meta.inputTokens));
+			this.s1Usage.outputTokens += Math.floor(num(s1Meta.outputTokens));
+			this.s1Usage.cost += num(s1Meta.cost);
+			this.s1Usage.listCost += num(s1Meta.listCost);
+			this.s1Usage.allowance += num(s1Meta.allowance);
+		}
+		if (typeof conversationId !== "number") return true;
+		const childId = this.convToAgent.get(conversationId);
+		if (childId === undefined) return true;
+		const node = this.current.nodes[childId];
+		if (node === undefined || node.status !== "running") return true;
+		const u = transitionAgentTree(this.current, { type: "record_usage", id: childId, steps, tokens });
+		this.current = u.state;
+		if (!u.ok && u.cancelledIds.includes(childId)) {
+			this.abortAndCleanup(childId, u.reason ?? "budget_exceeded");
+			const trace = this.traces.get(childId);
+			if (trace) {
+				trace.status = "cancelled";
+				trace.endedAt = this.now();
+			}
+			this.persistTraces();
+			return false;
+		}
+		return u.ok;
+	}
+
 	startRootTurn(rootPrefixKey: string, rootWriteBranch?: string | null): AgentTreeTransitionResult {
 		const canonicalBranch = rootWriteBranch ? canonicalizeBranchKey(rootWriteBranch) : rootWriteBranch;
 		const res = transitionAgentTree(this.current, { type: "start_root_turn", rootPrefixKey, rootWriteBranch: canonicalBranch });
 		this.current = res.state;
-		if (res.ok) this.interactiveRootEndedPending = false;
+		if (res.ok) {
+			this.interactiveRootEndedPending = false;
+			this.s1Usage = { calls: 0, inputTokens: 0, outputTokens: 0, cost: 0, listCost: 0, allowance: 0 };
+		}
 		return res;
 	}
 

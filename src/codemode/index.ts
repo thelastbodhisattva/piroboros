@@ -1,8 +1,10 @@
 export {
 	ALLOWED_IMAGE_MIMES,
+	DEFAULT_MAX_S1_CALLS,
 	DEFAULT_MAX_TOOL_CALLS,
 	DEFAULT_MEMORY_LIMIT_MB,
 	DEFAULT_TIMEOUT_MS,
+	HARD_MAX_S1_CALLS,
 	MAX_MEMORY_LIMIT_MB,
 	MAX_OUTPUT_CHARS,
 	MAX_OUTPUT_ITEMS,
@@ -19,6 +21,8 @@ export {
 	type CodemodeResult,
 	type CodemodeSandboxOptions,
 	type CodemodeStoreWrites,
+	type CodemodeSystemOneBridge,
+	type CodemodeSystemOneUsage,
 	type CodemodeTextOutput,
 	type CodemodeTool,
 	type CodemodeToolContext,
@@ -42,4 +46,5 @@ export {
 	type CodemodeConfig,
 	type CodemodeController,
 	type CodemodeExtensionDeps,
+	type CodemodeSystemOneRuntime,
 } from "./tool.ts";

@@ -160,14 +160,37 @@ describe("Phase 3 Explicit State Machines (All 16 New Audit FSMs)", () => {
 		assert.equal(mj.phase, "rolled_back");
 	});
 
-	it("11. CodemodeExecution enforces BoundedCallConcurrency, TransactionalStoreSafety, and SingleSettlement", () => {
-		let st = initialCodemodeExecState(2, 1);
+	it("11. CodemodeExecution enforces BoundedCallConcurrency, BoundedS1Calls, TransactionalStoreSafety, and SingleSettlement", () => {
+		// Disabled S1 (maxS1Calls = 0) rejects dispatch_s1 while permitting tool dispatch
+		let st = initialCodemodeExecState(2, 1, 0);
 		st = transitionCodemodeExec(st, { type: "start_worker" }).state;
+		assert.equal(transitionCodemodeExec(st, { type: "dispatch_s1" }).ok, false, "S1 disabled when maxS1Calls = 0");
 		st = transitionCodemodeExec(st, { type: "dispatch_call" }).state;
 		assert.equal(transitionCodemodeExec(st, { type: "dispatch_call" }).ok, false, "Concurrency > 1 rejected");
 		st = transitionCodemodeExec(st, { type: "begin_finish", ok: true, hasStoreWrites: true, aborted: false }).state;
 		st = transitionCodemodeExec(st, { type: "finish_drain", remainingUnsettled: 1 }).state;
 		assert.equal(transitionCodemodeExec(st, { type: "commit_store" }).ok, false, "Store commit blocked with unsettled call");
+
+		// Independent S1 & tool call caps + unsettled S1 call blocks store commit
+		let s1St = initialCodemodeExecState(2, 2, 2);
+		s1St = transitionCodemodeExec(s1St, { type: "start_worker" }).state;
+		assert.equal(transitionCodemodeExec(s1St, { type: "dispatch_s1" }).ok, true);
+		s1St = transitionCodemodeExec(s1St, { type: "dispatch_s1" }).state;
+		assert.equal(transitionCodemodeExec(s1St, { type: "settle_s1" }).ok, true);
+		s1St = transitionCodemodeExec(s1St, { type: "settle_s1" }).state;
+		assert.equal(transitionCodemodeExec(s1St, { type: "dispatch_s1" }).ok, true);
+		s1St = transitionCodemodeExec(s1St, { type: "dispatch_s1" }).state;
+		assert.equal(transitionCodemodeExec(s1St, { type: "dispatch_s1" }).ok, false, "S1 cap = 2 rejects 3rd S1 call");
+		// Normal tool calls remain independently available up to maxToolCalls
+		const toolTry = transitionCodemodeExec(s1St, { type: "dispatch_call" });
+		assert.equal(toolTry.ok, true, "Normal tool calls stay independent of S1 cap");
+		s1St = toolTry.state;
+		s1St = transitionCodemodeExec(s1St, { type: "settle_call" }).state;
+		s1St = transitionCodemodeExec(s1St, { type: "begin_finish", ok: true, hasStoreWrites: true, aborted: false }).state;
+		assert.equal(s1St.phase, "draining");
+		if (s1St.phase === "draining") assert.equal(s1St.unsettledCalls, 1, "Unsettled S1 call counted in drain");
+		s1St = transitionCodemodeExec(s1St, { type: "finish_drain", remainingUnsettled: 1 }).state;
+		assert.equal(transitionCodemodeExec(s1St, { type: "commit_store" }).ok, false, "Store commit blocked with unsettled S1 call");
 	});
 
 	it("12. SearchIndexLifecycle enforces SlotCapacityBounded, NoUseAfterDestroy, and ClosedBlocksAllBackends", () => {

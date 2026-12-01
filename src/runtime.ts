@@ -293,12 +293,40 @@ export async function openRuntime(options: RuntimeOptions): Promise<Runtime> {
 		const memoryTools = [createAkashicTool(memHost, caller), mnemosia.brief, mnemosia.feedback];
 		// Tools only, no hooks and no sections, so where it sits changes the order of the tool list and nothing else.
 		const memoryExtension: Extension = defineExtension({ name: "memory", tools: memoryTools });
+		const bootSystemOne = withDefaults(settings).systemOne;
+		let codemodeSystemOne: import("./codemode/tool.ts").CodemodeSystemOneRuntime | undefined;
+		if (bootSystemOne.enabled && bootSystemOne.model !== undefined) {
+			const { createSystemOneClient, recordSystemOneTelemetry } = await import("./system-one.ts");
+			const s1Client = createSystemOneClient({
+				baseUrl: bootSystemOne.baseUrl,
+				model: bootSystemOne.model,
+				apiKeyEnv: bootSystemOne.apiKeyEnv,
+				maxCallsPerExec: bootSystemOne.maxCallsPerExec,
+				maxStateBytes: bootSystemOne.maxStateBytes,
+				timeoutMs: bootSystemOne.timeoutMs,
+				env: options.env ?? process.env,
+				authPath: paths.auth,
+				models,
+			});
+			codemodeSystemOne = {
+				model: s1Client.model,
+				maxCalls: s1Client.maxCallsPerExec,
+				evaluate: async (args, execCtx) =>
+					await s1Client.evaluate(args.state as never, args.questions as never, { signal: execCtx.signal }),
+				onUsage: (ev) => {
+					const totalTokens = (ev.usage?.inputTokens ?? 0) + (ev.usage?.outputTokens ?? 0);
+					agentTree.recordUsage(typeof ev.conversationId === "number" ? ev.conversationId : "root", 1, totalTokens, ev.usage);
+					recordSystemOneTelemetry(telemetry?.recorder, ev);
+				},
+			};
+		}
 		codemode = createCodemodeExtension({
 			config: () => {
 				const c = withDefaults(settings).codemode;
 				return { ...c, enabled: options.noCodemode === true ? false : c.enabled };
 			},
 			tools: [...guardTools, ...search.tools, ...(viewtools.tools ?? []), ...memoryTools],
+			...(codemodeSystemOne ? { systemOne: codemodeSystemOne } : {}),
 		});
 		// H3: the hook names the reason and asks for the stop; the abort runs unawaited, because it waits for the
 		// round that is still finishing. The turn loop takes the reason when the aborted run settles.

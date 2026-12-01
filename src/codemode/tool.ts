@@ -22,7 +22,9 @@ import {
 	MAX_OUTPUT_CHARS,
 	type CodemodeJsonSchema,
 	type CodemodeResult,
+	type CodemodeSystemOneBridge,
 	type CodemodeTool,
+	type CodemodeToolContext,
 	type CodemodeToolSpec,
 } from "./types.ts";
 
@@ -57,6 +59,40 @@ export interface CodemodeConfig {
 	maxToolCalls: number;
 }
 
+export interface CodemodeSystemOneRuntime {
+	model: string;
+	maxCalls: number;
+	evaluate: (
+		args: { state: unknown; questions: unknown },
+		context: CodemodeToolContext,
+	) => Promise<{
+		model: string;
+		answers: Record<string, unknown>;
+		usage: {
+			inputTokens: number;
+			outputTokens: number;
+			cost: number;
+			listCost?: number;
+			allowance?: number;
+			billingSource?: string;
+		};
+	}>;
+	onUsage?: (event: {
+		conversationId: number | string;
+		model: string;
+		durationMs: number;
+		ok: boolean;
+		usage?: {
+			inputTokens: number;
+			outputTokens: number;
+			cost: number;
+			listCost?: number;
+			allowance?: number;
+			billingSource?: string;
+		};
+	}) => void;
+}
+
 export interface CodemodeExtensionDeps {
 	/** Live configuration reader (allows `/codemode on|off` and `/reload` without restarting). */
 	config: () => CodemodeConfig;
@@ -64,6 +100,8 @@ export interface CodemodeExtensionDeps {
 	tools: readonly ToolRegistration[];
 	/** Optional direct tool executors for user-invoked `/codemode eval <code>`. */
 	directTools?: readonly CodemodeTool[];
+	/** Optional System One bridge configured once at session boot. */
+	systemOne?: CodemodeSystemOneRuntime;
 }
 
 export interface CodemodeController {
@@ -166,8 +204,8 @@ export function formatCodemodeBlocks(
 }
 
 /** Build the model-facing tool description with embedded TypeScript declarations. */
-export function buildCodemodeDescription(specs: readonly CodemodeToolSpec[]): string {
-	const decls = renderDeclarations({ tools: specs, includeBuiltins: true });
+export function buildCodemodeDescription(specs: readonly CodemodeToolSpec[], includeSystemOne = false): string {
+	const decls = renderDeclarations({ tools: specs, includeBuiltins: true, ...(includeSystemOne ? { includeSystemOne: true } : {}) });
 	return [
 		"Execute an async JavaScript body in Piroboros's isolated Worker+VM codemode sandbox to compose multiple tools in one turn.",
 		"Nested tool calls run through Piroboros's guard and do not enter the chat transcript; only `text()`, `image()`, `console.*`, and `return` values are returned.",
@@ -194,10 +232,40 @@ export function createCodemodeExtension(deps: CodemodeExtensionDeps): CodemodeCo
 	const staticSpecs = eligibleStatic.map(toToolSpec);
 	const assignedStatic = assignCodemodeIdentifiers(staticSpecs);
 	const directStore: Record<string, unknown> = Object.create(null);
+	const systemOneEnabledAtBoot = deps.systemOne !== undefined;
+	const buildS1Bridge = (conversationId: number | string): CodemodeSystemOneBridge | undefined => {
+		const runtimeS1 = deps.systemOne;
+		if (!runtimeS1) return undefined;
+		return {
+			maxCalls: runtimeS1.maxCalls,
+			evaluate: async (args, execCtx) => {
+				const started = Date.now();
+				try {
+					const res = await runtimeS1.evaluate(args, execCtx);
+					runtimeS1.onUsage?.({
+						conversationId,
+						model: res.model || runtimeS1.model,
+						durationMs: Date.now() - started,
+						ok: true,
+						usage: res.usage,
+					});
+					return res;
+				} catch (error) {
+					runtimeS1.onUsage?.({
+						conversationId,
+						model: runtimeS1.model,
+						durationMs: Date.now() - started,
+						ok: false,
+					});
+					throw error;
+				}
+			},
+		};
+	};
 
 	const tool = defineTool({
 		name: "codemode",
-		description: buildCodemodeDescription(staticSpecs),
+		description: buildCodemodeDescription(staticSpecs, systemOneEnabledAtBoot),
 		parameters: Type.Object({
 			code: Type.String({
 				description: "Async JavaScript body (supports top-level `await`, `return`, `tools.*`, `text()`, `image()`, `store()`, `load()`, `exit()`, and optional line-1 `// @options:`).",
@@ -263,12 +331,14 @@ export function createCodemodeExtension(deps: CodemodeExtensionDeps): CodemodeCo
 					? Math.min(MAX_OUTPUT_CHARS, Math.max(256, parsed.options.max_output_tokens * CHARS_PER_TOKEN))
 					: MAX_OUTPUT_CHARS;
 
+			const sandboxSystemOne = buildS1Bridge(api.conversationId);
 			const sandbox = new PiroborosCodemodeSandbox({
 				tools: sandboxTools,
 				timeoutMs: cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS,
 				memoryLimitMb: cfg.memoryLimitMb ?? DEFAULT_MEMORY_LIMIT_MB,
 				maxToolCalls: cfg.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS,
 				maxOutputChars: maxChars,
+				...(sandboxSystemOne ? { systemOne: sandboxSystemOne } : {}),
 			});
 
 			let result: CodemodeResult;
@@ -342,6 +412,17 @@ export function createCodemodeExtension(deps: CodemodeExtensionDeps): CodemodeCo
 			if (storeCommitSkipped) details.storeCommitSkipped = true;
 			if (hasUnsettled) details.unsettledCalls = unsettledCalls;
 			if (!result.ok) details.errorKind = result.error.kind;
+			if (result.s1Usage !== undefined) {
+				details.systemOne = {
+					calls: result.s1Usage.calls,
+					inputTokens: result.s1Usage.inputTokens,
+					outputTokens: result.s1Usage.outputTokens,
+					cost: result.s1Usage.cost,
+					...(result.s1Usage.listCost === undefined ? {} : { listCost: result.s1Usage.listCost }),
+					...(result.s1Usage.allowance === undefined ? {} : { allowance: result.s1Usage.allowance }),
+					...(result.s1Usage.billingSource === undefined ? {} : { billingSource: result.s1Usage.billingSource }),
+				};
+			}
 			return {
 				output,
 				isError: !result.ok,
@@ -377,7 +458,7 @@ export function createCodemodeExtension(deps: CodemodeExtensionDeps): CodemodeCo
 			return { enabled: deps.config().enabled, toolCount: assignedStatic.length };
 		},
 		declarations() {
-			return renderDeclarations({ tools: staticSpecs, includeBuiltins: true });
+			return renderDeclarations({ tools: staticSpecs, includeBuiltins: true, ...(systemOneEnabledAtBoot ? { includeSystemOne: true } : {}) });
 		},
 		async evalDirect(rawCode: string, options?: { signal?: AbortSignal }): Promise<CodemodeResult> {
 			const cfg = deps.config();
@@ -435,12 +516,14 @@ export function createCodemodeExtension(deps: CodemodeExtensionDeps): CodemodeCo
 					? Math.min(MAX_OUTPUT_CHARS, Math.max(256, parsed.options.max_output_tokens * CHARS_PER_TOKEN))
 					: MAX_OUTPUT_CHARS;
 
+			const directSystemOne = buildS1Bridge("direct");
 			const sandbox = new PiroborosCodemodeSandbox({
 				tools: directSandboxTools,
 				timeoutMs: cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS,
 				memoryLimitMb: cfg.memoryLimitMb ?? DEFAULT_MEMORY_LIMIT_MB,
 				maxToolCalls: cfg.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS,
 				maxOutputChars: maxChars,
+				...(directSystemOne ? { systemOne: directSystemOne } : {}),
 			});
 
 			try {

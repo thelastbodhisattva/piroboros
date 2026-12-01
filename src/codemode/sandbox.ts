@@ -6,6 +6,7 @@ import {
 	DEFAULT_MAX_TOOL_CALLS,
 	DEFAULT_MEMORY_LIMIT_MB,
 	DEFAULT_TIMEOUT_MS,
+	HARD_MAX_S1_CALLS,
 	MAX_MEMORY_LIMIT_MB,
 	MAX_OUTPUT_CHARS,
 	MAX_OUTPUT_ITEMS,
@@ -20,6 +21,8 @@ import {
 	type CodemodeResult,
 	type CodemodeSandboxOptions,
 	type CodemodeStoreWrites,
+	type CodemodeSystemOneBridge,
+	type CodemodeSystemOneUsage,
 	type CodemodeTool,
 } from "./types.ts";
 import {
@@ -166,7 +169,9 @@ export class PiroborosCodemodeSandbox {
 	readonly maxToolCalls: number;
 	readonly maxOutputChars: number;
 	readonly maxOutputItems: number;
+	readonly maxS1Calls: number;
 
+	private readonly systemOne?: CodemodeSystemOneBridge;
 	private readonly toolsByName = new Map<string, AssignedTool>();
 	private readonly activeWorkers = new Set<{ abort: () => Promise<void> }>();
 	private closed = false;
@@ -186,6 +191,8 @@ export class PiroborosCodemodeSandbox {
 		this.maxToolCalls = Math.max(1, Math.floor(options.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS));
 		this.maxOutputChars = Math.max(1_024, Math.floor(options.maxOutputChars ?? MAX_OUTPUT_CHARS));
 		this.maxOutputItems = Math.max(1, Math.floor(options.maxOutputItems ?? MAX_OUTPUT_ITEMS));
+		this.systemOne = options.systemOne;
+		this.maxS1Calls = options.systemOne ? clampLimit(options.systemOne.maxCalls, 1, HARD_MAX_S1_CALLS, false) : 0;
 	}
 
 	/**
@@ -224,6 +231,7 @@ export class PiroborosCodemodeSandbox {
 			maxStoreValueChars: MAX_STORE_VALUE_CHARS,
 			maxStoreTotalChars: MAX_STORE_TOTAL_CHARS,
 			allowedImageMimes: Array.from(ALLOWED_IMAGE_MIMES),
+			...(this.systemOne ? { systemOneEnabled: true } : {}),
 		};
 
 		return new Promise<CodemodeResult>((resolve) => {
@@ -232,9 +240,29 @@ export class PiroborosCodemodeSandbox {
 			let terminatePromise: Promise<void> | undefined;
 			const calls: CodemodeCallRecord[] = [];
 			const inFlight = new Map<number, { controller: AbortController; record: CodemodeCallRecord; started: number }>();
+			const inFlightS1 = new Map<number, { controller: AbortController; started: number }>();
 			let timer: NodeJS.Timeout | undefined;
 			let callCount = 0;
-			let fsmState = initialCodemodeExecState(this.maxToolCalls, MAX_CONCURRENT_TOOL_CALLS);
+			let s1CallCount = 0;
+			let s1InputTokens = 0;
+			let s1OutputTokens = 0;
+			let s1Cost = 0;
+			let s1ListCost: number | undefined;
+			let s1Allowance: number | undefined;
+			let s1BillingSource: string | undefined;
+			const buildS1Usage = (): CodemodeSystemOneUsage | undefined =>
+				s1CallCount === 0
+					? undefined
+					: {
+							calls: s1CallCount,
+							inputTokens: s1InputTokens,
+							outputTokens: s1OutputTokens,
+							cost: s1Cost,
+							...(s1ListCost === undefined ? {} : { listCost: s1ListCost }),
+							...(s1Allowance === undefined ? {} : { allowance: s1Allowance }),
+							...(s1BillingSource === undefined ? {} : { billingSource: s1BillingSource }),
+						};
+			let fsmState = initialCodemodeExecState(this.maxToolCalls, MAX_CONCURRENT_TOOL_CALLS, this.maxS1Calls);
 			const stepFsm = (ev: Parameters<typeof transitionCodemodeExec>[1]): boolean => {
 				const tr = transitionCodemodeExec(fsmState, ev);
 				fsmState = tr.state;
@@ -244,6 +272,8 @@ export class PiroborosCodemodeSandbox {
 			const activePromises = new Set<Promise<void>>();
 			const waitingQueue: Array<() => void> = [];
 			let runningSlots = 0;
+			const s1WaitingQueue: Array<() => void> = [];
+			let runningS1Slots = 0;
 
 			const acquireSlot = (signal: AbortSignal): Promise<boolean> => {
 				if (signal.aborted || settled) return Promise.resolve(false);
@@ -277,15 +307,54 @@ export class PiroborosCodemodeSandbox {
 				if (next) next();
 			};
 
+			const acquireS1Slot = (signal: AbortSignal): Promise<boolean> => {
+				if (signal.aborted || settled) return Promise.resolve(false);
+				if (runningS1Slots < MAX_CONCURRENT_TOOL_CALLS) {
+					runningS1Slots += 1;
+					return Promise.resolve(true);
+				}
+				return new Promise<boolean>((res) => {
+					const releaseWaiter = (): void => {
+						signal.removeEventListener("abort", onWaitAbort);
+						if (signal.aborted || settled) {
+							res(false);
+							return;
+						}
+						runningS1Slots += 1;
+						res(true);
+					};
+					const onWaitAbort = (): void => {
+						const idx = s1WaitingQueue.indexOf(releaseWaiter);
+						if (idx >= 0) s1WaitingQueue.splice(idx, 1);
+						res(false);
+					};
+					signal.addEventListener("abort", onWaitAbort, { once: true });
+					s1WaitingQueue.push(releaseWaiter);
+				});
+			};
+
+			const releaseS1Slot = (): void => {
+				runningS1Slots = Math.max(0, runningS1Slots - 1);
+				const next = s1WaitingQueue.shift();
+				if (next) next();
+			};
+
 			const cancelInFlight = (): number => {
-				const count = inFlight.size;
+				const count = inFlight.size + inFlightS1.size;
 				while (waitingQueue.length > 0) {
 					waitingQueue.shift()!();
+				}
+				while (s1WaitingQueue.length > 0) {
+					s1WaitingQueue.shift()!();
 				}
 				for (const [id, entry] of inFlight.entries()) {
 					inFlight.delete(id);
 					entry.record.status = "cancelled";
 					entry.record.durationMs = Date.now() - entry.started;
+					entry.controller.abort();
+				}
+				for (const [id, entry] of inFlightS1.entries()) {
+					inFlightS1.delete(id);
 					entry.controller.abort();
 				}
 				return count;
@@ -320,16 +389,20 @@ export class PiroborosCodemodeSandbox {
 			const finish = (result: CodemodeResult, terminateWorker: boolean): Promise<void> => {
 				if (settled) return terminatePromise ?? Promise.resolve();
 				settled = true;
+				const s1Usage = buildS1Usage();
+				const finalResult: CodemodeResult = s1Usage !== undefined && result.s1Usage === undefined
+					? { ...result, s1Usage }
+					: result;
 				stepFsm({
 					type: "begin_finish",
-					ok: result.ok,
-					hasStoreWrites: Object.keys(result.storeWrites.set).length > 0 || result.storeWrites.delete.length > 0,
+					ok: finalResult.ok,
+					hasStoreWrites: Object.keys(finalResult.storeWrites.set).length > 0 || finalResult.storeWrites.delete.length > 0,
 					aborted: options.signal?.aborted === true,
 				});
 				const done = cleanup(terminateWorker).then(() => {
-					stepFsm({ type: "finish_drain", remainingUnsettled: inFlight.size });
+					stepFsm({ type: "finish_drain", remainingUnsettled: inFlight.size + inFlightS1.size });
 				});
-				void done.then(() => resolve(result));
+				void done.then(() => resolve(finalResult));
 				return done;
 			};
 
@@ -541,6 +614,90 @@ export class PiroborosCodemodeSandbox {
 						);
 					activePromises.add(execPromise);
 					void execPromise.finally(() => activePromises.delete(execPromise));
+				}
+
+				if (msg.type === "s1_evaluate") {
+					if (!this.systemOne) {
+						postResult({ type: "call_result", id: msg.id, ok: false, error: "System One is not configured" });
+						return;
+					}
+					if (s1CallCount >= this.maxS1Calls) {
+						postResult({
+							type: "call_result",
+							id: msg.id,
+							ok: false,
+							error: `Maximum System One calls (${this.maxS1Calls}) exceeded`,
+						});
+						return;
+					}
+					let parsedArgs: { state?: unknown; questions?: unknown };
+					try {
+						const raw = JSON.parse(msg.argsJson);
+						if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+							throw new Error("expected object");
+						}
+						parsedArgs = raw as { state?: unknown; questions?: unknown };
+					} catch {
+						postResult({ type: "call_result", id: msg.id, ok: false, error: "Invalid arguments JSON for s1.evaluate()" });
+						return;
+					}
+					s1CallCount += 1;
+					const callStarted = Date.now();
+					const controller = new AbortController();
+					inFlightS1.set(msg.id, { controller, started: callStarted });
+					stepFsm({ type: "dispatch_s1" });
+					const s1Bridge = this.systemOne;
+					const s1Promise = Promise.resolve()
+						.then(async () => {
+							const granted = await acquireS1Slot(controller.signal);
+							if (!granted) throw new Error("System One call cancelled before execution");
+							try {
+								return await s1Bridge.evaluate(
+									{ state: parsedArgs.state, questions: parsedArgs.questions },
+									{ signal: controller.signal, callId: `cm_s1_${msg.id}` },
+								);
+							} finally {
+								releaseS1Slot();
+							}
+						})
+						.then(
+							(value) => {
+								if (!inFlightS1.has(msg.id)) return;
+								inFlightS1.delete(msg.id);
+								stepFsm({ type: "settle_s1" });
+								if (value && typeof value === "object" && "usage" in value) {
+									const u = (value as { usage?: Partial<CodemodeSystemOneUsage> }).usage;
+									if (u && typeof u === "object") {
+										if (typeof u.inputTokens === "number" && Number.isFinite(u.inputTokens)) s1InputTokens += u.inputTokens;
+										if (typeof u.outputTokens === "number" && Number.isFinite(u.outputTokens)) s1OutputTokens += u.outputTokens;
+										if (typeof u.cost === "number" && Number.isFinite(u.cost)) s1Cost += u.cost;
+										if (typeof u.listCost === "number" && Number.isFinite(u.listCost)) {
+											s1ListCost = (s1ListCost ?? 0) + u.listCost;
+										}
+										if (typeof u.allowance === "number" && Number.isFinite(u.allowance)) {
+											s1Allowance = u.allowance;
+										}
+										if (typeof u.billingSource === "string" && u.billingSource !== "") {
+											s1BillingSource = u.billingSource;
+										}
+									}
+								}
+								let valueJson = "";
+								if (value !== undefined) {
+									valueJson = JSON.stringify(value) ?? "";
+								}
+								postResult({ type: "call_result", id: msg.id, ok: true, valueJson });
+							},
+							(error: unknown) => {
+								if (!inFlightS1.has(msg.id)) return;
+								inFlightS1.delete(msg.id);
+								stepFsm({ type: "settle_s1" });
+								const errMsg = error instanceof Error ? error.message : String(error);
+								postResult({ type: "call_result", id: msg.id, ok: false, error: errMsg });
+							},
+						);
+					activePromises.add(s1Promise);
+					void s1Promise.finally(() => activePromises.delete(s1Promise));
 				}
 			});
 

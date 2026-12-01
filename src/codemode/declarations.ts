@@ -183,7 +183,47 @@ export interface RenderDeclarationsOptions {
 	tools: readonly CodemodeToolSpec[];
 	maxTypeCharsPerTool?: number;
 	includeBuiltins?: boolean;
+	includeSystemOne?: boolean;
 }
+
+const SYSTEM_ONE_DECLARATION = [
+	"/** System One decision model: batch multiple questions on the same state via s1.evaluate() (zero cross-call cache reuse) and branch on confidence/probability thresholds. */",
+	"declare const s1: {",
+	"  evaluate(",
+	"    state: string | Record<string, unknown> | unknown[],",
+	"    questions: Record<",
+	"      string,",
+	"      | { type: \"noul\"; instructions: string }",
+	"      | { type: \"choice\"; instructions: string; criteria: Record<string, string> }",
+	"      | { type: \"score\"; instructions: string; criteria: string[] }",
+	"    >,",
+	"  ): Promise<{",
+	"    model: string;",
+	"    answers: Record<string, unknown>;",
+	"    usage: { inputTokens: number; outputTokens: number; cost: number; listCost?: number; allowance?: number; billingSource?: string };",
+	"  }>;",
+	"  noul(state: string | Record<string, unknown> | unknown[], instructions: string): Promise<{ prob: number }>;",
+	"  choice(",
+	"    state: string | Record<string, unknown> | unknown[],",
+	"    instructions: string,",
+	"    criteria: Record<string, string>,",
+	"  ): Promise<{ choice: string; confidence: number; probabilities: Record<string, number> }>;",
+	"  score(",
+	"    state: string | Record<string, unknown> | unknown[],",
+	"    instructions: string,",
+	"    criteria: string[],",
+	"  ): Promise<{ score: number; confidence: number; probabilities: Record<string, number>; legend: Record<string, string> }>;",
+	"  triage<T = unknown>(",
+	"    items: readonly T[],",
+	"    instructions: string,",
+	"    opts?: { high?: number; low?: number; concurrency?: number; toState?: (item: T) => string | Record<string, unknown> | unknown[] },",
+	"  ): Promise<{",
+	"    keep: Array<{ item: T; prob: number }>;",
+	"    uncertain: Array<{ item: T; prob: number }>;",
+	"    drop: Array<{ item: T; prob: number }>;",
+	"  }>;",
+	"};",
+].join("\n");
 
 /**
  * Render complete TypeScript declarations for all exposed tools and built-in codemode helpers.
@@ -215,6 +255,10 @@ export function renderDeclarations(options: RenderDeclarationsOptions): string {
 				"declare const console: { log(...a: unknown[]): void; info(...a: unknown[]): void; warn(...a: unknown[]): void; error(...a: unknown[]): void; debug(...a: unknown[]): void };",
 			].join("\n"),
 		);
+	}
+
+	if (options.includeSystemOne === true) {
+		blocks.push(SYSTEM_ONE_DECLARATION);
 	}
 
 	return blocks.join("\n\n");

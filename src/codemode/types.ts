@@ -7,6 +7,8 @@ export const MAX_TIMEOUT_MS = 300_000;
 export const DEFAULT_MEMORY_LIMIT_MB = 64;
 export const MAX_MEMORY_LIMIT_MB = 256;
 export const DEFAULT_MAX_TOOL_CALLS = 128;
+export const DEFAULT_MAX_S1_CALLS = 16;
+export const HARD_MAX_S1_CALLS = 64;
 export const MAX_OUTPUT_CHARS = 256 * 1024;
 export const MAX_OUTPUT_ITEMS = 10_000;
 export const MAX_STORE_VALUE_CHARS = 256 * 1024;
@@ -76,6 +78,21 @@ export interface CodemodeErrorInfo {
 	stack?: string;
 }
 
+export interface CodemodeSystemOneUsage {
+	calls: number;
+	inputTokens: number;
+	outputTokens: number;
+	cost: number;
+	listCost?: number;
+	allowance?: number;
+	billingSource?: string;
+}
+
+export interface CodemodeSystemOneBridge {
+	maxCalls: number;
+	evaluate: (args: { state: unknown; questions: unknown }, context: CodemodeToolContext) => Promise<unknown>;
+}
+
 export type CodemodeResult =
 	| {
 			ok: true;
@@ -85,6 +102,7 @@ export type CodemodeResult =
 			storeWrites: CodemodeStoreWrites;
 			durationMs: number;
 			unsettledCalls?: number;
+			s1Usage?: CodemodeSystemOneUsage;
 	  }
 	| {
 			ok: false;
@@ -94,6 +112,7 @@ export type CodemodeResult =
 			storeWrites: CodemodeStoreWrites;
 			durationMs: number;
 			unsettledCalls?: number;
+			s1Usage?: CodemodeSystemOneUsage;
 	  };
 
 export interface CodemodeSandboxOptions {
@@ -103,6 +122,7 @@ export interface CodemodeSandboxOptions {
 	maxToolCalls?: number;
 	maxOutputChars?: number;
 	maxOutputItems?: number;
+	systemOne?: CodemodeSystemOneBridge;
 }
 
 export interface CodemodeExecuteOptions {

@@ -18,10 +18,12 @@ export interface WorkerInitData {
 	maxStoreValueChars: number;
 	maxStoreTotalChars: number;
 	allowedImageMimes: string[];
+	systemOneEnabled?: boolean;
 }
 
 export type WorkerToHostMessage =
 	| { type: "call"; id: number; name: string; jsName: string; argsJson: string }
+	| { type: "s1_evaluate"; id: number; argsJson: string }
 	| {
 			type: "done";
 			ok: true;
@@ -334,6 +336,15 @@ function hostBridge(op, a, b) {
         parentPort.postMessage({ type: "call", id, name: meta.name, jsName: meta.jsName, argsJson });
         return "C:" + id;
       }
+      case "__s1_evaluate": {
+        if (init.systemOneEnabled !== true) return "E:System One is not enabled";
+        if (typeof a !== "string") return "T:s1.evaluate() arguments must be JSON-serializable";
+        const id = nextCallId++;
+        pendingCalls.set(id, true);
+        updatePortRef();
+        parentPort.postMessage({ type: "s1_evaluate", id, argsJson: a });
+        return "C:" + id;
+      }
       case "exit": {
         exited = true;
         finalizeOk(undefined);
@@ -368,6 +379,7 @@ const context = vm.createContext(sandbox, {
 // Temporarily attach bootstrap bridge & metadata string; prelude immediately captures and deletes both.
 sandbox.__piro_bridge__ = hostBridge;
 sandbox.__piro_tools_json__ = JSON.stringify(init.tools);
+sandbox.__piro_s1_enabled__ = init.systemOneEnabled === true ? "1" : "0";
 
 let deliverToVm = null;
 let settleInVm = null;
@@ -399,9 +411,11 @@ const PRELUDE = \`(function () {
 
   const rawBridge = globalThis.__piro_bridge__;
   const toolsList = vmJsonParse(globalThis.__piro_tools_json__);
+  const s1Enabled = globalThis.__piro_s1_enabled__ === "1";
   const registerHooks = globalThis.__piro_register_hooks__;
   delete globalThis.__piro_bridge__;
   delete globalThis.__piro_tools_json__;
+  delete globalThis.__piro_s1_enabled__;
   delete globalThis.__piro_register_hooks__;
 
   // Require stack headroom inside the VM realm before crossing into hostBridge so stack exhaustion
@@ -640,7 +654,7 @@ const PRELUDE = \`(function () {
   }
   const tools = Object.freeze(toolsTarget);
 
-  Object.defineProperties(globalThis, {
+  const props = {
     tools: { value: tools, enumerable: true, writable: false, configurable: false },
     ALL_TOOLS: { value: allTools, enumerable: true, writable: false, configurable: false },
     searchTools: { value: searchTools, enumerable: true, writable: false, configurable: false },
@@ -652,7 +666,158 @@ const PRELUDE = \`(function () {
     load: { value: load, enumerable: true, writable: false, configurable: false },
     exit: { value: exit, enumerable: true, writable: false, configurable: false },
     console: { value: consoleObj, enumerable: true, writable: false, configurable: false },
-  });
+  };
+
+  if (s1Enabled) {
+    function s1Evaluate(state, questions) {
+      if (typeof state !== "string" && (typeof state !== "object" || state === null)) {
+        return vmPromiseReject(new VmTypeError("s1.evaluate(state, questions): state must be a string, object, or array"));
+      }
+      if (typeof questions !== "object" || questions === null || Array.isArray(questions)) {
+        return vmPromiseReject(new VmTypeError("s1.evaluate(state, questions): questions must be a plain object"));
+      }
+      let payloadJson;
+      try {
+        payloadJson = vmJsonStringify({ state, questions });
+      } catch {
+        return vmPromiseReject(new VmTypeError("s1.evaluate() arguments must be JSON-serializable"));
+      }
+      const resp = bridge("__s1_evaluate", payloadJson, "");
+      if (!strStartsWith(resp, "C:")) {
+        try {
+          checkResp(resp);
+        } catch (err) {
+          return vmPromiseReject(err);
+        }
+        return vmPromiseReject(new VmError("System One invocation failed"));
+      }
+      const id = Number(strSlice(resp, 2));
+      return new VmPromise((resolve, reject) => {
+        mapSet(resolvers, id, { resolve, reject });
+      });
+    }
+
+    function s1Noul(state, instructions) {
+      return promiseThen(
+        s1Evaluate(state, { q: { type: "noul", instructions } }),
+        (res) => ({ prob: res.answers.q.noul })
+      );
+    }
+
+    function s1Choice(state, instructions, criteria) {
+      return promiseThen(
+        s1Evaluate(state, { q: { type: "choice", instructions, criteria } }),
+        (res) => {
+          const a = res.answers.q;
+          return { choice: a.choice, confidence: a.confidence, probabilities: a.probabilities };
+        }
+      );
+    }
+
+    function s1Score(state, instructions, criteria) {
+      return promiseThen(
+        s1Evaluate(state, { q: { type: "score", instructions, criteria } }),
+        (res) => {
+          const a = res.answers.q;
+          return { score: a.score, confidence: a.confidence, probabilities: a.probabilities, legend: a.legend };
+        }
+      );
+    }
+
+    function s1Triage(items, instructions, opts) {
+      if (!Array.isArray(items)) {
+        return vmPromiseReject(new VmTypeError("s1.triage(items, instructions, opts): items must be an array"));
+      }
+      if (typeof instructions !== "string" || instructions.trim().length === 0) {
+        return vmPromiseReject(new VmTypeError("s1.triage(items, instructions, opts): instructions must be a non-empty string"));
+      }
+      if (opts !== undefined && (typeof opts !== "object" || opts === null || Array.isArray(opts))) {
+        return vmPromiseReject(new VmTypeError("s1.triage() opts must be an object"));
+      }
+      const o = opts || {};
+      const high = o.high === undefined ? 0.8 : Number(o.high);
+      const low = o.low === undefined ? 0.2 : Number(o.low);
+      const conc = o.concurrency === undefined ? 4 : Number(o.concurrency);
+      const toState = o.toState === undefined ? null : o.toState;
+      if (!Number.isFinite(high) || !Number.isFinite(low) || low < 0 || high > 1 || low > high) {
+        return vmPromiseReject(new VmRangeError("s1.triage() thresholds must satisfy 0 <= low <= high <= 1"));
+      }
+      if (!Number.isInteger(conc) || conc < 1 || conc > 16) {
+        return vmPromiseReject(new VmRangeError("s1.triage() concurrency must be an integer between 1 and 16"));
+      }
+      if (toState !== null && typeof toState !== "function") {
+        return vmPromiseReject(new VmTypeError("s1.triage() opts.toState must be a function"));
+      }
+      if (items.length === 0) {
+        return vmPromiseResolve({ keep: [], uncertain: [], drop: [] });
+      }
+      return new VmPromise((resolve, reject) => {
+        const probs = new Array(items.length);
+        let cursor = 0;
+        let active = 0;
+        let failed = false;
+        const limit = conc < items.length ? conc : items.length;
+        function launch() {
+          if (failed) return;
+          while (active < limit && cursor < items.length) {
+            const idx = cursor++;
+            active += 1;
+            let st;
+            try {
+              const rawItem = items[idx];
+              st = toState ? toState(rawItem) : (typeof rawItem === "string" || (rawItem && typeof rawItem === "object") ? rawItem : vmString(rawItem));
+            } catch (err) {
+              failed = true;
+              reject(err instanceof VmError ? err : new VmError(err && typeof err === "object" && "message" in err ? vmString(err.message) : vmString(err)));
+              return;
+            }
+            promiseThen(
+              s1Noul(st, instructions),
+              (ans) => {
+                probs[idx] = ans.prob;
+                active -= 1;
+                if (failed) return;
+                if (cursor >= items.length && active === 0) {
+                  const keep = [];
+                  const uncertain = [];
+                  const drop = [];
+                  for (let i = 0; i < items.length; i += 1) {
+                    const p = probs[i];
+                    const entry = { item: items[i], prob: p };
+                    if (p >= high) keep.push(entry);
+                    else if (p <= low) drop.push(entry);
+                    else uncertain.push(entry);
+                  }
+                  resolve({ keep, uncertain, drop });
+                  return;
+                }
+                launch();
+              },
+              (err) => {
+                active -= 1;
+                if (!failed) {
+                  failed = true;
+                  reject(err);
+                }
+              }
+            );
+          }
+        }
+        launch();
+      });
+    }
+
+    const s1 = Object.freeze({
+      evaluate: s1Evaluate,
+      noul: s1Noul,
+      choice: s1Choice,
+      score: s1Score,
+      triage: s1Triage,
+    });
+    props.s1 = { value: s1, enumerable: true, writable: false, configurable: false };
+  }
+
+  Object.defineProperties(globalThis, props);
 })();\`;
 
 try {

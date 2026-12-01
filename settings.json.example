@@ -27,5 +27,14 @@
   "planning": true,
   "telemetry": true,
   "web": { "enabled": false, "maxFetches": 10, "maxSearches": 5, "search": { "provider": "tinyfish" }, "allowHosts": [], "queryHosts": [] },
+  "systemOne": {
+    "enabled": false,
+    "baseUrl": "https://opencode.ai/inference/go/systemone/v1",
+    "model": "jev-1.14",
+    "apiKeyEnv": "OPENCODE_API_KEY",
+    "maxCallsPerExec": 16,
+    "maxStateBytes": 96000,
+    "timeoutMs": 5000
+  },
   "tui": { "thinkingSteps": "summary" }
 }

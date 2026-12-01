@@ -292,6 +292,57 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
 						},
 			);
 		}
+
+		if (settings.systemOne !== undefined) {
+			const s1 = withDefaults(settings).systemOne;
+			if (!s1.enabled) {
+				checks.push({
+					name: "System One",
+					status: "ok",
+					detail: `${settings.systemOne.model ?? "unconfigured"} (disabled)`,
+				});
+			} else {
+				const { normalizeSystemOneEndpoint, resolveSystemOneApiKey } = await import("./system-one.ts");
+				let endpoint: string | undefined;
+				let endpointError: string | undefined;
+				try {
+					endpoint = normalizeSystemOneEndpoint(s1.baseUrl);
+				} catch (error) {
+					endpointError = error instanceof Error ? error.message : String(error);
+				}
+				if (endpointError !== undefined || endpoint === undefined) {
+					checks.push({
+						name: "System One",
+						status: "fail",
+						detail: endpointError ?? "invalid baseUrl",
+						fix: "Fix `systemOne.baseUrl` in settings.json.",
+					});
+				} else {
+					const resolved = await resolveSystemOneApiKey({
+						apiKeyEnv: s1.apiKeyEnv,
+						env,
+						authPath: paths.auth,
+						models,
+					});
+					const s1Model = settings.systemOne.model ?? "jev-1.14";
+					if (resolved !== undefined) {
+						checks.push({
+							name: "System One",
+							status: "ok",
+							detail: `${s1Model} -> ${endpoint} (key ready via ${resolved.source}; maxCalls=${s1.maxCallsPerExec}, timeoutMs=${s1.timeoutMs})`,
+						});
+					} else {
+						const smokeCurl = `curl -sS -X POST ${endpoint} -H "Authorization: Bearer $${s1.apiKeyEnv}" -H "Content-Type: application/json" -d '{"model":"${s1Model}","state":"ok","questions":{"q":{"type":"noul","instructions":"Ready?"}}}'`;
+						checks.push({
+							name: "System One",
+							status: "warn",
+							detail: `${s1Model} -> ${endpoint} (missing credential)`,
+							fix: `Set ${s1.apiKeyEnv} or run \`/login opencode-go\`. Live check: ${smokeCurl}`,
+						});
+					}
+				}
+			}
+		}
 	}
 
 	// 9. Workspace confinement backend availability

@@ -170,6 +170,16 @@ export const CONCLAVE_MEMBERS = ["samaela", "nytheria", "elaria", "raskreia", "a
 export const CONCLAVE_READ_SCOPES = ["cwd", "project", "anywhere"] as const;
 export type ConclaveReadScope = (typeof CONCLAVE_READ_SCOPES)[number];
 
+export interface SystemOneSettings {
+	enabled?: boolean;
+	baseUrl?: string;
+	model?: string;
+	apiKeyEnv?: string;
+	maxCallsPerExec?: number;
+	maxStateBytes?: number;
+	timeoutMs?: number;
+}
+
 export interface Settings {
 	main?: string;
 	thinking?: string;
@@ -202,6 +212,8 @@ export interface Settings {
 	web?: { enabled?: boolean; maxFetches?: number; maxSearches?: number; search?: { provider?: "tinyfish" | "exa" }; allowHosts?: string[]; queryHosts?: string[] };
 	/** Independent Piroboros Codemode sandbox tool. On by default; toggle with /codemode on|off or --no-codemode. */
 	codemode?: { enabled?: boolean; timeoutMs?: number; memoryLimitMb?: number; maxToolCalls?: number };
+	/** Optional System One fast decision-model client bridged to `codemode` as `s1`. */
+	systemOne?: SystemOneSettings;
 }
 
 export const SETTINGS_DEFAULTS = {
@@ -218,7 +230,20 @@ export const SETTINGS_DEFAULTS = {
 	workspace: { enabled: true, nested: "ask", confine: "auto", network: true },
 	web: { enabled: false, maxFetches: 10, maxSearches: 5 },
 	codemode: { enabled: true, timeoutMs: 60_000, memoryLimitMb: 64, maxToolCalls: 128 },
+	systemOne: {
+		enabled: false,
+		baseUrl: "https://opencode.ai/inference/go/systemone/v1",
+		apiKeyEnv: "OPENCODE_API_KEY",
+		maxCallsPerExec: 16,
+		maxStateBytes: 96_000,
+		timeoutMs: 5_000,
+	},
 } as const;
+
+export function isSystemOneEnabled(settings: Settings): boolean {
+	if (settings.systemOne === undefined || settings.systemOne.enabled === false) return false;
+	return typeof settings.systemOne.model === "string" && settings.systemOne.model.trim() !== "";
+}
 
 /** A host name for web.allowHosts and web.queryHosts: lower case DNS labels, no scheme, port, path or wildcard. */
 export const WEB_HOST = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/u;
@@ -285,7 +310,7 @@ export function validateSettings(value: unknown): Settings {
 		known(sub, allowed, path);
 		body(sub, path);
 	};
-	known(value, ["main", "thinking", "compactor", "learning", "conclave", "gateTimeoutMs", "cacheRetention", "shellEnvAllow", "shellTimeoutMs", "guard", "workspace", "tui", "planning", "telemetry", "web", "codemode"], "");
+	known(value, ["main", "thinking", "compactor", "learning", "conclave", "gateTimeoutMs", "cacheRetention", "shellEnvAllow", "shellTimeoutMs", "guard", "workspace", "tui", "planning", "telemetry", "web", "codemode", "systemOne"], "");
 	check.ref(value.main, "main");
 	check.level(value.thinking, "thinking");
 	section(value, "compactor", ["enabled", "model", "thinking", "maxConcurrent", "allowThirdParty"], "", (c) => {
@@ -370,6 +395,39 @@ export function validateSettings(value: unknown): Settings {
 		check.int(cm.memoryLimitMb, "codemode.memoryLimitMb", 16, 256);
 		check.int(cm.maxToolCalls, "codemode.maxToolCalls", 1, 500);
 	});
+	section(value, "systemOne", ["enabled", "baseUrl", "model", "apiKeyEnv", "maxCallsPerExec", "maxStateBytes", "timeoutMs"], "", (s1) => {
+		check.bool(s1.enabled, "systemOne.enabled");
+		if (s1.baseUrl !== undefined) {
+			if (typeof s1.baseUrl !== "string") {
+				issues.push("systemOne.baseUrl: must be a URL string");
+			} else {
+				try {
+					const parsedUrl = new URL(s1.baseUrl);
+					const host = parsedUrl.hostname.toLowerCase();
+					const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]" || /^127\./u.test(host);
+					if (parsedUrl.username !== "" || parsedUrl.password !== "") {
+						issues.push("systemOne.baseUrl: must not contain embedded credentials");
+					} else if (parsedUrl.protocol !== "https:" && !(parsedUrl.protocol === "http:" && isLoopback)) {
+						issues.push("systemOne.baseUrl: must use https:// (or http:// for loopback)");
+					}
+				} catch {
+					issues.push("systemOne.baseUrl: must be a valid URL");
+				}
+			}
+		}
+		if (s1.model !== undefined && (typeof s1.model !== "string" || !/^[^\s\p{Cc}\p{Cf}]{1,128}$/u.test(s1.model))) {
+			issues.push("systemOne.model: must be a non-empty model identifier without whitespace");
+		}
+		if (s1.enabled === true && (typeof s1.model !== "string" || s1.model.trim() === "")) {
+			issues.push("systemOne.model: is required when systemOne.enabled is true");
+		}
+		if (s1.apiKeyEnv !== undefined && (typeof s1.apiKeyEnv !== "string" || !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/u.test(s1.apiKeyEnv))) {
+			issues.push("systemOne.apiKeyEnv: must be an environment variable name");
+		}
+		check.int(s1.maxCallsPerExec, "systemOne.maxCallsPerExec", 1, 64);
+		check.int(s1.maxStateBytes, "systemOne.maxStateBytes", 1_024, 1_048_576);
+		check.int(s1.timeoutMs, "systemOne.timeoutMs", 500, 60_000);
+	});
 	if (issues.length > 0) throw new SettingsError(issues);
 	return value as Settings;
 }
@@ -402,6 +460,11 @@ export function withDefaults(settings: Settings) {
 		},
 		thinkingSteps: settings.tui?.thinkingSteps ?? SETTINGS_DEFAULTS.tui.thinkingSteps,
 		codemode: { ...SETTINGS_DEFAULTS.codemode, ...settings.codemode },
+		systemOne: {
+			...SETTINGS_DEFAULTS.systemOne,
+			...settings.systemOne,
+			enabled: isSystemOneEnabled(settings),
+		},
 	};
 }
 
@@ -591,6 +654,7 @@ const SECURITY_KEY_PATHS = [
 	"workspace.enabled", "workspace.nested", "workspace.confine", "workspace.network", "workspace.wsl.distro", "workspace.docker.image",
 	"web.enabled", "web.maxFetches", "web.maxSearches", "web.search.provider", "web.allowHosts", "web.queryHosts",
 	"codemode.enabled", "codemode.timeoutMs", "codemode.memoryLimitMb", "codemode.maxToolCalls",
+	"systemOne.enabled", "systemOne.baseUrl", "systemOne.model", "systemOne.apiKeyEnv", "systemOne.maxCallsPerExec", "systemOne.maxStateBytes", "systemOne.timeoutMs",
 ] as const;
 
 function securityKeys(settings: unknown): Record<string, unknown> {
@@ -650,7 +714,7 @@ export function securityChanges(current: Settings, change: SettingsChange): stri
 
 /* --- the settings table ---------------------------------------------------------------------------------- */
 
-export type SettingType = "enum" | "bool" | "int" | "ref" | "list";
+export type SettingType = "enum" | "bool" | "int" | "ref" | "list" | "string";
 /** When a changed value takes effect: the next turn, right away, the next Conclave run, the next start, or never (read nowhere yet). */
 export type SettingApplies = "turn" | "now" | "run" | "start";
 
@@ -722,6 +786,13 @@ export const SETTING_FIELDS: readonly SettingField[] = [
 	field("codemode.timeoutMs", "int", "now", { min: 1_000, max: 300_000 }),
 	field("codemode.memoryLimitMb", "int", "now", { min: 16, max: 256 }),
 	field("codemode.maxToolCalls", "int", "now", { min: 1, max: 500 }),
+	field("systemOne.enabled", "bool", "start"),
+	field("systemOne.baseUrl", "string", "start"),
+	field("systemOne.model", "string", "start"),
+	field("systemOne.apiKeyEnv", "string", "start"),
+	field("systemOne.maxCallsPerExec", "int", "start", { min: 1, max: 64 }),
+	field("systemOne.maxStateBytes", "int", "start", { min: 1_024, max: 1_048_576 }),
+	field("systemOne.timeoutMs", "int", "start", { min: 500, max: 60_000 }),
 ];
 
 /** The default of a key, or undefined when it has none (the key then means "not set"). */

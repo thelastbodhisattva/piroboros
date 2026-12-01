@@ -651,3 +651,60 @@ test("F-22: tool aliases, maxToolCalls cap, valueJson clipping, validateStoreWri
 	const outText = (toolRes.output ?? []).filter((b) => b.type === "text").map((b) => ("text" in b ? b.text : "")).join("\n");
 	assert.match(outText, /skipped committing store/i);
 });
+
+test("s1 declarations include System One hint only when enabled and bypass api.executeTool", async () => {
+	const tools: CodemodeTool[] = [{ name: "ping", description: "Ping tool", execute: () => "pong" }];
+	const base = renderDeclarations({ tools, includeBuiltins: true });
+	const withS1 = renderDeclarations({ tools, includeBuiltins: true, includeSystemOne: true });
+	assert.equal(base, renderDeclarations({ tools, includeBuiltins: true, includeSystemOne: false }));
+	assert.equal(base.includes("declare const s1"), false);
+	assert.match(withS1, /batch multiple questions on the same state via s1\.evaluate\(\)/);
+	assert.match(withS1, /declare const s1:/);
+
+	let nestedToolExecutions = 0;
+	const ext = createCodemodeExtension({
+		config: () => ({ enabled: true, timeoutMs: 5_000, memoryLimitMb: 64, maxToolCalls: 16 }),
+		tools: [
+			defineTool({
+				name: "ping",
+				description: "Ping",
+				parameters: Type.Object({}),
+				replay: "safe",
+				async execute() {
+					return { output: [{ type: "text", text: "pong" }] };
+				},
+			}) as unknown as ToolRegistration,
+		],
+		systemOne: {
+			model: "jev-1.14",
+			maxCalls: 4,
+			evaluate: async (args) => {
+				assert.equal(args.state, "hello");
+				return {
+					model: "jev-1.14",
+					answers: { q: { type: "noul", noul: 0.77 } },
+					usage: { inputTokens: 12, outputTokens: 3, cost: 0 },
+				};
+			},
+		},
+	});
+	assert.match(ext.declarations(), /declare const s1:/);
+
+	const res = await ext.tool.execute(
+		{ code: `const r = await s1.noul("hello", "Is it ready?"); return r.prob;` } as never,
+		{
+			conversationId: 1,
+			agent: async () => ({ tools: [] }),
+			snapshot: async () => ({ values: {} }),
+			commit: async () => {},
+			executeTool: async () => {
+				nestedToolExecutions += 1;
+				return { output: [{ type: "text", text: "should not run" }] };
+			},
+		} as never,
+		ctx,
+	);
+	assert.equal(res.isError, false);
+	assert.equal(nestedToolExecutions, 0, "s1 must use internal __s1_evaluate bridge, not api.executeTool");
+	assert.equal((res.output?.[0] as { text?: string })?.text, "0.77");
+});
