@@ -4,6 +4,27 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-02
+
+### Added
+
+- Optional zero-dependency System One decision-model client (`src/system-one.ts`, `src/system-one.test.ts`) bridged into `codemode` as the `s1` namespace (`s1.evaluate`, `s1.noul`, `s1.choice`, `s1.score`, `s1.triage`), defaulting to the OpenCode Go System One wire contract (`POST {baseUrl}/systemone` supporting `jev-1.14`, `gemini-decision-1`, and `gpt-6-luna-decision`). Strictly opt-in with byte-identical prompt-cache parity when disabled, primitive-string `hostBridge` transport with outer-realm VM error seals, mandatory host-side `redactSensitive()` and payload/criteria bounds, independent `maxS1Calls` budget (default `16`, hard max `64`) formally verified in `src/state/codemode-fsm.ts` and `specs/CodemodeExecution.tla`/`.cfg`, abort/timeout propagation, AgentTree + SQLite telemetry accounting, `settings.json.example`, and `piroboros doctor` readiness checks.
+- Configurable Conclave cross-directory access via `conclave.readScope` (`"project"` default, `"cwd"`, `"anywhere"`) and `guard.extraRoots` (`src/config.ts`, `src/guard.ts`, `src/runtime.ts`, `src/undo.ts`, `src/tui/settings.ts`), keeping protected credential roots (`~/.ssh`, `~/.claude`, `~/.pi`, `PIROBOROS_HOME`, `guard.deny`) and `.env`/secret files strictly denied and Workspace Vesperia writes confined to her Workspace.
+- Interactive `/bg` wallpaper image picker for `.jpg`, `.jpeg`, and `.png` images (`src/tui/appearance.ts`, `src/tui/session-core.ts`, `src/tui/theme.ts`, `src/web-server.ts`) with native OS file picker, local folder scan (`cwd`, `Pictures`, `Desktop`, `Downloads`), direct path / `clear` arguments, opacity & fit controls, Windows Terminal live background sync (with settings backup), iTerm2 OSC 1337 support, and live Web UI canvas reload.
+- Truthful cache hit percentage telemetry (`src/tui/usage-format.ts`, `src/tui/session-core.ts`, `src/tui/pane-model.ts`, `src/tui/app.ts`, `src/chat/status.ts`, `src/web-server.ts`, `src/web-ui.ts`) that formats to one decimal and caps at `99.9%` whenever uncached input tokens `> 0` (only showing `100%` when `input === 0`), while displaying cumulative session cache % alongside last-turn % (`· ses ...`).
+
+### Changed
+
+- Added absolute OptChat compaction token ceilings (`MAX_TRIM_TOKENS = 120_000`, `MAX_ELIDE_TOKENS = 150_000` in `src/chat/budget.ts`) alongside context-window percentage thresholds so large-context models compact stale tool dumps before carrying 200K–500K tokens.
+- Upgraded `.github/workflows/ci.yml` to Node 24 actions (`actions/checkout@v5`, `actions/setup-node@v6`, `actions/setup-java@v5`, `actions/cache@v5`) and Windows-safe `npm run typecheck` / `npm run build` commands.
+
+### Fixed
+
+- Fixed `/conclave` Samaela mid-turn aborts (`src/conclave/pipeline.ts`, `src/state/agent-tree-fsm.ts`, `src/runtime.ts`, `src/tui/app.ts`, `src/web-server.ts`) by deducting `cacheRead` from task turn budgets, raising default `AgentTree` turn budgets, adding `abortInteractiveRoot()` to preserve active background durable Conclave seats, and reporting clean `FAILED (aborted)` outcomes.
+- Fixed guided custom provider setup (`src/setup.ts`) so custom providers created during compactor selection can be reused or extended with additional models across subsequent setup steps.
+- Eliminated Node `[DEP0190]` child-process `shell: true` deprecation warnings in `bin/web.mjs` and `src/update.ts`.
+- Hardened cross-platform CI tests (`src/conclave/wave3-wiring.test.ts`, `src/paths-guard.test.ts`, `src/uninstall.test.ts`, `src/system-one.test.ts`, `src/startup-isolation.test.ts`, `src/web-ui.test.ts`) for Windows 8.3 short paths, deterministic server abort waits, Windows runner startup contention, and Ubuntu Chrome CDP cold start.
+
 ## [0.5.0] - 2026-12-01
 
 ### Added

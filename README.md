@@ -19,7 +19,7 @@ npm install -g piroboros
 piroboros
 ```
 
-With no `main` model set, `piroboros` starts a guided wizard: it checks your environment, lets you search models across all providers, add or manage custom endpoints (`models.json` generated automatically), pick (or skip) a compactor model, choose the main model and sign in, then writes `settings.json` once at the end. `piroboros setup` runs the same wizard later, `piroboros doctor` verifies environment health, `piroboros update` checks for or installs updates, and `piroboros uninstall` cleanly removes the global package, `PIROBOROS_HOME`, and workspaces (`--dry-run` previews, `--keep-data` preserves user data). piroboros has no install hook of its own. Some dependencies (`@google/genai`, `protobufjs`) run install scripts; `--ignore-scripts` is safe to use.
+With no `main` model set, `piroboros` starts a guided wizard: it checks your environment, lets you search models across all providers, add or reuse custom endpoints across compactor and main model setup steps (`models.json` generated automatically), pick (or skip) a compactor model, choose the main model and sign in, then writes `settings.json` once at the end. `piroboros setup` runs the same wizard later, `piroboros doctor` verifies environment health (including optional System One connectivity/auth), `piroboros update` checks for or installs updates, and `piroboros uninstall` cleanly removes the global package, `PIROBOROS_HOME`, and workspaces (`--dry-run` previews, `--keep-data` preserves user data). piroboros has no install hook of its own. Some dependencies (`@google/genai`, `protobufjs`) run install scripts; `--ignore-scripts` is safe to use.
 
 The package pins its dependencies to exact versions. The `overrides` in `package.json` apply only to installs made inside this repository; an install of the package resolves the same pins without them.
 
@@ -57,7 +57,7 @@ flowchart LR
   main -->|"reply"| log
 ```
 
-Every turn builds a new request from the view, so the request stays bounded as the chat grows. Until a compactor is configured, long messages show as "not summarized yet" lines and each request carries a window of at most 128 KB of the view. Your local log keeps the raw text.
+Every turn builds a new request from the view, so the request stays bounded as the chat grows. OptChat compaction triggers by both context-window percentage and absolute token ceilings (`120K`/`150K` tokens in `src/chat/budget.ts`), ensuring large-window models compact stale tool dumps promptly. Until a compactor is configured, long messages show as "not summarized yet" lines and each request carries a window of at most 128 KB of the view. Your local log keeps the raw text.
 
 ## The Conclave
 
@@ -78,7 +78,7 @@ flowchart TD
   exec -.->|"/conclave undo"| undo["Restore your files from the snapshot taken before the merge"]
 ```
 
-The reports are held while the pipeline runs and reach the chat together when the review waits for approval or the execution ends. `/conclave cancel` (or Escape / abort) stops a run and cancels all active child agents deterministically via the `AgentTree` state machine; `/conclave status` shows the current member; and `zoom("Name")` / `zoom(agentId, nodeId)` inspects a member or subagent's full trace while keeping the root chat compact. Vesperia works in an isolated Workspace copy of your project under a single-writer directory lease, and her changes are merged back when her run ends `done`; `/conclave merge`, `/conclave discard` and `/conclave retry` handle a held Workspace (see docs/conclave.md).
+The reports are held while the pipeline runs and reach the chat together when the review waits for approval or the execution ends. `/conclave cancel` stops a run and cancels active child agents deterministically via the `AgentTree` state machine, while interactive root aborts (`Esc` / `Ctrl+C`) preserve active durable Conclave seats; `/conclave status` shows the current member; and `zoom("Name")` / `zoom(agentId, nodeId)` inspects a member or subagent's full trace while keeping the root chat compact. Cross-directory reads default to the enclosing repository and `guard.extraRoots` (`conclave.readScope`: `"project"`, `"cwd"`, or `"anywhere"`), while protected credential roots and `.env`/secret files stay denied. Vesperia works in an isolated Workspace copy of your project under a single-writer directory lease, and her changes are merged back when her run ends `done`; `/conclave merge`, `/conclave discard` and `/conclave retry` handle a held Workspace (see docs/conclave.md).
 
 Who can do what:
 
@@ -102,9 +102,10 @@ flowchart LR
   home -->|"each member's own conversation"| memp["Conclave member providers"]
   home -.->|"optional mirror"| vault["Private GitHub vault"]
   vaelia["Vaelia, when web is on"] -.->|"https GET and search queries"| web["Web hosts and search provider"]
+  s1["Codemode `s1` (optional)"] -.->|"redacted state & questions"| s1p["System One endpoint"]
 ```
 
-A compactor on a third-party provider needs your consent (`compactor.allowThirdParty: true`). Details: [Privacy and limits](docs/privacy.md), [Web access](docs/web.md), [Memory](docs/memory.md).
+A compactor on a third-party provider needs your consent (`compactor.allowThirdParty: true`), and optional `systemOne` sends host-redacted payloads only when explicitly configured (`settings.json`). Details: [Privacy and limits](docs/privacy.md), [Web access](docs/web.md), [Memory](docs/memory.md).
 
 ## Commands at a glance
 
@@ -119,13 +120,13 @@ A compactor on a third-party provider needs your consent (`compactor.allowThirdP
 | `--model provider/model` | Uses another model for that run only |
 | `--backup <file>` | Writes a copy of the chat database |
 | `/model`, `/thinking`, `/settings`, `/login` | Change the main model or thinking effort, edit `settings.json`, sign in |
-| `/theme`, `/bg`, `/help` | Switch color theme, set TUI background surface (`preset`, `#rrggbb`, `terminal`), show help |
-| `/reload`, `/status` | Re-read the config files, show the view and cache state |
+| `/theme`, `/bg`, `/help` | Switch color theme, pick `.jpg`/`.jpeg`/`.png` wallpaper or background surface (`preset`, `#rrggbb`, `terminal`, `clear`), show help |
+| `/reload`, `/status` | Re-read the config files, show the view plus truthful last-turn & cumulative session cache hit % |
 | `/learn` | Learning loop: status, proposals, accept, reject, undo |
 | `/telemetry` | Model requests, latency and cost of the last 24 hours |
 | `/conclave <task>`, `approve`, `cancel`, `status`, `undo` | Run and control the Conclave |
 | `/conclave merge`, `discard`, `retry` | Merge, drop or retry a held Workspace |
-| `/layer`, `/codemode` | Instant checkpoints/branches/diff/rewind/merge and isolated Worker+VM sandbox control |
+| `/layer`, `/codemode` | Instant checkpoints/branches/diff/rewind/merge and isolated Worker+VM sandbox (with optional `s1` System One bridge) |
 | `/akashic` | Memory and vault commands |
 | `/thinking-steps`, `/skills`, `/<skill-name>` | Thinking panel mode, skill list, run a skill |
 | `/` as the first character | Opens the command list |
@@ -138,7 +139,7 @@ A compactor on a third-party provider needs your consent (`compactor.allowThirdP
 
 ## Architecture & performance
 
-Critical lifecycle, focus, SSE synchronization, and LayerFS workflows run on explicit discriminated-union state machines in `src/state/` paired with TLA+ specifications in `specs/` and runtime-to-TLA+ trace parity tests (`src/state/runtime-trace-parity.test.ts`). Atomic state and config writes go through one `fsync`-backed primitive (`src/atomic-fs.ts`) with SQLite startup `quick_check`, bounded WAL checkpointing, and `SIGKILL` crash-durability tests (`src/durability-chaos.test.ts`). The CLI and compiled Web UI server keep strict module isolation (`0` `ink`/`react` modules loaded by `src/web-server.ts` / `dist/web-server.js`, verified in `src/startup-isolation.test.ts`). Chat rendering uses granular row-level memoization (`framedRows`, `linesOf`, `labelPlan`) with printable-ASCII fast paths, web updates use single-pass snapshot serialization plus RFC 7396 SSE merge-patches (`m` + append-only `la`), and `LayerStore` scans use an in-memory `layer_stat` mirror, in-flight coalescing, and recursive `fs.watch` dirty-epoch tracking.
+Critical lifecycle, focus, SSE synchronization, Codemode (`s1` `BoundedS1Calls`), and LayerFS workflows run on explicit discriminated-union state machines in `src/state/` paired with TLA+ specifications in `specs/` and runtime-to-TLA+ trace parity tests (`src/state/runtime-trace-parity.test.ts`). Atomic state and config writes go through one `fsync`-backed primitive (`src/atomic-fs.ts`) with SQLite startup `quick_check`, bounded WAL checkpointing, and `SIGKILL` crash-durability tests (`src/durability-chaos.test.ts`). The CLI and compiled Web UI server keep strict module isolation (`0` `ink`/`react` modules loaded by `src/web-server.ts` / `dist/web-server.js`, verified in `src/startup-isolation.test.ts`). Chat rendering uses granular row-level memoization (`framedRows`, `linesOf`, `labelPlan`) with printable-ASCII fast paths, TUI/Web telemetry displays unrounded-at-`100%` last-turn plus cumulative session cache hit rates, web updates use single-pass snapshot serialization plus RFC 7396 SSE merge-patches (`m` + append-only `la`), and `LayerStore` scans use an in-memory `layer_stat` mirror, in-flight coalescing, and recursive `fs.watch` dirty-epoch tracking.
 
 Measured highlights (`v0.5.0`, Node v26.12.1):
 
