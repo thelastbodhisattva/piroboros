@@ -1,4 +1,6 @@
-import { statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import stringWidth from "string-width";
 import { AgentDoc, ctx, recentEntries, ROOT } from "../durable.ts";
 import { registerCache } from "../cache-telemetry.ts";
@@ -11,10 +13,16 @@ import { isStuckStop, STUCK_STOP_CODE } from "../chat/stuck.ts";
 import { COMMANDS, unknownCommand } from "./commands.ts";
 import { skillsReport } from "../skills.ts";
 import { runSettings, SECURITY_CONFIRM } from "./settings.ts";
-import { activateTuiTheme, getTheme, isValidThemeId, isValidTuiBg, loadAppearance, normalizeTuiBg, resolveTuiSurface, saveAppearance, THEME_IDS, TUI_BG_PRESETS } from "./appearance.ts";
+import {
+	activateTuiTheme, applyWindowsTerminalBackground, BACKGROUND_FITS, clearWindowsTerminalBackground,
+	deleteBackgroundImage, findWindowsTerminalSettingsPath, getTheme, isValidThemeId, isValidTuiBg,
+	loadAppearance, loadBackgroundImageFromPath, normalizeTuiBg, openNativeImagePicker,
+	resolveConfinedBackgroundPath, resolveTuiSurface, saveAppearance, scanLocalBackgroundImages,
+	THEME_IDS, TUI_BG_PRESETS, type AppearanceConfig, type BackgroundFit,
+} from "./appearance.ts";
 import { messageFrameRows } from "./highlight.ts";
 import { pill, type PillState } from "./pane-model.ts";
-import { applyTuiSurface, THEME } from "./theme.ts";
+import { applyTuiSurface, applyTuiWallpaper, THEME } from "./theme.ts";
 import { clip, spanLine, spanRow, spansOf, wrap, type FrameLine, type Span } from "./viewport.ts";
 import { pickModel, runLogin, runSetup, SetupCancelled, type SetupIO, type ThinkingLevel } from "../setup.ts";
 import { formatDoctorReport, runDoctor } from "../doctor.ts";
@@ -743,7 +751,8 @@ async function undoCommand(rt: Runtime, ask: (question: string) => Promise<boole
 	const folder = loadRun(home, rootCwd);
 	if (folder === undefined) return "nothing to undo";
 	const allowed = (path: string, cwd: string): boolean => checkPath(path, cwd, rt.guard.config()).allowed;
-	if (!(await ask(`${preview(plan(home, folder, allowed), folder.bash)}\nRestore these files?`))) return "undo cancelled; nothing was changed";
+	const extraRoots = rt.guard.config().extraRoots;
+	if (!(await ask(`${preview(plan(home, folder, allowed, extraRoots), folder.bash)}\nRestore these files?`))) return "undo cancelled; nothing was changed";
 	const reblocked = await rt.conclave.undoBlocked();
 	if (reblocked !== undefined) return reblocked;
 	const result = apply(home, folder, allowed);
@@ -960,19 +969,21 @@ export function runCommand(rt: Runtime, text: string, ask?: (question: string) =
 	}
 	if (name === "bg") {
 		const home = rt.guard.config().home;
+		const cwd = (rt.settings() as { cwd?: string }).cwd ?? process.cwd();
+		const isUnderTest = process.env.NODE_TEST_CONTEXT !== undefined || process.env.PIROBOROS_TEST === "1";
+		const wtSettingsPath = isUnderTest ? undefined : findWindowsTerminalSettingsPath(process.env);
+		const wtBackupPath = join(home, "wt-settings.backup.json");
 		const applyChoice = (rawChoice: string): string => {
 			if (!isValidTuiBg(rawChoice)) {
-				return `unknown TUI background "${rawChoice}"; use one of: ${TUI_BG_PRESETS.map((p) => p.id).join(", ")} or #rrggbb`;
+				return `unknown TUI background "${rawChoice}"; pass a .jpg/.jpeg/.png image path, clear, #rrggbb, or: ${TUI_BG_PRESETS.map((p) => p.id).join(", ")}`;
 			}
 			const current = loadAppearance(home);
 			const nextBg = normalizeTuiBg(rawChoice);
+			const { tuiBg: _prevBg, ...restBg } = current.background;
 			const nextApp = saveAppearance(home, {
 				...current,
 				background: {
-					opacity: current.background.opacity,
-					blur: current.background.blur,
-					paneOpacity: current.background.paneOpacity,
-					fit: current.background.fit,
+					...restBg,
 					...(nextBg === undefined ? {} : { tuiBg: nextBg }),
 				},
 			});
@@ -983,24 +994,191 @@ export function runCommand(rt: Runtime, text: string, ask?: (question: string) =
 					? "TUI background: native terminal default"
 					: `TUI background set to ${nextBg}`;
 		};
-		const arg = rest[0];
-		if (arg !== undefined) return applyChoice(arg);
+		const applyWallpaperResult = (saved: { appearance: AppearanceConfig; storedPath: string }): string => {
+			const emittedIterm = applyTuiWallpaper(saved.storedPath, process.env, Boolean(process.stdout.isTTY));
+			const nameLabel = saved.appearance.background.filename ?? "custom wallpaper";
+			const webNote = "Saved for Web UI canvas.";
+			if (emittedIterm) return `background wallpaper set to ${nameLabel} (applied live to iTerm2; ${webNote})`;
+			if (wtSettingsPath !== undefined) return `background wallpaper set to ${nameLabel} (${webNote} Run /bg to apply live to Windows Terminal.)`;
+			return `background wallpaper set to ${nameLabel} (${webNote})`;
+		};
+		const clearWallpaper = (): string => {
+			const nextApp = deleteBackgroundImage(home, loadAppearance(home));
+			applyTuiWallpaper(undefined, process.env, Boolean(process.stdout.isTTY));
+			let wtNote = "";
+			if (wtSettingsPath !== undefined) {
+				const wtRes = clearWindowsTerminalBackground(wtSettingsPath, join(home, "backgrounds"));
+				if (wtRes.ok && wtRes.cleared) wtNote = " and Windows Terminal";
+			}
+			applyTuiSurface(process.env, Boolean(process.stdout.isTTY), resolveTuiSurface(nextApp));
+			return `background wallpaper removed${wtNote}`;
+		};
+
+		const rawArg = text.slice("/bg".length).trim();
+		if (rawArg !== "") {
+			const lower = rawArg.toLowerCase();
+			if (lower === "clear" || lower === "remove" || lower === "off") {
+				return clearWallpaper();
+			}
+			if (isValidTuiBg(rawArg)) return applyChoice(rawArg);
+			const saved = loadBackgroundImageFromPath(home, rawArg, cwd, loadAppearance(home));
+			if (saved.ok) return applyWallpaperResult(saved);
+			const looksLikePath = /[\\/]|^~|\.[a-z0-9]{1,5}$/iu.test(rawArg) || existsSync(rawArg);
+			return looksLikePath
+				? `background wallpaper error: ${saved.error}`
+				: `unknown background "${rawArg}"; pass a .jpg/.jpeg/.png file path, "clear", #rrggbb, or: ${TUI_BG_PRESETS.map((p) => p.id).join(", ")}`;
+		}
 		if (flow === undefined) {
-			const cur = loadAppearance(home).background.tuiBg ?? "theme";
-			return `TUI background: ${cur} (presets: ${TUI_BG_PRESETS.map((p) => p.id).join(", ")}, or #rrggbb)`;
+			const curApp = loadAppearance(home);
+			const curSurface = curApp.background.tuiBg ?? "theme";
+			const imgNote = curApp.background.filename !== undefined ? `wallpaper: ${curApp.background.filename} (${Math.round(curApp.background.opacity * 100)}%, ${curApp.background.fit}), ` : "";
+			return `TUI background: ${imgNote}surface: ${curSurface} (pass a .jpg/.jpeg/.png path, "clear", presets: ${TUI_BG_PRESETS.map((p) => p.id).join(", ")}, or #rrggbb)`;
 		}
 		return settled(
 			flow(async (io, signal) => {
-				const current = loadAppearance(home).background.tuiBg ?? "theme";
+				const BACK_BG = "__back_bg__";
+				const PICK_IMAGE = "__wallpaper_pick__";
+				const STYLE_IMAGE = "__wallpaper_style__";
+				const REMOVE_IMAGE = "__wallpaper_remove__";
+				const CUSTOM_HEX = "custom-hex";
+				const currentApp = loadAppearance(home);
+				const current = currentApp.background.tuiBg ?? "theme";
+				const curFile = currentApp.background.filename;
+				const topOptions = [
+					{
+						id: PICK_IMAGE,
+						label: curFile === undefined ? "Choose wallpaper image (.jpg, .jpeg, .png)" : `Choose wallpaper image (.jpg, .jpeg, .png) [current: ${curFile}]`,
+						keywords: "image picture photo wallpaper jpg jpeg png file",
+					},
+					...(curFile === undefined
+						? []
+						: [
+							{
+								id: STYLE_IMAGE,
+								label: `Adjust wallpaper opacity & fit (${Math.round(currentApp.background.opacity * 100)}%, ${currentApp.background.fit})`,
+								keywords: "opacity blur fit stretch cover contain tile center",
+							},
+							{
+								id: REMOVE_IMAGE,
+								label: `Remove wallpaper image (${curFile})`,
+								keywords: "clear remove delete wallpaper image",
+							},
+						]),
+					...TUI_BG_PRESETS.map((p) => ({ id: p.id, label: `${p.name}${p.hex ? ` (${p.hex})` : ""} — ${p.description}`, keywords: `${p.id} ${p.hex ?? ""}` })),
+					{ id: CUSTOM_HEX, label: "Custom hex color (#rrggbb)", keywords: "hex color custom" },
+				];
 				const picked = await io.choose(
-					`TUI background surface (current: ${current})`,
-					[
-						...TUI_BG_PRESETS.map((p) => ({ id: p.id, label: `${p.name}${p.hex ? ` (${p.hex})` : ""} — ${p.description}`, keywords: `${p.id} ${p.hex ?? ""}` })),
-						{ id: "custom-hex", label: "Custom hex color (#rrggbb)", keywords: "hex color custom" },
-					],
-					TUI_BG_PRESETS.some((p) => p.id === current) ? current : "custom-hex",
+					`TUI background (surface: ${current}${curFile === undefined ? "" : `, wallpaper: ${curFile}`})`,
+					topOptions,
+					curFile === undefined && TUI_BG_PRESETS.some((p) => p.id === current) ? current : PICK_IMAGE,
 				);
-				if (picked !== "custom-hex") return applyChoice(picked);
+				if (picked === REMOVE_IMAGE) return clearWallpaper();
+				if (picked === STYLE_IMAGE) {
+					const opId = await io.choose(
+						"Wallpaper opacity",
+						[
+							{ id: "0.15", label: "15% (subtle)" },
+							{ id: "0.25", label: "25% (soft)" },
+							{ id: "0.35", label: "35% (balanced)" },
+							{ id: "0.5", label: "50% (medium)" },
+							{ id: "0.75", label: "75% (vivid)" },
+							{ id: "1", label: "100% (full)" },
+						],
+						String(currentApp.background.opacity),
+					);
+					const fitId = await io.choose(
+						"Wallpaper fit mode",
+						BACKGROUND_FITS.map((f) => ({ id: f, label: f })),
+						currentApp.background.fit,
+					) as BackgroundFit;
+					const nextOp = Number(opId);
+					const updated = saveAppearance(home, {
+						...currentApp,
+						background: { ...currentApp.background, opacity: Number.isFinite(nextOp) ? nextOp : currentApp.background.opacity, fit: fitId },
+					});
+					if (wtSettingsPath !== undefined && updated.background.ext !== undefined) {
+						const stored = resolveConfinedBackgroundPath(home, updated.background.ext);
+						applyWindowsTerminalBackground(wtSettingsPath, stored, updated.background.opacity, updated.background.fit, wtBackupPath);
+					}
+					return `wallpaper updated: ${updated.background.filename ?? "custom"} (${Math.round(updated.background.opacity * 100)}%, ${updated.background.fit})`;
+				}
+				if (picked === PICK_IMAGE) {
+					const profile = homedir();
+					let chosenPath: string | undefined;
+					for (;;) {
+						const method = await io.choose("Choose wallpaper (.jpg, .jpeg, .png)", [
+							{ id: "dialog", label: "Open system file picker (.jpg, .jpeg, .png)", keywords: "dialog picker browse file window" },
+							{ id: "browse", label: "Browse local folders (cwd, Pictures, Desktop, Downloads)", keywords: "list local pictures desktop downloads" },
+							{ id: "path", label: "Enter image file path (.jpg, .jpeg, .png)", keywords: "type path manual" },
+							{ id: BACK_BG, label: "← Cancel", keywords: "cancel back" },
+						]);
+						if (method === BACK_BG) return "TUI background unchanged";
+						if (method === "dialog") {
+							const dlg = await openNativeImagePicker(signal);
+							if (!dlg.ok) {
+								io.notify("warn", `File picker unavailable (${dlg.reason}). Try browsing local images or entering a path.`);
+								continue;
+							}
+							if (dlg.path === undefined) continue;
+							chosenPath = dlg.path;
+						} else if (method === "browse") {
+							const imgs = scanLocalBackgroundImages([
+								{ dir: cwd, label: "cwd" },
+								{ dir: join(profile, "Pictures"), label: "Pictures" },
+								{ dir: join(profile, "Desktop"), label: "Desktop" },
+								{ dir: join(profile, "Downloads"), label: "Downloads" },
+							]);
+							if (imgs.length === 0) {
+								io.notify("info", "No .jpg, .jpeg, or .png images (<= 8 MB) found in cwd, Pictures, Desktop, or Downloads.");
+								continue;
+							}
+							const pickedFile = await io.choose("Select wallpaper image (.jpg, .jpeg, .png)", [
+								...imgs.map((img) => ({
+									id: img.path,
+									label: `${img.name} (${img.dirLabel}, ${Math.max(1, Math.round(img.size / 1024))} KB)`,
+									keywords: `${img.name} ${img.dirLabel} ${img.path}`,
+								})),
+								{ id: BACK_BG, label: "← Back" },
+							]);
+							if (pickedFile === BACK_BG) continue;
+							chosenPath = pickedFile;
+						} else {
+							const typed = (await io.text("Image file path (.jpg, .jpeg, .png)", signal, "C:\\Pictures\\wallpaper.png")).trim();
+							if (typed === "") continue;
+							chosenPath = typed;
+						}
+						const saved = loadBackgroundImageFromPath(home, chosenPath, cwd, loadAppearance(home), profile);
+						if (!saved.ok) {
+							io.notify("error", saved.error);
+							continue;
+						}
+						const emittedIterm = applyTuiWallpaper(saved.storedPath, process.env, Boolean(process.stdout.isTTY));
+						if (wtSettingsPath !== undefined) {
+							const applyWt = await io.confirm("Apply this wallpaper live to Windows Terminal (creates settings backup first)?", true);
+							if (applyWt) {
+								const wtRes = applyWindowsTerminalBackground(
+									wtSettingsPath,
+									saved.storedPath,
+									saved.appearance.background.opacity,
+									saved.appearance.background.fit,
+									wtBackupPath,
+								);
+								if (wtRes.ok) {
+									const termApp = saveAppearance(home, {
+										...saved.appearance,
+										background: { ...saved.appearance.background, tuiBg: "terminal" },
+									});
+									applyTuiSurface(process.env, Boolean(process.stdout.isTTY), resolveTuiSurface(termApp));
+									return `background wallpaper set to ${saved.appearance.background.filename ?? "custom"} (applied live to Windows Terminal)`;
+								}
+								io.notify("warn", wtRes.error);
+							}
+						}
+						if (emittedIterm) return `background wallpaper set to ${saved.appearance.background.filename ?? "custom"} (applied live to iTerm2)`;
+						return `background wallpaper set to ${saved.appearance.background.filename ?? "custom"} (saved to ${saved.storedPath})`;
+					}
+				}
+				if (picked !== CUSTOM_HEX) return applyChoice(picked);
 				for (;;) {
 					const hex = (await io.text("Hex background color (#rrggbb)", signal, "#121214", current.startsWith("#") ? current : "")).trim();
 					if (/^#[0-9a-f]{6}$/iu.test(hex)) return applyChoice(hex);

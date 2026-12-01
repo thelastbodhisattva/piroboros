@@ -321,4 +321,91 @@ describe("End-to-end guided custom provider & cross-provider search in runSetup 
 			rmSync(root, { recursive: true, force: true });
 		}
 	});
+
+	it("lets users reuse or add models to a custom provider across compactor -> main setup steps", async () => {
+		const root = mkdtempSync(join(tmpdir(), "piro-setup-reuse-custom-"));
+		try {
+			const home = join(root, "home");
+			mkdirSync(home, { recursive: true });
+			const paths = homePaths(home);
+			const store = new FileCredentialStore(paths.auth, paths.authLock);
+			const models = createAppModels(store);
+			const custom = customProviders(models, home);
+
+			// Scenario A: Compactor creates custom provider (model x), Main reuses it via manage-custom-providers -> use-model
+			const ioReuse: SetupIO = {
+				notify: () => undefined,
+				confirm: async () => true,
+				secret: async () => "sk-reuse-secret-key",
+				text: async (msg) => (msg.startsWith("Base URL") ? "https://reuse-gw.example.com/v1" : "model-x"),
+				choose: async (title, opts, def) => {
+					if (title.startsWith("Compactor model")) return "models-json";
+					if (title === "Main model") {
+						assert.ok(opts.some((o) => o.label.includes("[custom, ready]")), "custom provider must be surfaced at top with [custom, ready]");
+						return "manage-custom-providers";
+					}
+					if (title === "Manage custom provider") return "reuse-gw";
+					if (title.startsWith("Custom provider:")) return "use-model";
+					if (title.startsWith("Model for")) return "reuse-gw/model-x";
+					if (title.startsWith("Thinking effort")) return "off";
+					if (opts.some((o) => o.id === "main")) return "main";
+					if (opts.some((o) => o.id === "off")) return "off";
+					return def ?? opts[0]!.id;
+				},
+				openUrl: () => undefined,
+			};
+
+			const reused = await runSetup(
+				{ home, models, store, deviceId: () => "dev-reuse", existing: {}, env: {}, custom, hasProgram: () => true, fffStatus: async () => undefined },
+				ioReuse,
+			);
+			assert.equal(reused.status, "done");
+			if (reused.status === "done") {
+				assert.equal(reused.settings.compactor?.model, "reuse-gw/model-x");
+				assert.equal(reused.settings.main, "reuse-gw/model-x");
+			}
+
+			// Scenario B: Main step selects existing [custom, ready] provider and clicks "+ Add another model to this provider"
+			let secretCalls = 0;
+			let baseUrlCalls = 0;
+			const ioAddModel: SetupIO = {
+				notify: () => undefined,
+				confirm: async () => true,
+				secret: async () => { secretCalls += 1; return ""; },
+				text: async (msg) => {
+					if (msg.startsWith("Base URL")) baseUrlCalls += 1;
+					return "model-y";
+				},
+				choose: async (title, opts, def) => {
+					if (title === "Pick main") {
+						const customEntry = opts.find((o) => o.label.includes("[custom, ready]"));
+						assert.ok(customEntry, "Expected custom provider entry with [custom, ready]");
+						return customEntry.id;
+					}
+					if (title.startsWith("Model for")) {
+						assert.ok(opts.some((o) => o.id === "add-custom-model"), "Expected + Add another model option");
+						return "add-custom-model";
+					}
+					if (title.startsWith("Thinking effort")) return "high";
+					return def ?? opts[0]!.id;
+				},
+				openUrl: () => undefined,
+			};
+
+			const added = await pickModel(
+				{ home, models, store, deviceId: () => "dev-add", existing: {}, env: {}, custom },
+				ioAddModel,
+				"main",
+				"Pick main",
+				undefined,
+				false,
+				new AbortController().signal,
+			);
+			assert.equal(added, "reuse-gw/model-y");
+			assert.equal(secretCalls, 0, "Adding another model to an existing custom provider must reuse stored API key");
+			assert.equal(baseUrlCalls, 0, "Adding another model to an existing custom provider must reuse Base URL");
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
 });

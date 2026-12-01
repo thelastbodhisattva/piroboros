@@ -101,16 +101,60 @@ describe("TUI background changer & appearance integration", () => {
 			const rt = await openRuntime({ home, cwd: proj, persistent: false, storage: new MemoryStorage(), models, noCodemode: true, autostart: false });
 			try {
 				assert.ok(suggest("/bg ").some((s) => s.complete === "/bg obsidian"));
+				assert.ok(suggest("/bg ").some((s) => s.complete === "/bg clear"));
 				assert.ok(suggest("/thinking ").some((s) => s.complete === "/thinking high"));
 				assert.ok(suggest("/help ").some((s) => s.complete === "/help doctor"));
+
+				// Set a .png wallpaper via /bg <path>, verify /bg <preset> preserves wallpaper, and verify /bg clear removes it
+				const validPng = Buffer.from([
+					0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+					0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+					0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+					0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde,
+				]);
+				const wallPath = join(proj, "desk bg.png");
+				writeFileSync(wallPath, validPng);
+				const wallOut = runCommand(rt, `/bg "${wallPath}"`);
+				assert.match(String(wallOut), /desk bg\.png/u);
+				assert.equal(loadAppearance(home).background.ext, ".png");
 
 				const outPreset = runCommand(rt, "/bg midnight");
 				assert.equal(outPreset, "TUI background set to midnight");
 				assert.equal(loadAppearance(home).background.tuiBg, "midnight");
+				assert.equal(loadAppearance(home).background.ext, ".png");
 
 				const outHex = runCommand(rt, "/bg #0A1510");
 				assert.equal(outHex, "TUI background set to #0a1510");
 				assert.equal(loadAppearance(home).background.tuiBg, "#0a1510");
+
+				// Interactive /bg wallpaper picker flow (Choose wallpaper -> Enter path -> Save .jpeg)
+				const validJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
+				const jpegPath = join(proj, "wall.jpeg");
+				writeFileSync(jpegPath, validJpeg);
+				const flowOut = await runCommand(rt, "/bg", undefined, async (fn) =>
+					fn(
+						{
+							notify: () => undefined,
+							confirm: async () => false,
+							secret: async () => "",
+							text: async () => jpegPath,
+							choose: async (title) => {
+								if (title.startsWith("TUI background")) return "__wallpaper_pick__";
+								if (title.startsWith("Choose wallpaper")) return "path";
+								return "__back_bg__";
+							},
+							openUrl: () => undefined,
+						},
+						new AbortController().signal,
+					),
+				);
+				assert.match(String(flowOut), /wall\.jpeg/u);
+				assert.equal(loadAppearance(home).background.ext, ".jpg");
+				assert.equal(loadAppearance(home).background.filename, "wall.jpeg");
+
+				const clearOut = runCommand(rt, "/bg clear");
+				assert.match(String(clearOut), /background wallpaper removed/u);
+				assert.equal(loadAppearance(home).background.ext, undefined);
 
 				const saved = saveAppearance(home, { ...loadAppearance(home), background: { ...loadAppearance(home).background, tuiBg: "terminal" } });
 				assert.equal(saved.background.tuiBg, "terminal");

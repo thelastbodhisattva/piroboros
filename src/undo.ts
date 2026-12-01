@@ -159,13 +159,14 @@ const hashOf = (path: string): string | undefined => {
 };
 
 /** What an undo would do with one record. Nothing stored is trusted: the path is checked again and the copy is hashed again. */
-export function assess(home: string, run: number, record: UndoRecord, allowed: (path: string, cwd: string) => boolean): Verdict {
+export function assess(home: string, run: number, record: UndoRecord, allowed: (path: string, cwd: string) => boolean, extraRoots: readonly string[] = []): Verdict {
 	if (record.notRestorable !== undefined) return { kind: "skip", reason: record.notRestorable };
 	let target: string;
 	try {
 		target = canonicalize(record.path, record.cwd);
 		if (target !== record.path) return { kind: "skip", reason: "the path no longer resolves to the stored one" };
-		if (!isInside(canonicalize(record.cwd), target)) return { kind: "skip", reason: "outside the run's working directory" };
+		const inExtra = extraRoots.some((root) => { try { return isInside(canonicalize(root), target); } catch { return false; } });
+		if (!isInside(canonicalize(record.cwd), target) && !inExtra) return { kind: "skip", reason: "outside the run's working directory" };
 	} catch { return { kind: "skip", reason: "the path could not be evaluated" }; }
 	if (!allowed(target, record.cwd)) return { kind: "skip", reason: "the path is protected" };
 	if (record.existed) {
@@ -188,8 +189,8 @@ export function assess(home: string, run: number, record: UndoRecord, allowed: (
 	return current === record.postHash ? { kind: "delete" } : { kind: "changed" };
 }
 
-export const plan = (home: string, folder: RunFolder, allowed: (path: string, cwd: string) => boolean): Entry[] =>
-	folder.records.map((record) => ({ record, verdict: assess(home, folder.run, record, allowed) }));
+export const plan = (home: string, folder: RunFolder, allowed: (path: string, cwd: string) => boolean, extraRoots: readonly string[] = []): Entry[] =>
+	folder.records.map((record) => ({ record, verdict: assess(home, folder.run, record, allowed, extraRoots) }));
 
 const list = (title: string, paths: readonly string[]): string[] => (paths.length === 0 ? [] : [`${title} (${paths.length}):`, ...paths.map((path) => `  ${path}`)]);
 const bashLine = (bash: number): string => (bash === 0 ? "Vesperia ran no shell commands." : `Vesperia ran ${bash} shell command${bash === 1 ? "" : "s"}; changes made through bash are not covered.`);

@@ -394,6 +394,7 @@ export class Conclave {
 	/** The watch of the member that is running in this process, for the pane's turn count. Display only. */
 	current: { conv: number; watch: MemberWatch } | undefined;
 	private described: { taskId: string | null; value: Record<string, string> } | undefined;
+	private childAttemptSeq = 0;
 	private readonly taskHandles = new Map<number, { handle: SpawnHandle; startedRoot: boolean; hasWorkspace: boolean; stopUsage: () => void }>();
 
 	constructor(deps: ConclaveDeps) {
@@ -450,7 +451,7 @@ export class Conclave {
 			: false;
 		const isWriter = opts.name === "vesperia";
 		const leaseBranch = isWriter ? canonicalizeBranchKey(opts.workspaceFolder ?? opts.cwd, opts.cwd) : undefined;
-		const agentId = `conclave:${opts.taskId}:${opts.seat}:${opts.conv}`;
+		const agentId = `conclave:${opts.taskId}:${opts.seat}:${opts.conv}:${++this.childAttemptSeq}`;
 		const spawned = this.agentTree.spawn({
 			id: agentId,
 			displayName: opts.label,
@@ -477,9 +478,14 @@ export class Conclave {
 		const stopUsage = this.h.subscribeCommits((publication) => {
 			for (const change of publication.changes) {
 				if (change.type === "entry" && (change.value.conversationId as number) === opts.conv && change.value.kind === "pi.assistant") {
-					const rawTotal = (change.value.model as Array<{ usage?: { totalTokens?: unknown } }> | undefined)?.[0]?.usage?.totalTokens;
-					const tokens = typeof rawTotal === "number" && Number.isFinite(rawTotal) && rawTotal >= 0 ? Math.floor(rawTotal) : 0;
-					spawned.handle.recordUsage(1, tokens);
+					const usage = (change.value.model as Array<{ usage?: { totalTokens?: unknown; cacheRead?: unknown; input?: unknown; output?: unknown } }> | undefined)?.[0]?.usage;
+					const rawTotal = typeof usage?.totalTokens === "number" && Number.isFinite(usage.totalTokens) && usage.totalTokens >= 0 ? usage.totalTokens : undefined;
+					const cacheRead = typeof usage?.cacheRead === "number" && Number.isFinite(usage.cacheRead) && usage.cacheRead >= 0 ? usage.cacheRead : 0;
+					const rawIO =
+						(typeof usage?.input === "number" && Number.isFinite(usage.input) && usage.input >= 0 ? usage.input : 0) +
+						(typeof usage?.output === "number" && Number.isFinite(usage.output) && usage.output >= 0 ? usage.output : 0);
+					const billable = rawTotal !== undefined ? Math.max(0, rawTotal - cacheRead) : rawIO;
+					spawned.handle.recordUsage(1, Math.floor(billable));
 				}
 			}
 		});
@@ -1384,7 +1390,11 @@ function makeTask(conclave: Conclave) {
 					cwd: input.cwd,
 					...(wsFolder === undefined ? {} : { workspaceFolder: wsFolder }),
 				});
+				let treeAbortReason: string | undefined;
 				const onTreeAbort = () => {
+					if (typeof treeHandle.signal.reason === "string" && treeHandle.signal.reason.trim() !== "") {
+						treeAbortReason = treeHandle.signal.reason;
+					}
 					void handle.abort(context).catch(() => {});
 				};
 				if (treeHandle.signal.aborted) onTreeAbort();
@@ -1413,7 +1423,12 @@ function makeTask(conclave: Conclave) {
 						if (conclave.current?.watch === watch) conclave.current = undefined;
 					}
 					runtime.signal.throwIfAborted();
-					if (record === "aborted") throw new Error("aborted");
+					if (record === "aborted") {
+						await Promise.race([
+							submission.wait(context).catch(() => undefined),
+							new Promise<void>((r) => setTimeout(r, 150)),
+						]);
+					}
 
 					// What the member said last, and whether the run ended well.
 					const recent = await recentEntries(child, 12);
@@ -1423,8 +1438,9 @@ function makeTask(conclave: Conclave) {
 					let failure: { reason: string; detail?: string } | undefined;
 					if (watch.reason !== undefined) failure = { reason: watch.reason, detail: watch.reason === "turn limit" ? `${label} reached ${limits.maxTurns} turns` : `${label} produced no output for ${limits.idleTimeoutMs} ms` };
 					else if (recent.some((entry) => isStuckStop(entry))) failure = { reason: "stuck", detail: `${label} repeated a failing call` };
+					else if (record === "aborted") failure = { reason: "aborted", detail: treeAbortReason ? `${label} was stopped (${treeAbortReason})` : `${label} was aborted before finishing` };
 					else if (record.status !== "done") failure = { reason: "no report", detail: failureText(record) };
-					else if (stop === "error" || stop === "aborted") failure = { reason: "no report", detail: errorOf(last) };
+					else if (stop === "error" || stop === "aborted") failure = { reason: "no report", detail: errorOf(last) ?? (stop === "aborted" ? "the model request was aborted" : "the model returned an error") };
 					else if (text.trim() === "") failure = { reason: "no report" };
 
 					// Vesperia in a Workspace: merge or hold by the replay table, then show her report with the Workspace folder named as the project.

@@ -1,23 +1,28 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	applyWindowsTerminalBackground,
+	clearWindowsTerminalBackground,
 	DEFAULT_APPEARANCE,
 	deleteBackgroundImage,
 	getTheme,
 	isValidThemeId,
 	loadAppearance,
+	loadBackgroundImageFromPath,
 	normalizeAppearance,
 	readBackgroundImage,
 	resolveConfinedBackgroundPath,
 	saveAppearance,
 	saveBackgroundImage,
+	scanLocalBackgroundImages,
 	THEMES,
 	validateImageUpload,
 } from "./appearance.ts";
 import { suggest, unknownCommand } from "./commands.ts";
+import { itermBackgroundImageSequence } from "./theme.ts";
 
 // Minimal valid 1x1 PNG (magic header + IHDR/IDAT/IEND) and minimal JPEG SOI/EOI bytes
 const VALID_PNG = Buffer.from(
@@ -186,5 +191,82 @@ test("F-25.5: failed saveBackgroundImage swap keeps previous background file int
 		assert.deepEqual(leftover, [], "Failed swap must leave zero .tmp files");
 	} finally {
 		rmSync(tempHome, { recursive: true, force: true });
+	}
+});
+
+test("wallpaper path loading, local folder scanning, iTerm2 OSC, and Windows Terminal sync", () => {
+	const root = mkdtempSync(join(tmpdir(), "piro-bg-wallpaper-"));
+	try {
+		const home = join(root, "home");
+		const pics = join(root, "Pictures");
+		const nested = join(pics, "Wallpapers");
+		const hiddenDir = join(pics, ".git");
+		mkdirSync(home, { recursive: true });
+		mkdirSync(nested, { recursive: true });
+		mkdirSync(hiddenDir, { recursive: true });
+
+		const spacedPng = join(nested, "my studio bg.png");
+		const goodJpeg = join(pics, "sunset.jpeg");
+		const hiddenPng = join(hiddenDir, "ignored.png");
+		const gifFile = join(pics, "anim.gif");
+		writeFileSync(spacedPng, VALID_PNG);
+		writeFileSync(goodJpeg, VALID_JPEG);
+		writeFileSync(hiddenPng, VALID_PNG);
+		writeFileSync(gifFile, Buffer.from("GIF89a"));
+
+		// Quoted path with spaces loads and persists safely
+		const loadedPng = loadBackgroundImageFromPath(home, `"${spacedPng}"`, root, loadAppearance(home));
+		assert.equal(loadedPng.ok, true);
+		if (loadedPng.ok) {
+			assert.equal(loadedPng.appearance.background.ext, ".png");
+			assert.equal(loadedPng.appearance.background.filename, "my studio bg.png");
+			assert.equal(loadedPng.storedPath, resolveConfinedBackgroundPath(home, ".png"));
+		}
+
+		// Unsupported extension or bad magic fails cleanly
+		const badGif = loadBackgroundImageFromPath(home, gifFile, root, loadAppearance(home));
+		assert.equal(badGif.ok, false);
+		const missing = loadBackgroundImageFromPath(home, join(pics, "nope.jpg"), root, loadAppearance(home));
+		assert.equal(missing.ok, false);
+
+		// Local scanner finds .png and .jpeg while ignoring dot-directories and .gif
+		const scanned = scanLocalBackgroundImages([{ dir: pics, label: "Pictures" }]);
+		const names = scanned.map((s) => s.name);
+		assert.equal(names.includes("my studio bg.png"), true);
+		assert.equal(names.includes("sunset.jpeg"), true);
+		assert.equal(names.includes("ignored.png"), false);
+		assert.equal(names.includes("anim.gif"), false);
+
+		// iTerm2 escape sequence generation & tmux wrapping
+		assert.equal(itermBackgroundImageSequence("/tmp/a.png", {}), undefined);
+		const itermSeq = itermBackgroundImageSequence("/tmp/a.png", { TERM_PROGRAM: "iTerm.app" });
+		assert.match(itermSeq ?? "", /1337;SetBackgroundImageFile=/u);
+		const itermTmux = itermBackgroundImageSequence(undefined, { TERM_PROGRAM: "iTerm.app", TMUX: "/tmp/tmux-1" });
+		assert.match(itermTmux ?? "", /^\u{1B}Ptmux;/u);
+
+		// Windows Terminal backup, update, JSONC safety refusal, and cleanup
+		const wtJson = join(root, "wt-settings.json");
+		const wtBackup = join(home, "wt-backup.json");
+		writeFileSync(wtJson, JSON.stringify({ profiles: { defaults: { fontSize: 12 } } }, null, 2));
+		const applied = applyWindowsTerminalBackground(wtJson, resolveConfinedBackgroundPath(home, ".png"), 0.35, "cover", wtBackup);
+		assert.equal(applied.ok, true);
+		assert.equal(JSON.parse(readFileSync(wtBackup, "utf8")).profiles.defaults.backgroundImage, undefined);
+		const updatedWt = JSON.parse(readFileSync(wtJson, "utf8"));
+		assert.equal(updatedWt.profiles.defaults.backgroundImageOpacity, 0.35);
+		assert.equal(updatedWt.profiles.defaults.backgroundImageStretchMode, "uniformToFill");
+
+		const clearedWt = clearWindowsTerminalBackground(wtJson, join(home, "backgrounds"));
+		assert.deepEqual(clearedWt, { ok: true, cleared: true });
+		assert.equal(JSON.parse(readFileSync(wtJson, "utf8")).profiles.defaults.backgroundImage, undefined);
+
+		// JSONC with comments refuses safely without mutating the file
+		const wtJsonc = join(root, "wt-jsonc.json");
+		const rawJsonc = "// user comment\n{\n  \"profiles\": {}\n}\n";
+		writeFileSync(wtJsonc, rawJsonc);
+		const jsoncRes = applyWindowsTerminalBackground(wtJsonc, resolveConfinedBackgroundPath(home, ".png"), 0.5, "contain");
+		assert.equal(jsoncRes.ok, false);
+		assert.equal(readFileSync(wtJsonc, "utf8"), rawJsonc);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
 	}
 });

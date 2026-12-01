@@ -202,6 +202,34 @@ export function applyTuiSurface(
 }
 
 /**
+ * Build an iTerm2 `OSC 1337;SetBackgroundImageFile` escape sequence (wrapped for tmux if active).
+ * Only emitted when running inside iTerm2; terminals like Windows Terminal ignore this sequence.
+ */
+export function itermBackgroundImageSequence(imagePath: string | undefined, env: NodeJS.ProcessEnv = process.env): string | undefined {
+	if (env.TERM_PROGRAM !== "iTerm.app") return undefined;
+	const encoded = imagePath === undefined ? "" : Buffer.from(imagePath, "utf8").toString("base64");
+	return wrapOsc(`1337;SetBackgroundImageFile=${encoded}`, env);
+}
+
+/** Emit a terminal background wallpaper update when running inside a supported terminal (iTerm2). */
+export function applyTuiWallpaper(
+	imagePath: string | undefined,
+	env: NodeJS.ProcessEnv = process.env,
+	tty = Boolean(process.stdout.isTTY),
+	write: (text: string) => void = (text) => writeSync(1, text),
+): boolean {
+	if (!tty) return false;
+	const seq = itermBackgroundImageSequence(imagePath, env);
+	if (seq === undefined) return false;
+	try {
+		write(seq);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
  * The terminal default colors as OSC 10 (foreground) and OSC 11 (background), and the sequences that reset them.
  * Undefined when there is no terminal, or colors are off: the same rule as bin/piroboros.mjs (NO_COLOR with FORCE_COLOR unset,
  * or FORCE_COLOR 0 or false, which chalk reads as level 0).

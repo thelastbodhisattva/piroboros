@@ -213,7 +213,17 @@ export async function openRuntime(options: RuntimeOptions): Promise<Runtime> {
 	const allowWarned = new Set<string>();
 	const guardConfig = (): GuardConfig => {
 		const d = withDefaults(settings);
-		return { home: options.home, profile: options.profile ?? profileDir(), deny: d.guardDeny, allow: d.guardAllow, warn: (message) => { if (!allowWarned.has(message)) { allowWarned.add(message); options.onStatus?.({ kind: "notice", message }); } }, shellTimeoutMs: d.shellTimeoutMs, shellEnvAllow: d.shellEnvAllow };
+		return {
+			home: options.home,
+			profile: options.profile ?? profileDir(),
+			deny: d.guardDeny,
+			allow: d.guardAllow,
+			extraRoots: d.guardExtraRoots,
+			childReadScope: d.conclave.readScope,
+			warn: (message) => { if (!allowWarned.has(message)) { allowWarned.add(message); options.onStatus?.({ kind: "notice", message }); } },
+			shellTimeoutMs: d.shellTimeoutMs,
+			shellEnvAllow: d.shellEnvAllow,
+		};
 	};
 	const notice = (message: string): void => options.onStatus?.({ kind: "notice", message });
 	const workspaces = new Workspaces({
@@ -223,6 +233,7 @@ export async function openRuntime(options: RuntimeOptions): Promise<Runtime> {
 	const layers = new LayerStore({ cas: workspaces.cas, guard: guardConfig, workspaces });
 	const agentTree = new AgentTreeController({
 		traceFile: options.persistent === false ? undefined : join(options.home, "agent-traces.json"),
+		budgets: { maxStepsPerTurn: 512, maxTokensPerTurn: 4_000_000, maxSpawnsPerTurn: 16 },
 	});
 	const prefixGate = new SingleFlightPrefixGate({ name: "conclave.prefixWarmGate" });
 	const unbindZoom = bindZoomAgentTree(agentTree);
@@ -295,8 +306,8 @@ export async function openRuntime(options: RuntimeOptions): Promise<Runtime> {
 		stopRun = (id: number, message: string): void => {
 			if (id === (ROOT as number)) {
 				stopReason = message;
-				// NoOrphanSubagents: root abort deterministically cancels all active subagents & releases write leases.
-				agentTree.abortRoot(message);
+				// NoOrphanSubagents: interactive root abort cancels interactive subagents & preserves durable Conclave seats.
+				agentTree.abortInteractiveRoot(message);
 			}
 			void harness!.conversation(id as never, ctx).then((conversation) => conversation?.abort(ctx)).catch((error: unknown) => { if (id === (ROOT as number)) stopReason = undefined; report(reportMessage(error)); });
 		};

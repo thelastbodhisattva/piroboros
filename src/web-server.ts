@@ -1621,7 +1621,7 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 					}
 					if (body.action === "abort") {
 						coordinator.markDirty("durable", true);
-						rt.agentTree.abortRoot("user aborted");
+						rt.agentTree.abortInteractiveRoot("user aborted");
 						void rt.root.abort(ctx).catch(failure);
 						coordinator.markDirty("meta", true);
 					} else if (body.action === "cycle-thinking-steps") {
@@ -1684,9 +1684,10 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 							invalidateSuggestCaches();
 							coordinator.markDirty("durable", true);
 						}
+						const updatesAppearance = text === "/bg" || text.startsWith("/theme ") || text.startsWith("/bg ");
 						if (text === "/theme") {
 							openAppearance = true;
-						} else if (text.startsWith("/theme ") || text.startsWith("/bg ")) {
+						} else if (updatesAppearance) {
 							appearance = loadAppearance(activeHome);
 							coordinator.markDirty("meta", true);
 						}
@@ -1697,10 +1698,15 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 							if (unknownCommand(text, skillsState.skills, declined) !== undefined) {
 								restore = text;
 							}
-						} else if (invalidatesCatalog) {
+						} else if (invalidatesCatalog || updatesAppearance) {
 							void reply.then(addNote, failure).finally(() => {
-								invalidateSuggestCaches();
-								coordinator.markDirty("durable", true);
+								if (invalidatesCatalog) {
+									invalidateSuggestCaches();
+									coordinator.markDirty("durable", true);
+								} else if (updatesAppearance) {
+									appearance = loadAppearance(activeHome);
+									coordinator.markDirty("meta", true);
+								}
 							});
 						} else {
 							void reply.then(addNote, failure);

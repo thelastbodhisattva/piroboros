@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, parse } from "node:path";
 import test from "node:test";
 import { BACKGROUND_CONTEXT, ctx, ROOT, withCancel, type Context } from "./durable.ts";
 import { createGuard, type GuardConfig } from "./guard.ts";
@@ -149,6 +149,89 @@ test("F-03 + writerDenied: guard blocks report-only codemode, dangling-junction 
 			() => beforeChild({ name: "write", arguments: { path: "inside.txt", content: "hi" } }, abortApi, cancelledCtx),
 			/abort/i,
 		);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("guard childReadScope and extraRoots add safe cross-directory flexibility without weakening denyRoots or Workspaces", async () => {
+	const root = mkdtempSync(join(tmpdir(), "piro-guard-scope-"));
+	try {
+		const home = join(root, "home");
+		const denyDir = join(root, "secrets-deny");
+		const repoRoot = join(root, "monorepo");
+		const pkgApp = join(repoRoot, "packages", "app");
+		const pkgShared = join(repoRoot, "packages", "shared");
+		const outsideAllowed = join(root, "shared-docs");
+		const outsideOther = join(root, "other-repo");
+		mkdirSync(home, { recursive: true });
+		mkdirSync(denyDir, { recursive: true });
+		mkdirSync(join(repoRoot, ".git"), { recursive: true });
+		mkdirSync(pkgApp, { recursive: true });
+		mkdirSync(pkgShared, { recursive: true });
+		mkdirSync(outsideAllowed, { recursive: true });
+		mkdirSync(outsideOther, { recursive: true });
+
+		writeFileSync(join(pkgShared, "lib.ts"), "export const x = 1;\n");
+		writeFileSync(join(pkgShared, ".env"), "SECRET=1\n");
+		writeFileSync(join(outsideAllowed, "notes.md"), "# notes\n");
+		writeFileSync(join(outsideOther, "info.txt"), "external info\n");
+		writeFileSync(join(outsideOther, ".env"), "EXT_SECRET=1\n");
+		writeFileSync(join(denyDir, "creds.txt"), "blocked\n");
+
+		const childApi = {
+			conversationId: 9,
+			snapshot: async () => ({ cwd: pkgApp }),
+		};
+
+		// 1. Default / "project" scope: allows sibling package read inside enclosing git repo, blocks unrelated external reads & writes
+		let currentConfig: GuardConfig = {
+			...makeConfig(home, [denyDir]),
+			childReadScope: "project",
+			extraRoots: [outsideAllowed, home, parse(root).root],
+		};
+		const guardInPlace = createGuard({
+			config: () => currentConfig,
+			pipeline: async () => ({ vesperia: 9 }),
+		});
+		const hookInPlace = getBeforeTool(guardInPlace);
+
+		assert.equal(await hookInPlace({ name: "read", arguments: { path: join(pkgShared, "lib.ts") } }, childApi, ctx), undefined);
+		assert.equal(await hookInPlace({ name: "read", arguments: { path: join(outsideAllowed, "notes.md") } }, childApi, ctx), undefined);
+
+		const extBlocked = await hookInPlace({ name: "read", arguments: { path: join(outsideOther, "info.txt") } }, childApi, ctx);
+		assert.match(extBlocked?.block ?? "", /working directory/i);
+
+		const envBlocked = await hookInPlace({ name: "read", arguments: { path: join(pkgShared, ".env") } }, childApi, ctx);
+		assert.match(envBlocked?.block ?? "", /\.env/i);
+
+		const sharedWriteBlocked = await hookInPlace({ name: "write", arguments: { path: join(pkgShared, "new.ts"), content: "x" } }, childApi, ctx);
+		assert.match(sharedWriteBlocked?.block ?? "", /working directory/i);
+
+		// In-place child CAN write into explicitly authorized extraRoots (outsideAllowed), while unsafe extraRoots (home, fs root) stay ignored
+		assert.equal(await hookInPlace({ name: "write", arguments: { path: join(outsideAllowed, "out.md"), content: "ok" } }, childApi, ctx), undefined);
+		const homeWriteBlocked = await hookInPlace({ name: "write", arguments: { path: join(home, "pwn.txt"), content: "no" } }, childApi, ctx);
+		assert.match(homeWriteBlocked?.block ?? "", /protected|working directory/i);
+
+		// 2. "anywhere" read scope lets child read outsideOther, while STILL blocking .env, denyRoots, and out-of-scope writes
+		currentConfig = { ...currentConfig, childReadScope: "anywhere" };
+		assert.equal(await hookInPlace({ name: "read", arguments: { path: join(outsideOther, "info.txt") } }, childApi, ctx), undefined);
+		const extEnvBlocked = await hookInPlace({ name: "read", arguments: { path: join(outsideOther, ".env") } }, childApi, ctx);
+		assert.match(extEnvBlocked?.block ?? "", /\.env/i);
+		const denyBlocked = await hookInPlace({ name: "read", arguments: { path: join(denyDir, "creds.txt") } }, childApi, ctx);
+		assert.match(denyBlocked?.block ?? "", /protected/i);
+		const extWriteStillBlocked = await hookInPlace({ name: "write", arguments: { path: join(outsideOther, "bad.txt"), content: "no" } }, childApi, ctx);
+		assert.match(extWriteStillBlocked?.block ?? "", /working directory/i);
+
+		// 3. Isolated Workspace child NEVER writes to extraRoots outside the Workspace folder
+		const guardWs = createGuard({
+			config: () => currentConfig,
+			pipeline: async () => ({ vesperia: 9 }),
+			workspace: { has: () => true, after: async () => {}, ceiling: () => undefined },
+		});
+		const hookWs = getBeforeTool(guardWs);
+		const wsExtraWrite = await hookWs({ name: "write", arguments: { path: join(outsideAllowed, "leak.md"), content: "no" } }, childApi, ctx);
+		assert.match(wsExtraWrite?.block ?? "", /working directory/i);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

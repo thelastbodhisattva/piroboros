@@ -167,6 +167,8 @@ export function getDeviceId(home: string): string {
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export const THINKING_STEP_MODES = ["collapsed", "summary", "expanded"] as const;
 export const CONCLAVE_MEMBERS = ["samaela", "nytheria", "elaria", "raskreia", "avaritia", "vaelia", "astrelia", "vesperia"] as const;
+export const CONCLAVE_READ_SCOPES = ["cwd", "project", "anywhere"] as const;
+export type ConclaveReadScope = (typeof CONCLAVE_READ_SCOPES)[number];
 
 export interface Settings {
 	main?: string;
@@ -179,14 +181,16 @@ export interface Settings {
 		maxTurns?: number;
 		idleTimeoutMs?: number;
 		reportMaxChars?: number;
+		/** How broadly Conclave children may read files outside their cwd (protected roots and secrets stay denied). */
+		readScope?: ConclaveReadScope;
 		members?: Record<string, { model?: string; thinking?: string; maxTurns?: number; idleTimeoutMs?: number }>;
 	};
 	gateTimeoutMs?: number;
 	cacheRetention?: "short" | "long";
 	shellEnvAllow?: string[];
 	shellTimeoutMs?: number;
-	/** deny: more protected roots. allow: project folders opened inside a deny root (P27f). */
-	guard?: { deny?: string[]; allow?: string[] };
+	/** deny: more protected roots. allow: project folders opened inside a deny root (P27f). extraRoots: additional authorized directories for Conclave children. */
+	guard?: { deny?: string[]; allow?: string[]; extraRoots?: string[] };
 	/** Vesperia's Workspaces (P27d1). `enabled: false` runs her in place as 0.2.0 did; `nested` decides a project that is a repository subfolder, a worktree or a submodule. Both apply at the next /conclave approve. */
 	workspace?: { enabled?: boolean; nested?: "ask" | "copy" | "inplace"; confine?: "auto" | "none" | "docker"; network?: boolean; wsl?: { distro?: string }; docker?: { image?: string } };
 	tui?: { thinkingSteps?: string };
@@ -204,7 +208,7 @@ export const SETTINGS_DEFAULTS = {
 	thinking: "medium",
 	compactor: { enabled: true, thinking: "off", maxConcurrent: 8, allowThirdParty: false },
 	learning: { thinking: "low", everyTurns: 10, allowThirdParty: false },
-	conclave: { maxTurns: 64, idleTimeoutMs: 600_000, reportMaxChars: 4_000 },
+	conclave: { maxTurns: 64, idleTimeoutMs: 600_000, reportMaxChars: 4_000, readScope: "project" },
 	gateTimeoutMs: 120_000,
 	cacheRetention: "short",
 	shellEnvAllow: [] as string[],
@@ -297,11 +301,14 @@ export function validateSettings(value: unknown): Settings {
 		check.int(l.everyTurns, "learning.everyTurns", 3, 100);
 		check.bool(l.allowThirdParty, "learning.allowThirdParty");
 	});
-	section(value, "conclave", ["defaultModel", "maxTurns", "idleTimeoutMs", "reportMaxChars", "members"], "", (c) => {
+	section(value, "conclave", ["defaultModel", "maxTurns", "idleTimeoutMs", "reportMaxChars", "readScope", "members"], "", (c) => {
 		check.ref(c.defaultModel, "conclave.defaultModel");
 		check.int(c.maxTurns, "conclave.maxTurns", 1);
 		check.int(c.idleTimeoutMs, "conclave.idleTimeoutMs", 1_000);
 		check.int(c.reportMaxChars, "conclave.reportMaxChars", 1_000);
+		if (c.readScope !== undefined && !(CONCLAVE_READ_SCOPES as readonly unknown[]).includes(c.readScope)) {
+			issues.push(`conclave.readScope: must be one of ${CONCLAVE_READ_SCOPES.join(", ")}`);
+		}
 		section(c, "members", [], "conclave", (members) => {
 			for (const [name, member] of Object.entries(members)) {
 				const path = `conclave.members.${name}`;
@@ -321,12 +328,13 @@ export function validateSettings(value: unknown): Settings {
 	check.int(value.shellTimeoutMs, "shellTimeoutMs", 1_000);
 	if (value.planning !== undefined && typeof value.planning !== "boolean") issues.push("planning: must be true or false");
 	if (value.telemetry !== undefined && typeof value.telemetry !== "boolean") issues.push("telemetry: must be true or false");
-	section(value, "guard", ["deny", "allow"], "", (g) => {
+	section(value, "guard", ["deny", "allow", "extraRoots"], "", (g) => {
 		if (g.deny !== undefined && !(Array.isArray(g.deny) && g.deny.every((item) => typeof item === "string" && isAbsolute(item)))) issues.push("guard.deny: must be an array of absolute paths");
-		// Structural only: the profile-dependent rules (allowEntryProblem) run on save and at use, so a settings.json moved between machines still loads.
-		const { allow, deny } = g;
+		// Structural only: the profile-dependent rules (allowEntryProblem / extraRootProblem) run on save and at use, so a settings.json moved between machines still loads.
+		const { allow, deny, extraRoots } = g;
 		if (allow !== undefined && !(Array.isArray(allow) && allow.every((item) => typeof item === "string" && isAbsolute(item)))) issues.push("guard.allow: must be an array of absolute paths");
 		else if (Array.isArray(allow) && Array.isArray(deny) && allow.some((item: string) => deny.some((root) => typeof root === "string" && isAbsolute(root) && samePath(resolve(root), resolve(item))))) issues.push("guard.allow: an entry equals a guard.deny entry");
+		if (extraRoots !== undefined && !(Array.isArray(extraRoots) && extraRoots.every((item) => typeof item === "string" && isAbsolute(item)))) issues.push("guard.extraRoots: must be an array of absolute paths");
 	});
 	section(value, "workspace", ["enabled", "nested", "confine", "network", "wsl", "docker"], "", (w) => {
 		check.bool(w.enabled, "workspace.enabled");
@@ -380,6 +388,7 @@ export function withDefaults(settings: Settings) {
 		shellTimeoutMs: settings.shellTimeoutMs ?? SETTINGS_DEFAULTS.shellTimeoutMs,
 		guardDeny: settings.guard?.deny ?? [],
 		guardAllow: settings.guard?.allow ?? [],
+		guardExtraRoots: settings.guard?.extraRoots ?? [],
 		workspace: { ...SETTINGS_DEFAULTS.workspace, ...settings.workspace },
 		planning: settings.planning ?? true,
 		telemetry: settings.telemetry ?? SETTINGS_DEFAULTS.telemetry,
@@ -468,14 +477,47 @@ export function allowEntryProblem(entry: string, deny: readonly string[], profil
 	return deny.some((root) => isInside(resolve(root), at)) ? undefined : "must be at or inside the pi extensions folder, or strictly inside a guard.deny root";
 }
 
-/** `settings` unchanged, or a SettingsError naming each guard.allow entry that is new in it (against `before`) and fails allowEntryProblem. Old entries stay so any other key can still be saved. */
+/**
+ * Why `entry` may not be a `guard.extraRoots` entry, or undefined. Rejects filesystem roots, the profile
+ * directory itself, protected credential roots (`home`, ~/.ssh, ~/.claude, ~/.pi), and unlifted `guard.deny` roots.
+ */
+export function extraRootProblem(
+	entry: string,
+	deny: readonly string[],
+	allow: readonly string[],
+	profile: string,
+	home: string,
+): string | undefined {
+	if (!isAbsolute(entry)) return "must be an absolute path";
+	const at = resolve(entry);
+	if (parse(at).root === at) return "must not be a filesystem root";
+	if (samePath(at, resolve(profile))) return "must not be the profile directory itself";
+	const protectedRoots = [home, join(profile, ".ssh"), join(profile, ".claude"), join(profile, ".pi"), piAgentDir(profile)];
+	if (protectedRoots.some((root) => isInside(resolve(root), at))) {
+		return "must not be inside the piroboros data directory, ~/.ssh, ~/.claude, or ~/.pi";
+	}
+	const inDeny = deny.find((root) => isInside(resolve(root), at));
+	if (inDeny !== undefined) {
+		const lifted = allow.some((a) => isAbsolute(a) && isInside(resolve(a), at) && isInside(resolve(inDeny), resolve(a)) && !samePath(resolve(inDeny), resolve(a)));
+		if (!lifted) return "is inside a guard.deny root; add it to guard.allow first";
+	}
+	return undefined;
+}
+
+/** `settings` unchanged, or a SettingsError naming each new guard.allow or guard.extraRoots entry that fails validation. Old entries stay so any other key can still be saved. */
 function checkAllow(settings: Settings, before: Settings | undefined, profile: string, home: string): Settings {
 	const old = before?.guard?.allow ?? [];
 	const issues = (settings.guard?.allow ?? []).filter((entry) => !old.includes(entry)).flatMap((entry) => {
 		const problem = allowEntryProblem(entry, settings.guard?.deny ?? [], profile, home);
 		return problem === undefined ? [] : [`guard.allow: ${entry} ${problem}`];
 	});
-	if (issues.length > 0) throw new SettingsError(issues);
+	const oldExtra = before?.guard?.extraRoots ?? [];
+	const extraIssues = (settings.guard?.extraRoots ?? []).filter((entry) => !oldExtra.includes(entry)).flatMap((entry) => {
+		const problem = extraRootProblem(entry, settings.guard?.deny ?? [], settings.guard?.allow ?? [], profile, home);
+		return problem === undefined ? [] : [`guard.extraRoots: ${entry} ${problem}`];
+	});
+	const allIssues = [...issues, ...extraIssues];
+	if (allIssues.length > 0) throw new SettingsError(allIssues);
 	return settings;
 }
 
@@ -545,7 +587,7 @@ const sha = (text: string): string => createHash("sha256").update(text).digest("
 
 const SECURITY_KEY_PATHS = [
 	"main", "compactor.model", "compactor.allowThirdParty", "learning.model", "learning.allowThirdParty",
-	"conclave.defaultModel", "shellEnvAllow", "shellTimeoutMs", "guard.deny", "guard.allow",
+	"conclave.defaultModel", "conclave.readScope", "shellEnvAllow", "shellTimeoutMs", "guard.deny", "guard.allow", "guard.extraRoots",
 	"workspace.enabled", "workspace.nested", "workspace.confine", "workspace.network", "workspace.wsl.distro", "workspace.docker.image",
 	"web.enabled", "web.maxFetches", "web.maxSearches", "web.search.provider", "web.allowHosts", "web.queryHosts",
 	"codemode.enabled", "codemode.timeoutMs", "codemode.memoryLimitMb", "codemode.maxToolCalls",
@@ -649,6 +691,7 @@ export const SETTING_FIELDS: readonly SettingField[] = [
 	field("conclave.maxTurns", "int", "run", { min: 1 }),
 	field("conclave.idleTimeoutMs", "int", "run", { min: 1_000 }),
 	field("conclave.reportMaxChars", "int", "run", { min: 1_000 }),
+	field("conclave.readScope", "enum", "now", { values: CONCLAVE_READ_SCOPES }),
 	...CONCLAVE_MEMBERS.flatMap((name) => [
 		field(`conclave.members.${name}.model`, "ref", "run", { role: "main" }),
 		field(`conclave.members.${name}.thinking`, "enum", "run", { values: THINKING_LEVELS }),
@@ -661,6 +704,7 @@ export const SETTING_FIELDS: readonly SettingField[] = [
 	field("shellTimeoutMs", "int", "now", { min: 1_000 }),
 	field("guard.deny", "list", "now", { entry: "path" }),
 	field("guard.allow", "list", "now", { entry: "path" }),
+	field("guard.extraRoots", "list", "now", { entry: "path" }),
 	field("workspace.enabled", "bool", "run"),
 	field("workspace.nested", "enum", "run", { values: ["ask", "copy", "inplace"] }),
 	field("workspace.confine", "enum", "run", { values: ["auto", "none", "docker"] }),

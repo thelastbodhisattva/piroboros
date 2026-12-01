@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { closeSync, fstatSync, openSync, readSync, statSync, type Stats } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readSync, statSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
-import { join, relative, resolve } from "node:path";
-import { allowEntryProblem, piAgentDir } from "./config.ts";
+import { dirname, join, parse, relative, resolve } from "node:path";
+import { allowEntryProblem, extraRootProblem, piAgentDir, type ConclaveReadScope } from "./config.ts";
 import {
 	AgentDoc, createEditTool, createReadTool, createWriteTool, createBashTool, ctx, defineExtension, hook, isTaskLive, ROOT, ToolTask, wrapTool,
 	type BashPrepare, type Context, type Extension, type HarnessType, type HookApi, type ToolRegistration,
@@ -44,6 +44,10 @@ export interface GuardConfig {
 	deny: readonly string[];
 	/** settings.guard.allow. */
 	allow: readonly string[];
+	/** Additional authorized directories Conclave members may access safely outside cwd. */
+	extraRoots?: readonly string[];
+	/** How broadly Conclave children may read outside cwd ("project" default, "cwd", or "anywhere"). */
+	childReadScope?: ConclaveReadScope;
 	/** Notice for an allow entry that is ignored; the caller shows each text once. */
 	warn?(message: string): void;
 	/** Cap for every shell call, in milliseconds. */
@@ -550,14 +554,67 @@ export function createGuard(deps: GuardDeps): Guard {
 		return undefined;
 	};
 
-	// Child conversations (Conclave members) may only touch files under their working directory.
-	const contained = (path: unknown, cwd: string | undefined): PathVerdict => {
+	/** Walk up from `cwd` looking for the enclosing `.git` root, stopping before filesystem root or `profile`. */
+	const enclosingGitRoot = (cwd: string, profile: string): string | undefined => {
+		let profReal: string;
+		try { profReal = canonicalize(profile); } catch { profReal = resolve(profile); }
+		let cur = canonicalize(cwd);
+		for (;;) {
+			if (parse(cur).root === cur || samePath(cur, profReal)) return undefined;
+			if (existsSync(join(cur, ".git"))) return cur;
+			const parent = dirname(cur);
+			if (parent === cur) return undefined;
+			cur = parent;
+		}
+	};
+
+	/** Canonicalize explicitly configured `guard.extraRoots`, filtering out any entry that fails safety rules or symlinks into protected dirs. */
+	const validExtraRoots = (config: GuardConfig): string[] => {
+		if (!config.extraRoots || config.extraRoots.length === 0) return [];
+		const profile = config.profile ?? homedir();
+		const barred = [config.home, join(profile, ".ssh"), join(profile, ".claude"), join(profile, ".pi"), piAgentDir(profile)];
+		const out: string[] = [];
+		for (const entry of config.extraRoots) {
+			if (extraRootProblem(entry, config.deny, config.allow, profile, config.home) !== undefined) continue;
+			try {
+				const real = canonicalize(entry);
+				if (parse(real).root === real || samePath(real, canonicalize(profile))) continue;
+				const hitsBarred = barred.some((b) => {
+					try { return isInside(canonicalize(b), real); } catch { return isInside(resolve(b), real); }
+				});
+				if (!hitsBarred) out.push(real);
+			} catch { /* ignore unreadable extra root */ }
+		}
+		return out;
+	};
+
+	// Child conversations (Conclave members): flexible read scope + authorized extraRoots while preserving denyRoots & Workspace isolation.
+	const contained = (path: unknown, cwd: string | undefined, config: GuardConfig, isRead: boolean, inWorkspace: boolean): PathVerdict => {
 		try {
 			if (cwd === undefined || cwd === "") return { allowed: false, reason: "this conversation has no working directory, so file access is refused" };
 			if (typeof path !== "string") return { allowed: false, reason: "the path argument is missing or not text" };
+			const target = canonicalize(path, cwd);
+			if (isInside(canonicalize(cwd), target)) return { allowed: true };
+			const extra = validExtraRoots(config);
+			if (isRead) {
+				const scope = config.childReadScope ?? "project";
+				if (scope === "anywhere") return { allowed: true };
+				if (scope === "project") {
+					const gitRoot = enclosingGitRoot(cwd, config.profile ?? homedir());
+					if (gitRoot !== undefined && isInside(gitRoot, target)) return { allowed: true };
+				}
+				if (extra.some((root) => isInside(root, target))) return { allowed: true };
+				if (allowedFolders(config).some((folder) => isInside(folder.entry, target))) return { allowed: true };
+			} else if (!inWorkspace && extra.some((root) => isInside(root, target))) {
+				return { allowed: true };
+			}
 			// A shell in WSL shows a Windows path as /mnt/<drive>/...; file tools want the Windows form.
 			const wsl = process.platform === "win32" ? /^\/mnt\/([a-z])\/(.*)$/iu.exec(path) : null;
-			return isInside(canonicalize(cwd), canonicalize(path, cwd)) ? { allowed: true } : { allowed: false, reason: `this conversation may only touch files under its working directory${wsl === null ? "" : `; ${path} is the Linux view of ${wsl[1]!.toUpperCase()}:\\${wsl[2]!.replaceAll("/", "\\")}, use that form`}` };
+			const scopeHint = isRead ? " (expand with conclave.readScope or guard.extraRoots)" : " (expand in-place with guard.extraRoots)";
+			return {
+				allowed: false,
+				reason: `this conversation may only ${isRead ? "read" : "touch"} files under its working directory${scopeHint}${wsl === null ? "" : `; ${path} is the Linux view of ${wsl[1]!.toUpperCase()}:\\${wsl[2]!.replaceAll("/", "\\")}, use that form`}`,
+			};
 		} catch {
 			return { allowed: false, reason: "the path could not be evaluated" };
 		}
@@ -609,7 +666,11 @@ export function createGuard(deps: GuardDeps): Guard {
 						} catch (error) {
 							return { block: `blocked by guard: ${error instanceof PathRefused ? error.message : "the path could not be evaluated"}` };
 						}
-						rawBranch = canonicalPath;
+						if (id !== (ROOT as number) && !deps.workspace?.has(id) && validExtraRoots(config).some((r) => isInside(r, canonicalPath!))) {
+							rawBranch = deps.branchKeyFor?.(cwd) ?? cwd;
+						} else {
+							rawBranch = canonicalPath;
+						}
 					} else {
 						rawBranch = deps.branchKeyFor?.(cwd) ?? cwd;
 					}
@@ -646,7 +707,7 @@ export function createGuard(deps: GuardDeps): Guard {
 				}
 			}
 			if (id !== (ROOT as number)) {
-				const inside = contained(canonicalPath, cwd);
+				const inside = contained(canonicalPath, cwd, config, call.name === "read", deps.workspace?.has(id) === true);
 				if (!inside.allowed) return { block: `blocked by guard: ${inside.reason}` };
 			}
 		}

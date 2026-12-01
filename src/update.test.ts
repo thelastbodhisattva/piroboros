@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { acquireLock } from "./lock.ts";
 import { EXIT, main } from "./main.ts";
-import { compareSemver, detectInstall, parseGitPorcelain, runUpdate, type ExecResult } from "./update.ts";
+import { compareSemver, defaultExec, detectInstall, parseGitPorcelain, runUpdate, type ExecResult } from "./update.ts";
 
 function git(cwd: string, args: readonly string[]): string {
 	return execFileSync("git", args, { cwd, encoding: "utf8", windowsHide: true }).trim();
@@ -393,6 +393,29 @@ describe("global package install updates & CLI integration", () => {
 			}
 		} finally {
 			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	it("avoids shell-option DEP0190 warnings when executing npm/pnpm on Windows", () => {
+		assert.equal(/\{\s*shell:\s*true/u.test(readFileSync("src/update.ts", "utf8")), false);
+		assert.equal(/\{\s*shell:\s*true/u.test(readFileSync("bin/web.mjs", "utf8")), false);
+		if (process.platform === "win32") {
+			const res = defaultExec(process.platform, process.env)("npm", ["--version"]);
+			assert.equal(res.error, undefined);
+			assert.equal(res.status, 0);
+			assert.match(res.stdout.trim(), /^\d+\.\d+/u);
+			// Verify calling under --throw-deprecation fails on zero DEP0190 warnings.
+			const checkOut = execFileSync(
+				process.execPath,
+				[
+					"--throw-deprecation",
+					"--input-type=module",
+					"-e",
+					'import { defaultExec } from "./src/update.ts"; const r = defaultExec(process.platform, process.env)("npm", ["--version"]); if (r.status !== 0) process.exit(1);',
+				],
+				{ encoding: "utf8", windowsHide: true },
+			);
+			assert.equal(typeof checkOut, "string");
 		}
 	});
 });

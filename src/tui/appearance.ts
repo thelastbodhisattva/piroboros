@@ -1,6 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { basename, extname, join, resolve, sep } from "node:path";
-import { writeBytesAtomic } from "../atomic-fs.ts";
+import { execFile } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
+import { writeBytesAtomic, writeTextAtomic } from "../atomic-fs.ts";
 import { readJsonFile, writeJsonFile } from "../config.ts";
 import { applyTuiPalette, autoContrastFg, DEFAULT_SYNTAX, DEFAULT_THEME, type TuiSurface } from "./theme.ts";
 
@@ -422,4 +424,275 @@ export function deleteBackgroundImage(home: string, current: AppearanceConfig): 
 		if (existsSync(target)) rmSync(target, { force: true });
 	}
 	return saveAppearance(home, withoutBackgroundImage(current));
+}
+
+export interface ScannedImage {
+	path: string;
+	name: string;
+	dirLabel: string;
+	mtimeMs: number;
+	size: number;
+}
+
+function unquoteAndExpandPath(rawPath: string, profile: string): string {
+	let cleaned = rawPath.trim();
+	if (
+		cleaned.length >= 2 &&
+		((cleaned.startsWith('"') && cleaned.endsWith('"')) || (cleaned.startsWith("'") && cleaned.endsWith("'")))
+	) {
+		cleaned = cleaned.slice(1, -1).trim();
+	}
+	if (cleaned.startsWith("~/") || cleaned.startsWith("~\\")) {
+		return join(profile, cleaned.slice(2));
+	}
+	return cleaned;
+}
+
+/** Validate and copy a `.jpg`/`.jpeg`/`.png` wallpaper from disk into `<home>/backgrounds/`. */
+export function loadBackgroundImageFromPath(
+	home: string,
+	rawPath: string,
+	cwd: string,
+	current: AppearanceConfig,
+	profile: string = homedir(),
+): { ok: true; appearance: AppearanceConfig; storedPath: string } | { ok: false; error: string } {
+	const expanded = unquoteAndExpandPath(rawPath, profile);
+	if (expanded === "") return { ok: false, error: "Image file path is required." };
+	const target = isAbsolute(expanded) ? resolve(expanded) : resolve(cwd, expanded);
+	if (!existsSync(target)) return { ok: false, error: `File not found: ${target}` };
+	let stat;
+	try {
+		stat = statSync(target);
+	} catch (error) {
+		return { ok: false, error: `Cannot inspect image file: ${error instanceof Error ? error.message : String(error)}` };
+	}
+	if (!stat.isFile()) return { ok: false, error: `Not a regular file: ${target}` };
+	if (stat.size === 0) return { ok: false, error: "Image file is empty." };
+	if (stat.size > MAX_BACKGROUND_BYTES) {
+		const mb = Math.round((MAX_BACKGROUND_BYTES / (1024 * 1024)) * 10) / 10;
+		return { ok: false, error: `Image exceeds the ${mb} MB size limit.` };
+	}
+	const bytes = readFileSync(target);
+	const saved = saveBackgroundImage(home, basename(target), bytes, current);
+	if (!saved.ok) return saved;
+	return {
+		ok: true,
+		appearance: saved.appearance,
+		storedPath: resolveConfinedBackgroundPath(home, saved.appearance.background.ext!),
+	};
+}
+
+/** Scan local folders (up to depth 2) for `.jpg`/`.jpeg`/`.png` wallpapers within the size limit. */
+export function scanLocalBackgroundImages(
+	dirs: readonly { dir: string; label: string }[],
+	maxResults = 120,
+): ScannedImage[] {
+	const found: ScannedImage[] = [];
+	const seen = new Set<string>();
+	const normKey = (p: string): string => (process.platform === "win32" ? p.toLowerCase() : p);
+
+	const walk = (dir: string, label: string, depth: number): void => {
+		if (found.length >= maxResults * 2 || depth > 2 || !existsSync(dir)) return;
+		let entries;
+		try {
+			entries = readdirSync(dir, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const ent of entries) {
+			if (ent.isSymbolicLink()) continue;
+			if (ent.name.startsWith(".")) continue;
+			const full = resolve(dir, ent.name);
+			if (ent.isDirectory()) {
+				if (ent.name !== "node_modules" && depth < 2) walk(full, label, depth + 1);
+				continue;
+			}
+			if (!ent.isFile()) continue;
+			const ext = extname(ent.name).toLowerCase();
+			if (!(ALLOWED_BACKGROUND_EXTS as readonly string[]).includes(ext)) continue;
+			const key = normKey(full);
+			if (seen.has(key)) continue;
+			seen.add(key);
+			try {
+				const st = statSync(full);
+				if (st.isFile() && st.size > 0 && st.size <= MAX_BACKGROUND_BYTES) {
+					found.push({ path: full, name: ent.name, dirLabel: label, mtimeMs: st.mtimeMs, size: st.size });
+				}
+			} catch {
+				// Skip unreadable files.
+			}
+		}
+	};
+
+	for (const entry of dirs) walk(resolve(entry.dir), entry.label, 0);
+	found.sort((a, b) => b.mtimeMs - a.mtimeMs || a.name.localeCompare(b.name));
+	return found.slice(0, maxResults);
+}
+
+/** Open the OS native file picker filtered strictly to `.jpg`, `.jpeg`, and `.png` images. */
+export function openNativeImagePicker(
+	signal?: AbortSignal,
+	platform: NodeJS.Platform = process.platform,
+): Promise<{ ok: true; path: string | undefined } | { ok: false; reason: string }> {
+	let bin: string;
+	let args: string[];
+	if (platform === "win32") {
+		bin = "powershell.exe";
+		const script = [
+			"Add-Type -AssemblyName System.Windows.Forms",
+			"$owner = New-Object System.Windows.Forms.Form",
+			"$owner.TopMost = $true",
+			"$dlg = New-Object System.Windows.Forms.OpenFileDialog",
+			"$dlg.Title = 'Choose piroboros background wallpaper'",
+			"$dlg.Filter = 'Image Files (*.jpg;*.jpeg;*.png)|*.jpg;*.jpeg;*.png'",
+			"if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.FileName }",
+			"$dlg.Dispose()",
+			"$owner.Dispose()",
+		].join("; ");
+		args = ["-NoProfile", "-NonInteractive", "-STA", "-Command", script];
+	} else if (platform === "darwin") {
+		bin = "osascript";
+		args = ["-e", 'POSIX path of (choose file with prompt "Choose piroboros background wallpaper" of type {"public.jpeg", "public.png"})'];
+	} else {
+		bin = "zenity";
+		args = [
+			"--file-selection",
+			"--title=Choose piroboros background wallpaper",
+			"--file-filter=Images (*.jpg *.jpeg *.png) | *.jpg *.jpeg *.png *.JPG *.JPEG *.PNG",
+		];
+	}
+
+	return new Promise((resolvePromise) => {
+		execFile(
+			bin,
+			args,
+			{ encoding: "utf8", windowsHide: true, timeout: 120_000, ...(signal === undefined ? {} : { signal }) },
+			(error, stdout, stderr) => {
+				if (error === null) {
+					const picked = stdout.trim();
+					resolvePromise({ ok: true, path: picked === "" ? undefined : picked });
+					return;
+				}
+				if (error.name === "AbortError") {
+					resolvePromise({ ok: true, path: undefined });
+					return;
+				}
+				const exitCode: unknown = (error as { code?: unknown }).code;
+				// Zenity exit code 1 or AppleScript error -128 indicates user cancelled the dialog.
+				if ((platform === "linux" && exitCode === 1 && stdout.trim() === "") || /User canceled/iu.test(stderr ?? error.message)) {
+					resolvePromise({ ok: true, path: undefined });
+					return;
+				}
+				resolvePromise({ ok: false, reason: error.message });
+			},
+		);
+	});
+}
+
+const WT_FIT_TO_STRETCH: Record<BackgroundFit, string> = {
+	cover: "uniformToFill",
+	contain: "uniform",
+	center: "none",
+	tile: "fill",
+};
+
+/** Locate Windows Terminal `settings.json` only when running inside a live Windows Terminal session. */
+export function findWindowsTerminalSettingsPath(
+	env: NodeJS.ProcessEnv = process.env,
+	exists: (path: string) => boolean = existsSync,
+): string | undefined {
+	if (!env.WT_SESSION || !env.LOCALAPPDATA) return undefined;
+	const candidates = [
+		join(env.LOCALAPPDATA, "Packages", "Microsoft.WindowsTerminal_8wekyb3d8bbwe", "LocalState", "settings.json"),
+		join(env.LOCALAPPDATA, "Packages", "Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe", "LocalState", "settings.json"),
+		join(env.LOCALAPPDATA, "Microsoft", "Windows Terminal", "settings.json"),
+	];
+	return candidates.find((p) => exists(p));
+}
+
+function parseStrictJsonObject(raw: string): Record<string, unknown> | undefined {
+	try {
+		const parsed = JSON.parse(raw.replace(/^\u{FEFF}/u, ""));
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+		return parsed as Record<string, unknown>;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Update Windows Terminal `profiles.defaults.backgroundImage` cleanly with one-time backup (strict JSON only). */
+export function applyWindowsTerminalBackground(
+	settingsPath: string,
+	imagePath: string,
+	opacity: number,
+	fit: BackgroundFit,
+	backupPath?: string,
+): { ok: true } | { ok: false; error: string } {
+	let raw: string;
+	try {
+		raw = readFileSync(settingsPath, "utf8");
+	} catch (error) {
+		return { ok: false, error: `Could not read ${settingsPath}: ${error instanceof Error ? error.message : String(error)}` };
+	}
+	const parsed = parseStrictJsonObject(raw);
+	if (parsed === undefined) {
+		return { ok: false, error: "Windows Terminal settings.json contains comments or non-standard JSON; skipped automatic edit to keep your settings safe." };
+	}
+	if (backupPath !== undefined && !existsSync(backupPath)) {
+		mkdirSync(dirname(backupPath), { recursive: true });
+		writeTextAtomic(backupPath, raw, 0o600);
+	}
+	const profiles =
+		typeof parsed.profiles === "object" && parsed.profiles !== null && !Array.isArray(parsed.profiles)
+			? (parsed.profiles as Record<string, unknown>)
+			: {};
+	const defaults =
+		typeof profiles.defaults === "object" && profiles.defaults !== null && !Array.isArray(profiles.defaults)
+			? (profiles.defaults as Record<string, unknown>)
+			: {};
+	defaults.backgroundImage = resolve(imagePath);
+	defaults.backgroundImageOpacity = Math.round(Math.min(1, Math.max(0.05, opacity)) * 100) / 100;
+	defaults.backgroundImageStretchMode = WT_FIT_TO_STRETCH[fit];
+	profiles.defaults = defaults;
+	parsed.profiles = profiles;
+	writeTextAtomic(settingsPath, `${JSON.stringify(parsed, null, 4)}\n`, 0o600);
+	return { ok: true };
+}
+
+/** Clear Windows Terminal `profiles.defaults.backgroundImage` only if it points inside `homeBackgroundsDir`. */
+export function clearWindowsTerminalBackground(
+	settingsPath: string,
+	homeBackgroundsDir: string,
+): { ok: true; cleared: boolean } | { ok: false; error: string } {
+	let raw: string;
+	try {
+		raw = readFileSync(settingsPath, "utf8");
+	} catch (error) {
+		return { ok: false, error: `Could not read ${settingsPath}: ${error instanceof Error ? error.message : String(error)}` };
+	}
+	const parsed = parseStrictJsonObject(raw);
+	if (parsed === undefined) {
+		return { ok: false, error: "Windows Terminal settings.json could not be parsed cleanly as JSON." };
+	}
+	const profiles =
+		typeof parsed.profiles === "object" && parsed.profiles !== null && !Array.isArray(parsed.profiles)
+			? (parsed.profiles as Record<string, unknown>)
+			: undefined;
+	const defaults =
+		profiles !== undefined && typeof profiles.defaults === "object" && profiles.defaults !== null && !Array.isArray(profiles.defaults)
+			? (profiles.defaults as Record<string, unknown>)
+			: undefined;
+	const currentImg = typeof defaults?.backgroundImage === "string" ? resolve(defaults.backgroundImage) : undefined;
+	const baseDir = resolve(homeBackgroundsDir) + sep;
+	const isOwned =
+		currentImg !== undefined &&
+		(process.platform === "win32"
+			? currentImg.toLowerCase().startsWith(baseDir.toLowerCase())
+			: currentImg.startsWith(baseDir));
+	if (!isOwned || defaults === undefined) return { ok: true, cleared: false };
+	delete defaults.backgroundImage;
+	delete defaults.backgroundImageOpacity;
+	delete defaults.backgroundImageStretchMode;
+	writeTextAtomic(settingsPath, `${JSON.stringify(parsed, null, 4)}\n`, 0o600);
+	return { ok: true, cleared: true };
 }

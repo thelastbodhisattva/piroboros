@@ -8,7 +8,7 @@ import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { buildCleanVerifierPrompt, Conclave, type ExecVerdict } from "./conclave/pipeline.ts";
 import { formatReport, needsConsolidation, verdictOf } from "./conclave/report.ts";
 import { homePaths, writeJsonFile } from "./config.ts";
-import { ctx, MemoryStorage, ROOT } from "./durable.ts";
+import { createRegistry, ctx, MemoryStorage, ROOT } from "./durable.ts";
 import { createGuard } from "./guard.ts";
 import { Learner, learnPaths } from "./learn.ts";
 import { createAppModels, contextCheck } from "./models.ts";
@@ -351,5 +351,155 @@ test("L1-H5 & L1-M1: learn.ts rejects ledger path traversal, validates proposals
 		}
 	} finally {
 		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("abortInteractiveRoot preserves durable Conclave seats; startTaskChild deducts cacheRead and posts clean FAILED (aborted)", async () => {
+	// 1. abortInteractiveRoot keeps durable Conclave seats alive while cancelling interactive children
+	const tree = new AgentTreeController();
+	assert.equal(tree.startInteractiveRootTurn("root:turn").ok, true);
+	const scout = tree.spawn({
+		id: "interactive-scout",
+		mode: "scout",
+		prefixMode: "forked",
+		sameModelAsRoot: true,
+		prefixKey: "root:turn",
+		durable: false,
+	});
+	const samaela = tree.spawn({
+		id: "durable-samaela",
+		mode: "verifier",
+		prefixMode: "clean",
+		sameModelAsRoot: false,
+		prefixKey: "conclave:samaela",
+		durable: true,
+	});
+	assert.equal(scout.ok && samaela.ok, true);
+	if (!scout.ok || !samaela.ok) return;
+
+	tree.abortInteractiveRoot("Esc pressed");
+	assert.equal(scout.handle.signal.aborted, true, "Interactive subagent must be cancelled by interactive root abort");
+	assert.equal(samaela.handle.signal.aborted, false, "Durable Conclave seat must survive interactive root abort");
+
+	// Settling the remaining durable seat when no durable children remain lets a fresh abortInteractiveRoot reset cleanly
+	samaela.handle.settle("completed");
+	assert.equal(tree.abortInteractiveRoot("Esc pressed").length, 0);
+	assert.equal(tree.state().rootStatus, "idle");
+
+	// 2. startTaskChild subtracts cacheRead from totalTokens so cached multi-turn runs do not falsely trip budget_exceeded
+	const cappedTree = new AgentTreeController({ budgets: { maxTokensPerTurn: 100_000 } });
+	let commitListener: ((pub: { changes: Array<{ type: string; value: Record<string, unknown> }> }) => void) | undefined;
+	const fakeHarness = {
+		subscribeCommits(fn: (pub: { changes: Array<{ type: string; value: Record<string, unknown> }> }) => void) {
+			commitListener = fn;
+			return () => {
+				if (commitListener === fn) commitListener = undefined;
+			};
+		},
+	};
+	const conclave = new Conclave({
+		settings: () => ({}),
+		models: {} as never,
+		registry: createRegistry() as never,
+		cwd: process.cwd(),
+		agentTree: cappedTree,
+	});
+	conclave.bind(fakeHarness as never);
+
+	const h1 = conclave.startTaskChild({
+		conv: 77,
+		taskId: "t-cache",
+		seat: 0,
+		name: "samaela",
+		label: "Samaela",
+		model: "anthropic/claude",
+		cwd: process.cwd(),
+	});
+	assert.ok(commitListener);
+	for (let r = 0; r < 6; r += 1) {
+		commitListener!({
+			changes: [
+				{
+					type: "entry",
+					value: {
+						conversationId: 77,
+						kind: "pi.assistant",
+						model: [{ usage: { totalTokens: 120_000, cacheRead: 115_000, input: 120_000, output: 1_000 } }],
+					},
+				},
+			],
+		});
+	}
+	assert.equal(h1.signal.aborted, false, "Cached prompt tokens (cacheRead) must not trigger false budget_exceeded abort");
+	assert.equal(cappedTree.state().tokensUsed, 30_000);
+	conclave.settleTaskChild(77, "completed");
+
+	// Re-spawning on the same (taskId, seat, conv) succeeds due to attempt sequence uniqueness
+	const h2 = conclave.startTaskChild({
+		conv: 77,
+		taskId: "t-cache",
+		seat: 0,
+		name: "samaela",
+		label: "Samaela",
+		model: "anthropic/claude",
+		cwd: process.cwd(),
+	});
+	assert.notEqual(h1.id, h2.id);
+	assert.equal(h2.signal.aborted, false);
+	conclave.settleTaskChild(77, "completed");
+
+	// 3. When treeHandle.signal aborts Samaela while task runtime.signal stays live, Conclave posts FAILED (aborted) cleanly
+	const rootDir = mkdtempSync(join(tmpdir(), "piro-l1-tree-abort-"));
+	try {
+		const home = join(rootDir, "home");
+		const project = join(rootDir, "project");
+		mkdirSync(home, { recursive: true });
+		mkdirSync(project, { recursive: true });
+		writeFileSync(join(project, "a.ts"), "export const a = 1;\n", "utf8");
+
+		const credStore = new InMemoryCredentialStore();
+		await credStore.modify("anthropic", async () => ({ type: "api_key", key: "sk-ant-mock" }) as never);
+		const models = createAppModels(credStore);
+		const ant = models.getProvider("anthropic")!;
+		const chosen = ant.getModels().find((m) => contextCheck(m, "main").ok)!;
+		let entered!: () => void;
+		const enteredP = new Promise<void>((r) => { entered = r; });
+		const streamSimple = ((_model: unknown, _ctx: unknown, opts?: { signal?: AbortSignal }) => {
+			const p = new Promise<ReturnType<typeof makeAssistant>>((resolve) => {
+				entered();
+				const finish = () => resolve({ ...makeAssistant("", chosen.id), stopReason: "aborted" as never });
+				if (opts?.signal?.aborted) finish();
+				else opts?.signal?.addEventListener("abort", finish, { once: true });
+			});
+			return { async *[Symbol.asyncIterator]() { await p; }, result: () => p };
+		}) as unknown as typeof ant.streamSimple;
+		models.setProvider({ ...ant, stream: streamSimple as never, streamSimple });
+
+		const rt = await openRuntime({
+			home,
+			cwd: project,
+			persistent: false,
+			storage: new MemoryStorage(),
+			models,
+			main: `anthropic/${chosen.id}`,
+			noCodemode: true,
+			autostart: false,
+		});
+		try {
+			const started = await rt.conclave.start("plan a tiny change");
+			assert.equal(started.ok, true);
+			await enteredP;
+			rt.agentTree.abortRoot("simulated tree cancel");
+			for (let i = 0; i < 60; i += 1) {
+				if (!(await rt.conclave.live())) break;
+				await new Promise((r) => setTimeout(r, 25));
+			}
+			assert.equal(await rt.conclave.live(), false);
+			assert.match(await rt.conclave.status(), /stopped at Samaela: aborted/i);
+		} finally {
+			await rt.close();
+		}
+	} finally {
+		rmSync(rootDir, { recursive: true, force: true });
 	}
 });

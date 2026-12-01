@@ -60,7 +60,7 @@ import {
 	missingKeyCheck,
 	moreText,
 	objectId,
-	ruleLine,
+		ruleLine,
 	runCommand,
 	RUNNING_KEYS,
 	statsOf,
@@ -87,7 +87,7 @@ export {
 	inputRowIndex,
 	labelPlan,
 	lastResponseOf,
-	linesOf,
+		linesOf,
 	missingKeyCheck,
 	runCommand,
 	statsOf,
@@ -295,7 +295,7 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 		}
 		const action = routed.action;
 		if (action.t === "exit") { cancelFlows(); app.exit(); }
-		else if (action.t === "abort") { rt.agentTree.abortRoot("user aborted"); void rt.root.abort(ctx).catch(failure); }
+		else if (action.t === "abort") { rt.agentTree.abortInteractiveRoot("user aborted"); void rt.root.abort(ctx).catch(failure); }
 		else if (action.t === "cycle") note(`thinking steps: ${rt.thinking.cycle()}`);
 		else if (action.t === "level") {
 			const next = THINKING_LEVELS[(THINKING_LEVELS.indexOf((rt.settings().thinking ?? "medium") as never) + 1) % THINKING_LEVELS.length]!;

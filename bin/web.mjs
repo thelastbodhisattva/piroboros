@@ -8,8 +8,11 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const entry = join(root, "dist", "web-server.js");
 
 if (!existsSync(entry)) {
-	const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
-	execFileSync(npmCmd, ["run", "build"], { cwd: root, stdio: "inherit", ...(process.platform === "win32" ? { shell: true } : {}) });
+	if (process.platform === "win32") {
+		execFileSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", "npm.cmd run build"], { cwd: root, stdio: "inherit", windowsHide: true });
+	} else {
+		execFileSync("npm", ["run", "build"], { cwd: root, stdio: "inherit" });
+	}
 }
 
 await import(new URL("../dist/web-server.js", import.meta.url).href);

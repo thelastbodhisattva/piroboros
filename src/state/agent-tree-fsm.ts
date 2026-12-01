@@ -31,7 +31,7 @@ export const DEFAULT_MAX_DEPTH = 1;
 export const DEFAULT_MAX_FAN_OUT = 4;
 export const DEFAULT_MAX_SPAWNS_PER_TURN = 8;
 export const DEFAULT_MAX_STEPS_PER_TURN = 128;
-export const DEFAULT_MAX_TOKENS_PER_TURN = 250_000;
+export const DEFAULT_MAX_TOKENS_PER_TURN = 2_000_000;
 export const MAX_STORED_TRACES = 64;
 export const MAX_EVICTED_TRACE_IDS = 512;
 
@@ -1246,6 +1246,32 @@ export class AgentTreeController {
 			}
 		}
 		this.cancelChildren(cancelled, "interactive root turn ended");
+		return cancelled;
+	}
+
+	/** Abort interactive root and non-durable subagents without killing active background durable Conclave seats. */
+	abortInteractiveRoot(reason = "root aborted"): string[] {
+		this.interactiveRootActive = false;
+		const hasLiveDurable = Object.values(this.current.nodes).some((n) => n.status === "running" && this.durableIds.has(n.id));
+		if (!hasLiveDurable) {
+			this.interactiveRootEndedPending = false;
+			return this.abortRoot(reason);
+		}
+		this.interactiveRootEndedPending = true;
+		const cancelled: string[] = [];
+		for (const [id, node] of Object.entries(this.current.nodes)) {
+			if (node.status === "running" && !this.durableIds.has(id)) {
+				this.current = transitionAgentTree(this.current, {
+					type: "settle_child",
+					id,
+					status: "cancelled",
+					summary: "",
+					error: reason,
+				}).state;
+				cancelled.push(id);
+			}
+		}
+		this.cancelChildren(cancelled, reason);
 		return cancelled;
 	}
 

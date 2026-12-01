@@ -24,6 +24,8 @@ const ALLOW_WARNING = "An allowed folder inside the pi extensions folder holds c
 
 const FIELD_HELP: Record<string, string> = {
 	"guard.allow": " A project folder opened inside a protected location, at or inside the pi extensions folder or strictly inside a guard.deny root. Credential file names stay refused inside it.",
+	"guard.extraRoots": " Additional project directories Conclave members may read, and that in-place Vesperia may edit (protected credential roots and .env files stay denied).",
+	"conclave.readScope": ' How broadly Conclave children may read files outside their cwd: "project" (cwd + enclosing git repo + guard.extraRoots, default), "cwd" (working directory + guard.extraRoots only), or "anywhere" (any non-protected location).',
 	cacheRetention: ' "short" keeps the prompt cache for about 5 minutes. "long" keeps it for an hour and costs more per cache write, so it pays off when you pause longer than 5 minutes between turns.',
 };
 

@@ -99,17 +99,52 @@ export function parseGitPorcelain(stdout: string): { tracked: string[]; untracke
 	return { tracked, untracked };
 }
 
+function quoteCmdArg(arg: string): string {
+	if (/[\r\n\0]/u.test(arg)) {
+		throw new Error("command argument contains disallowed control characters");
+	}
+	if (arg !== "" && /^[A-Za-z0-9._:@/\\-]+$/u.test(arg)) return arg;
+	return `"${arg.replace(/"/gu, '\\"').replace(/%/gu, "%%")}"`;
+}
+
+/** Build a `cmd.exe /d /s /c` invocation for Windows `.cmd` wrappers without Node's shell option. */
+export function buildWindowsCmdInvocation(
+	cmd: string,
+	args: readonly string[],
+	env: NodeJS.ProcessEnv = process.env,
+): { bin: string; argv: string[] } {
+	const wrapper = `${cmd}.cmd`;
+	if (/[\r\n\0]/u.test(wrapper)) {
+		throw new Error("command name contains disallowed control characters");
+	}
+	const cmdLine = [wrapper, ...args.map(quoteCmdArg)].join(" ");
+	return {
+		bin: env.ComSpec || "cmd.exe",
+		argv: ["/d", "/s", "/c", `"${cmdLine}"`],
+	};
+}
+
 export function defaultExec(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): NonNullable<UpdateDeps["exec"]> {
 	return (cmd, args, options) => {
 		const useCmdWrapper = platform === "win32" && (cmd === "npm" || cmd === "pnpm");
-		const bin = useCmdWrapper ? `${cmd}.cmd` : cmd;
-		const res = spawnSync(bin, args, {
+		let bin = cmd;
+		let spawnArgs = [...args];
+		if (useCmdWrapper) {
+			try {
+				const built = buildWindowsCmdInvocation(cmd, args, env);
+				bin = built.bin;
+				spawnArgs = built.argv;
+			} catch (error) {
+				return { status: null, stdout: "", stderr: "", error: error instanceof Error ? error : new Error(String(error)) };
+			}
+		}
+		const res = spawnSync(bin, spawnArgs, {
 			cwd: options?.cwd,
 			env,
 			encoding: "utf8",
 			windowsHide: true,
 			timeout: options?.timeoutMs ?? 120_000,
-			...(useCmdWrapper ? { shell: true } : {}),
+			...(useCmdWrapper ? { windowsVerbatimArguments: true } : {}),
 		});
 		return {
 			status: res.status,
@@ -126,16 +161,27 @@ function defaultExecAsync(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): Ex
 	return (cmd, args, options) =>
 		new Promise<ExecResult>((resolvePromise) => {
 			const useCmdWrapper = platform === "win32" && (cmd === "npm" || cmd === "pnpm");
-			const bin = useCmdWrapper ? `${cmd}.cmd` : cmd;
+			let bin = cmd;
+			let spawnArgs = [...args];
+			if (useCmdWrapper) {
+				try {
+					const built = buildWindowsCmdInvocation(cmd, args, env);
+					bin = built.bin;
+					spawnArgs = built.argv;
+				} catch (error) {
+					resolvePromise({ status: null, stdout: "", stderr: "", error: error instanceof Error ? error : new Error(String(error)) });
+					return;
+				}
+			}
 			let stdout = "";
 			let stderr = "";
 			let settled = false;
-			const child = spawn(bin, args, {
+			const child = spawn(bin, spawnArgs, {
 				cwd: options?.cwd,
 				env,
 				windowsHide: true,
 				stdio: ["ignore", "pipe", "pipe"],
-				...(useCmdWrapper ? { shell: true } : {}),
+				...(useCmdWrapper ? { windowsVerbatimArguments: true } : {}),
 			});
 			const timer = setTimeout(() => {
 				if (settled) return;
