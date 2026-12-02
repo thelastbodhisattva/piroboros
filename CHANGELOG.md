@@ -4,6 +4,22 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-02
+
+### Added
+
+- Zero-dependency pure-TypeScript PNG & JPEG (Baseline `SOF0`, Extended `SOF1`, Progressive `SOF2`, EXIF orientation) decoder and box/bilinear half-block resampler (`src/tui/image-decode.ts`) plus 24-bit TrueColor ANSI TUI wallpaper compositor (`src/tui/wallpaper-compositor.ts`) rendering `/bg` wallpapers inside Piroboros TUI with per-cell WCAG foreground contrast, live opacity/fit/Web UI sync, and Windows Console split-write cursor-row preservation, covered by `src/tui/wallpaper-tui.test.ts`.
+- Interactive bare `/theme` chooser in TUI (`src/tui/session-core.ts`) while keeping the Web UI Appearance modal behavior (`src/web-server.ts`).
+
+### Changed
+
+- Scoped `/bg` surface colors and wallpapers strictly to Piroboros's own Ink TUI frames and Web UI canvas (`src/main.ts`, `src/tui/app.ts`, `src/tui/sanitize.ts`, `src/tui/theme.ts`, `src/tui/session-core.ts`), removing all host-terminal OSC `10`/`11`/`1337` and Windows Terminal `settings.json` writes (retaining safe cleanup of legacy `0.6.0` Piroboros-owned Windows Terminal entries on `/bg` set/clear).
+- Added an explicit post-prefix role-tail read/search-only + no-`bash` constraint across all 7 read-only Conclave seats (`agents/*.md`), tightened `skills/conclave/SKILL.md` command-result wording for Vesperia only, and added a non-duplicating tail fallback in `src/conclave/pipeline.ts` preserving byte-identical shared KV-cache prefixes (`src/conclave/wave3-wiring.test.ts`).
+
+### Fixed
+
+- Fixed React `Rendered fewer hooks than expected` crash when opening any bare interactive overlay command (`/bg`, `/theme`, `/thinking`, `/model`, `/login`, `/settings`, `/setup`) by moving chat-search hooks above the overlay early return in `src/tui/app.ts`, and moved `clear` to the end of `/bg ` autocomplete suggestions (`src/tui/commands.ts`).
+
 ## [0.6.0] - 2026-12-02
 
 ### Added

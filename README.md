@@ -120,7 +120,7 @@ A compactor on a third-party provider needs your consent (`compactor.allowThirdP
 | `--model provider/model` | Uses another model for that run only |
 | `--backup <file>` | Writes a copy of the chat database |
 | `/model`, `/thinking`, `/settings`, `/login` | Change the main model or thinking effort, edit `settings.json`, sign in |
-| `/theme`, `/bg`, `/help` | Switch color theme, pick `.jpg`/`.jpeg`/`.png` wallpaper or background surface (`preset`, `#rrggbb`, `terminal`, `clear`), show help |
+| `/theme`, `/bg`, `/help` | Switch color theme, set `.jpg`/`.jpeg`/`.png` wallpaper or background surface inside Piroboros TUI & Web UI (`preset`, `#rrggbb`, `terminal`, `clear`) without mutating host terminal settings, show help |
 | `/reload`, `/status` | Re-read the config files, show the view plus truthful last-turn & cumulative session cache hit % |
 | `/learn` | Learning loop: status, proposals, accept, reject, undo |
 | `/telemetry` | Model requests, latency and cost of the last 24 hours |
