@@ -154,7 +154,7 @@ export function suggest(value: string, models: readonly ModelOption[] = [], logi
 	if (name === "conclave") return tokens.length > 1 ? [] : words(lead, last, ["approve", "cancel", "status", "undo", "merge", "discard", "retry"]);
 	if (name === "thinking") return tokens.length > 1 ? [] : words(lead, last, THINKING_LEVELS);
 	if (name === "theme") return tokens.length > 1 ? [] : words(lead, last, THEME_IDS);
-	if (name === "bg") return tokens.length > 1 ? [] : words(lead, last, ["clear", ...TUI_BG_PRESET_IDS]);
+	if (name === "bg") return tokens.length > 1 ? [] : words(lead, last, [...TUI_BG_PRESET_IDS, "clear"]);
 	if (name === "help") return tokens.length > 1 ? [] : words(lead, last, COMMANDS.map((c) => c.name));
 	if (name === "codemode") return tokens.length > 1 ? [] : words(lead, last, ["on", "off", "status", "tools", "eval"], ["eval"]);
 	if (name === "layer") return tokens.length > 1 ? [] : words(lead, last, ["status", "save", "log", "diff", "branch", "switch", "rewind", "merge", "delete"], ["save", "diff", "branch", "switch", "rewind", "merge", "delete"]);

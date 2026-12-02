@@ -2,6 +2,7 @@ import { createElement, useEffect, useState, type ReactElement } from "react";
 import { Box, render, useInput, useStdout } from "ink";
 import { runSetup, type SetupEnv, type SetupResult } from "../setup.ts";
 import { rowsOf } from "./sanitize.ts";
+import { getActiveTuiSurface } from "./theme.ts";
 import {
 	applyOverlay,
 	buildFrame,
@@ -48,7 +49,9 @@ export function SetupView({ driver }: { driver: SetupDriver }): ReactElement {
 	});
 
 	const lines = buildFrame(driver.state(), size.cols, size.rows);
-	return createElement(Box, { flexDirection: "column" }, ...rowsOf(lines, "l"));
+	const surface = getActiveTuiSurface();
+	const surfaceProps = surface.mode === "color" ? { backgroundColor: surface.bg, width: Math.max(1, size.cols - 1) } : {};
+	return createElement(Box, { flexDirection: "column", ...surfaceProps }, ...rowsOf(lines, "l"));
 }
 
 export interface SetupTuiOptions {

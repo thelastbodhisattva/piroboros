@@ -49,6 +49,7 @@ import {
 	loadAppearance,
 	normalizeAppearance,
 	readBackgroundImage,
+	resolveTuiWallpaper,
 	saveAppearance,
 	saveBackgroundImage,
 	THEMES,
@@ -58,7 +59,7 @@ import { renderMessageSegments } from "./tui/highlight.ts";
 import { formatDuration, paneVisible, readPane, seatsOf, textOf, type PaneModel } from "./tui/pane-model.ts";
 import { memoryText, webText, type PanelData } from "./tui/panel-model.ts";
 import { createSetupDriver, visibleOptions } from "./tui/setup-driver.ts";
-import { THEME } from "./tui/theme.ts";
+import { setActiveTuiWallpaper, THEME } from "./tui/theme.ts";
 import { thinkingBlocksOf } from "./tui/thinking/state.ts";
 import { thinkingLines } from "./tui/thinking/view.ts";
 import { VERSION } from "./web.ts";
@@ -705,6 +706,11 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 	let restoredInputState: { seq: number; text: string } | undefined;
 	let restoredInputSeq = 0;
 	let appearance: AppearanceConfig = loadAppearance(activeHome);
+	const syncTuiWallpaper = (): void => {
+		if (process.stdout.isTTY && process.env.NODE_TEST_CONTEXT === undefined && process.env.PIROBOROS_TEST !== "1") {
+			setActiveTuiWallpaper(resolveTuiWallpaper(activeHome, appearance));
+		}
+	};
 
 	// Monotonic snapshot revision counter (owned by BroadcastCoordinator builds).
 	let snapshotRev = 0;
@@ -1673,7 +1679,7 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 						sendOkJson(res);
 						return;
 					}
-					const reply = runCommand(rt, text, ask, runFlow);
+					const reply = runCommand(rt, text, ask, text === "/theme" ? undefined : runFlow);
 					let restore: string | undefined;
 					let openAppearance = false;
 					if (reply === undefined) {
@@ -1850,6 +1856,7 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 			if (req.method === "POST" && pathname === "/api/appearance") {
 				const raw = await readJsonBody<unknown>(req);
 				appearance = saveAppearance(activeHome, normalizeAppearance(raw, appearance, { trustBackgroundMeta: false }));
+				syncTuiWallpaper();
 				coordinator.markDirty("meta", true);
 				sendCompressedJson(req, res, 200, { ok: true, appearance });
 				return;
@@ -1910,6 +1917,7 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 					return;
 				}
 				appearance = saved.appearance;
+				syncTuiWallpaper();
 				invalidateBgCache();
 				coordinator.markDirty("meta", true);
 				sendCompressedJson(req, res, 200, { ok: true, appearance });
@@ -1917,6 +1925,7 @@ export async function startWeb(options: WebServerOptions = {}): Promise<WebServe
 			}
 			if (req.method === "DELETE" && pathname === "/api/background") {
 				appearance = deleteBackgroundImage(activeHome, appearance);
+				syncTuiWallpaper();
 				invalidateBgCache();
 				coordinator.markDirty("meta", true);
 				sendCompressedJson(req, res, 200, { ok: true, appearance });

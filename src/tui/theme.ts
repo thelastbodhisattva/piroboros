@@ -1,4 +1,5 @@
 import { writeSync } from "node:fs";
+import type { DecodedImage, WallpaperFit } from "./image-decode.ts";
 
 // The palette. Body text sets no color and uses the terminal default (white, set with OSC 10 in main.ts).
 // Labels, state words and the picker selection use accentText; borders, bars and the prompt use accent.
@@ -65,7 +66,27 @@ export const SYNTAX: TuiSyntaxColors = { ...DEFAULT_SYNTAX };
 
 let activeThemeId = "crimson";
 let activeThemeVersion = 1;
+let activeSurface: TuiSurface = { mode: "terminal" };
+let activeWallpaper: ActiveTuiWallpaper | undefined;
+let activeCursorRow: number | undefined;
 const themeChangeListeners = new Set<() => void>();
+
+export function getActiveTuiCursorRow(): number | undefined {
+	return activeCursorRow;
+}
+
+export function setActiveTuiCursorRow(row: number | undefined): void {
+	activeCursorRow = row;
+}
+
+export interface ActiveTuiWallpaper {
+	path: string;
+	key: string;
+	image: DecodedImage;
+	opacity: number;
+	fit: WallpaperFit;
+	baseBg: string;
+}
 
 export function getActiveThemeId(): string {
 	return activeThemeId;
@@ -73,6 +94,38 @@ export function getActiveThemeId(): string {
 
 export function getActiveThemeVersion(): number {
 	return activeThemeVersion;
+}
+
+export function getActiveTuiSurface(): TuiSurface {
+	return activeSurface;
+}
+
+export function getActiveTuiWallpaper(): ActiveTuiWallpaper | undefined {
+	return activeWallpaper;
+}
+
+/** Update Piroboros's own active TUI wallpaper without mutating the host terminal. */
+export function setActiveTuiWallpaper(wallpaper: ActiveTuiWallpaper | undefined): boolean {
+	if (activeWallpaper?.key === wallpaper?.key) return false;
+	activeWallpaper = wallpaper;
+	activeThemeVersion += 1;
+	for (const listener of themeChangeListeners) listener();
+	return true;
+}
+
+/** Update Piroboros's own rendered TUI surface (background & foreground) without mutating the host terminal. */
+export function setActiveTuiSurface(surface: TuiSurface): boolean {
+	if (
+		activeSurface.mode === surface.mode &&
+		(surface.mode === "terminal" ||
+			(activeSurface.mode === "color" && activeSurface.bg === surface.bg && activeSurface.fg === surface.fg))
+	) {
+		return false;
+	}
+	activeSurface = surface.mode === "color" ? { mode: "color", bg: surface.bg, fg: surface.fg } : { mode: "terminal" };
+	activeThemeVersion += 1;
+	for (const listener of themeChangeListeners) listener();
+	return true;
 }
 
 /** Register a callback invoked synchronously whenever the active TUI theme changes (used to clear render/highlight caches). */
@@ -141,13 +194,26 @@ export type TuiSurface =
 	| { mode: "color"; bg: string; fg: string }
 	| { mode: "terminal" };
 
+/** Relative WCAG luminance for an RGB triple `[0..255]` in `[0, 1]`. */
+export function rgbLuminance(r: number, g: number, b: number): number {
+	const rn = r / 255;
+	const gn = g / 255;
+	const bn = b / 255;
+	const lin = (c: number): number => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+	return 0.2126 * lin(rn) + 0.7152 * lin(gn) + 0.0722 * lin(bn);
+}
+
+/** High-contrast RGB foreground (`#18181B` or `#F4F4F5`) for an arbitrary RGB background cell. */
+export function autoContrastRgb(r: number, g: number, b: number): readonly [number, number, number] {
+	return rgbLuminance(r, g, b) > 0.42 ? [24, 24, 27] : [244, 244, 245];
+}
+
 /** Relative WCAG luminance for `#rrggbb` in [0, 1]. */
 function luminanceOf(hex: string): number {
-	const r = Number.parseInt(hex.slice(1, 3), 16) / 255;
-	const g = Number.parseInt(hex.slice(3, 5), 16) / 255;
-	const b = Number.parseInt(hex.slice(5, 7), 16) / 255;
-	const lin = (c: number): number => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
-	return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+	const r = Number.parseInt(hex.slice(1, 3), 16);
+	const g = Number.parseInt(hex.slice(3, 5), 16);
+	const b = Number.parseInt(hex.slice(5, 7), 16);
+	return rgbLuminance(r, g, b);
 }
 
 /** High-contrast foreground (`#18181B` or `#F4F4F5`) for a `#rrggbb` TUI surface. */

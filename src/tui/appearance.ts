@@ -4,7 +4,8 @@ import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 import { writeBytesAtomic, writeTextAtomic } from "../atomic-fs.ts";
 import { readJsonFile, writeJsonFile } from "../config.ts";
-import { applyTuiPalette, autoContrastFg, DEFAULT_SYNTAX, DEFAULT_THEME, type TuiSurface } from "./theme.ts";
+import { applyTuiPalette, autoContrastFg, DEFAULT_SYNTAX, DEFAULT_THEME, type ActiveTuiWallpaper, type TuiSurface } from "./theme.ts";
+import { decodeImageFile, type DecodedImage } from "./image-decode.ts";
 
 // Theme presets, appearance persistence, and secure .jpg/.jpeg/.png background storage.
 // Everything pure (validation, normalization, theme lookup) is separated from filesystem helpers.
@@ -416,6 +417,51 @@ export function readBackgroundImage(
 	const bytes = readFileSync(target);
 	const mime = ext === ".png" ? "image/png" : "image/jpeg";
 	return { bytes, mime };
+}
+
+let decodedWallpaperCache: { cacheKey: string; image: DecodedImage } | undefined;
+
+/** Resolve the stored background image on disk as a decoded TUI wallpaper descriptor, or `undefined` if absent/unreadable. */
+export function resolveTuiWallpaper(
+	home: string,
+	appearance: Pick<AppearanceConfig, "theme" | "background">,
+): ActiveTuiWallpaper | undefined {
+	const ext = appearance.background.ext;
+	if (ext === undefined) return undefined;
+	let filePath: string;
+	try {
+		filePath = resolveConfinedBackgroundPath(home, ext);
+	} catch {
+		return undefined;
+	}
+	let st;
+	try {
+		st = statSync(filePath);
+	} catch {
+		return undefined;
+	}
+	if (!st.isFile() || st.size <= 0 || st.size > MAX_BACKGROUND_BYTES) return undefined;
+
+	const stamp = appearance.background.updatedAt ?? st.mtimeMs;
+	const fileCacheKey = `${filePath}|${st.mtimeMs}|${st.size}`;
+	let image = decodedWallpaperCache?.cacheKey === fileCacheKey ? decodedWallpaperCache.image : undefined;
+	if (image === undefined) {
+		image = decodeImageFile(filePath, MAX_BACKGROUND_BYTES);
+		if (image === undefined) return undefined;
+		decodedWallpaperCache = { cacheKey: fileCacheKey, image };
+	}
+
+	const surface = resolveTuiSurface(appearance);
+	const baseBg = surface.mode === "color" ? surface.bg : getTheme(appearance.theme).colors.bg;
+	const key = `${filePath}|${stamp}|${st.size}|${appearance.background.opacity}|${appearance.background.fit}|${baseBg}`;
+	return {
+		path: filePath,
+		key,
+		image,
+		opacity: appearance.background.opacity,
+		fit: appearance.background.fit,
+		baseBg,
+	};
 }
 
 export function deleteBackgroundImage(home: string, current: AppearanceConfig): AppearanceConfig {

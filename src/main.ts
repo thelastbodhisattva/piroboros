@@ -6,7 +6,7 @@ import type { Storage } from "./durable.ts";
 import type { MutableModels } from "./models.ts";
 import type { runApp } from "./tui/app.ts";
 import { sanitizeTerminal } from "./tui/sanitize-text.ts";
-import { themeSequences, type TuiSurface } from "./tui/theme.ts";
+import type { TuiSurface } from "./tui/theme.ts";
 import type { PackageManager, UpdateDeps } from "./update.ts";
 import type { UninstallDeps } from "./uninstall.ts";
 
@@ -199,20 +199,19 @@ export function windowTitle(cwd: string): string {
 }
 
 /**
- * Sets the blinking bar cursor (DECSCUSR 5) and, when colors are on, the terminal's default colors (OSC 10 and 11), each in one write, and
- * returns the function that resets them (DECSCUSR 0, OSC 110 and 111), or undefined without a terminal. The cursor shape is set under NO_COLOR too.
+ * Sets the blinking bar cursor (DECSCUSR 5) in one write and returns the function that resets it (DECSCUSR 0), or undefined without a terminal.
+ * Host terminal foreground/background colors (OSC 10/11) are left untouched; Piroboros paints its own surface inside its Ink boxes.
  * The reset runs once: when the app ends, at process exit, and on SIGTERM, SIGHUP and SIGBREAK (which exit with 1,
  * as a default kill does, without releasing the lock; the OS frees it). A hard kill resets nothing.
  */
 export function applyTheme(
-	env: NodeJS.ProcessEnv,
+	_env: NodeJS.ProcessEnv,
 	tty: boolean,
 	write: (text: string) => void = (text) => writeSync(1, text),
-	surface?: TuiSurface,
+	_surface?: TuiSurface,
 ): (() => void) | undefined {
 	if (!tty) return undefined;
-	const colors = themeSequences(env, tty, surface);
-	const sequences = { start: `\u{1B}[5 q${colors?.start ?? ""}`, end: `\u{1B}[0 q${colors?.end ?? ""}` };
+	const sequences = { start: "\u{1B}[5 q", end: "\u{1B}[0 q" };
 	let done = false;
 	const reset = (): void => {
 		if (done) return;
@@ -417,11 +416,12 @@ export async function main(argv: readonly string[], deps: MainDeps = {}): Promis
 			const result = await runSetupTui({ home, models, store, deviceId: () => getDeviceId(home), existing: readSettings(home), env, custom });
 			if (result.status === "cancelled") return EXIT.failure;
 		}
-		const [{ openRuntime }, { createStatusBus }, appMod, appearanceMod] = await Promise.all([
+		const [{ openRuntime }, { createStatusBus }, appMod, appearanceMod, themeMod] = await Promise.all([
 			import("./runtime.ts"),
 			import("./tui/session-core.ts"),
 			deps.app === undefined ? import("./tui/app.ts") : Promise.resolve(undefined),
 			deps.app === undefined && process.stdout.isTTY ? import("./tui/appearance.ts") : Promise.resolve(undefined),
+			deps.app === undefined && process.stdout.isTTY ? import("./tui/theme.ts") : Promise.resolve(undefined),
 		]);
 		const bus = createStatusBus();
 		const rt = await openRuntime({ home, models, customProviders: custom, cwd: deps.cwd, profile: deps.profile, env, ...(parsed.model === undefined ? {} : { main: parsed.model }), ...(parsed.noCodemode ? { noCodemode: true } : {}), onStatus: (s) => bus.set(s), onRestore: (text) => bus.restore(text), onReport: (m) => bus.set({ kind: "error", message: m }) });
@@ -434,11 +434,13 @@ export async function main(argv: readonly string[], deps: MainDeps = {}): Promis
 			const compactor = rt.compactor.state();
 			if (compactor.label === "not configured") banners.push("compactor: not configured");
 			else if (compactor.label === "disabled") banners.push(`compactor disabled: ${compactor.reason ?? "no reason recorded"}`);
-			if (appearanceMod !== undefined && process.stdout.isTTY) {
+			if (appearanceMod !== undefined && themeMod !== undefined && process.stdout.isTTY) {
 				process.stdout.write(`\u{1B}]0;${windowTitle(deps.cwd ?? process.cwd())}\u{7}`);
 				const appAppearance = appearanceMod.loadAppearance(home);
 				appearanceMod.activateTuiTheme(appAppearance.theme);
-				resetTheme = applyTheme(env, true, undefined, appearanceMod.resolveTuiSurface(appAppearance));
+				themeMod.setActiveTuiSurface(appearanceMod.resolveTuiSurface(appAppearance));
+				themeMod.setActiveTuiWallpaper(appearanceMod.resolveTuiWallpaper(home, appAppearance));
+				resetTheme = applyTheme(env, true);
 			}
 			const outcome = await (deps.app ?? appMod!.runApp)(rt, banners, bus);
 			if (outcome !== undefined) { err(storageFailureLine(outcome.failed)); return EXIT.failure; }

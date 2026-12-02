@@ -1,6 +1,6 @@
 import { createElement, type ReactElement } from "react";
 import { Text, type TextProps } from "ink";
-import { THEME } from "./theme.ts";
+import { getActiveTuiSurface, getActiveTuiWallpaper, THEME } from "./theme.ts";
 import type { FrameLine } from "./viewport.ts";
 import { safeAuthUrl, sanitizeTerminal } from "./sanitize-text.ts";
 
@@ -18,12 +18,27 @@ export function SafeText({ children, ...props }: SafeTextProps): ReactElement {
 
 /** One Text per frame row, each drawn on a single row: an empty row is a space (an empty Text may take no row), and a row that is too wide is cut. */
 export function rowsOf(lines: readonly FrameLine[], prefix: string): ReactElement[] {
+	const surface = getActiveTuiSurface();
+	const defaultFg = getActiveTuiWallpaper() === undefined && surface.mode === "color" ? surface.fg : undefined;
 	return lines.map((line, i) => {
 		const key = `${prefix}${i}`;
 		if (line.text === "") return safe(" ", { key, wrap: "truncate-end" });
 		// One outer Text decides the truncation; the span Texts nest inside it and carry only a color and bold.
-		if (line.spans !== undefined) return createElement(Text, { key, wrap: "truncate-end" }, ...line.spans.map((span, j) => createElement(Text, { key: j, ...(span.color === undefined ? {} : { color: span.color }), ...(span.bg === undefined ? {} : { backgroundColor: span.bg }), ...(span.bold === true ? { bold: true } : {}), ...(span.italic === true ? { italic: true } : {}), ...(span.dim === true ? { dimColor: true } : {}) }, sanitizeTerminal(span.text))));
-		const color = line.color ?? (line.dim === true ? THEME.muted : undefined);
+		if (line.spans !== undefined) {
+			return createElement(
+				Text,
+				{ key, wrap: "truncate-end" },
+				...line.spans.map((span, j) => {
+					const spanColor = span.color ?? defaultFg;
+					return createElement(
+						Text,
+						{ key: j, ...(spanColor === undefined ? {} : { color: spanColor }), ...(span.bg === undefined ? {} : { backgroundColor: span.bg }), ...(span.bold === true ? { bold: true } : {}), ...(span.italic === true ? { italic: true } : {}), ...(span.dim === true ? { dimColor: true } : {}) },
+						sanitizeTerminal(span.text),
+					);
+				}),
+			);
+		}
+		const color = line.color ?? (line.dim === true ? THEME.muted : defaultFg);
 		return safe(line.text, { key, wrap: "truncate-end", ...(line.bold === true ? { bold: true } : {}), ...(color === undefined ? {} : { color }) });
 	});
 }

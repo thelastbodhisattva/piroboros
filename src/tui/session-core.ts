@@ -14,15 +14,15 @@ import { COMMANDS, unknownCommand } from "./commands.ts";
 import { skillsReport } from "../skills.ts";
 import { runSettings, SECURITY_CONFIRM } from "./settings.ts";
 import {
-	activateTuiTheme, applyWindowsTerminalBackground, BACKGROUND_FITS, clearWindowsTerminalBackground,
+	activateTuiTheme, BACKGROUND_FITS, clearWindowsTerminalBackground,
 	deleteBackgroundImage, findWindowsTerminalSettingsPath, getTheme, isValidThemeId, isValidTuiBg,
 	loadAppearance, loadBackgroundImageFromPath, normalizeTuiBg, openNativeImagePicker,
-	resolveConfinedBackgroundPath, resolveTuiSurface, saveAppearance, scanLocalBackgroundImages,
+	resolveTuiSurface, resolveTuiWallpaper, saveAppearance, scanLocalBackgroundImages,
 	THEME_IDS, TUI_BG_PRESETS, type AppearanceConfig, type BackgroundFit,
 } from "./appearance.ts";
 import { messageFrameRows } from "./highlight.ts";
 import { pill, type PillState } from "./pane-model.ts";
-import { applyTuiSurface, applyTuiWallpaper, THEME } from "./theme.ts";
+import { setActiveTuiSurface, setActiveTuiWallpaper, THEME } from "./theme.ts";
 import { clip, spanLine, spanRow, spansOf, wrap, type FrameLine, type Span } from "./viewport.ts";
 import { pickModel, runLogin, runSetup, SetupCancelled, type SetupIO, type ThinkingLevel } from "../setup.ts";
 import { formatDoctorReport, runDoctor } from "../doctor.ts";
@@ -1033,23 +1033,51 @@ export function runCommand(rt: Runtime, text: string, ask?: (question: string) =
 	if (name === "theme") {
 		const home = rt.guard.config().home;
 		const current = loadAppearance(home);
+		const applyThemeChoice = (choice: string): string => {
+			if (!isValidThemeId(choice)) return `unknown theme "${choice}"; choose one of: ${THEME_IDS.join(", ")}`;
+			const saved = saveAppearance(home, { ...current, theme: choice });
+			const next = activateTuiTheme(choice);
+			setActiveTuiSurface(resolveTuiSurface(saved));
+			setActiveTuiWallpaper(resolveTuiWallpaper(home, saved));
+			return `theme set to ${next.name} (${next.id})`;
+		};
 		const target = rest[0]?.toLowerCase();
 		if (target === undefined) {
-			const preset = getTheme(current.theme);
-			return `theme: ${preset.name} (${preset.id}) — available: ${THEME_IDS.join(", ")}`;
+			if (flow === undefined) {
+				const preset = getTheme(current.theme);
+				return `theme: ${preset.name} (${preset.id}) — available: ${THEME_IDS.join(", ")}`;
+			}
+			return settled(
+				flow(async (io) => {
+					const picked = await io.choose(
+						`TUI color theme (current: ${current.theme})`,
+						THEME_IDS.map((id) => {
+							const p = getTheme(id);
+							return {
+								id,
+								label: `${p.name} (${p.id}, ${p.mode})${id === current.theme ? " [current]" : ""} — ${p.description}`,
+								keywords: `${p.id} ${p.name} ${p.mode} ${p.description}`,
+							};
+						}),
+						current.theme,
+					);
+					return applyThemeChoice(picked);
+				}),
+				"theme unchanged",
+			);
 		}
-		if (!isValidThemeId(target)) return `unknown theme "${rest[0]}"; choose one of: ${THEME_IDS.join(", ")}`;
-		const saved = saveAppearance(home, { ...current, theme: target });
-		const next = activateTuiTheme(target);
-		applyTuiSurface(process.env, Boolean(process.stdout.isTTY), resolveTuiSurface(saved));
-		return `theme set to ${next.name} (${next.id})`;
+		return applyThemeChoice(target);
 	}
 	if (name === "bg") {
 		const home = rt.guard.config().home;
 		const cwd = (rt.settings() as { cwd?: string }).cwd ?? process.cwd();
 		const isUnderTest = process.env.NODE_TEST_CONTEXT !== undefined || process.env.PIROBOROS_TEST === "1";
 		const wtSettingsPath = isUnderTest ? undefined : findWindowsTerminalSettingsPath(process.env);
-		const wtBackupPath = join(home, "wt-settings.backup.json");
+		const cleanupLegacyWt = (): string => {
+			if (wtSettingsPath === undefined) return "";
+			const wtRes = clearWindowsTerminalBackground(wtSettingsPath, join(home, "backgrounds"));
+			return wtRes.ok && wtRes.cleared ? " and removed legacy Piroboros Windows Terminal entry" : "";
+		};
 		const applyChoice = (rawChoice: string): string => {
 			if (!isValidTuiBg(rawChoice)) {
 				return `unknown TUI background "${rawChoice}"; pass a .jpg/.jpeg/.png image path, clear, #rrggbb, or: ${TUI_BG_PRESETS.map((p) => p.id).join(", ")}`;
@@ -1064,30 +1092,30 @@ export function runCommand(rt: Runtime, text: string, ask?: (question: string) =
 					...(nextBg === undefined ? {} : { tuiBg: nextBg }),
 				},
 			});
-			applyTuiSurface(process.env, Boolean(process.stdout.isTTY), resolveTuiSurface(nextApp));
+			setActiveTuiSurface(resolveTuiSurface(nextApp));
+			const activeWp = resolveTuiWallpaper(home, nextApp);
+			setActiveTuiWallpaper(activeWp);
+			const wpNote = activeWp !== undefined ? " (wallpaper blended over it; use /bg clear to remove image)" : "";
 			return nextBg === undefined
-				? `TUI background: following active theme (${getTheme(nextApp.theme).name})`
+				? `TUI background: following active theme (${getTheme(nextApp.theme).name})${wpNote}`
 				: nextBg === "terminal"
-					? "TUI background: native terminal default"
-					: `TUI background set to ${nextBg}`;
+					? `TUI background: native terminal default${wpNote}`
+					: `TUI background set to ${nextBg}${wpNote}`;
 		};
-		const applyWallpaperResult = (saved: { appearance: AppearanceConfig; storedPath: string }): string => {
-			const emittedIterm = applyTuiWallpaper(saved.storedPath, process.env, Boolean(process.stdout.isTTY));
+		const applyWallpaperResult = (saved: { appearance: AppearanceConfig }): string => {
 			const nameLabel = saved.appearance.background.filename ?? "custom wallpaper";
-			const webNote = "Saved for Web UI canvas.";
-			if (emittedIterm) return `background wallpaper set to ${nameLabel} (applied live to iTerm2; ${webNote})`;
-			if (wtSettingsPath !== undefined) return `background wallpaper set to ${nameLabel} (${webNote} Run /bg to apply live to Windows Terminal.)`;
-			return `background wallpaper set to ${nameLabel} (${webNote})`;
+			const wtNote = cleanupLegacyWt();
+			const wp = resolveTuiWallpaper(home, saved.appearance);
+			setActiveTuiWallpaper(wp);
+			return wp !== undefined
+				? `background wallpaper set to ${nameLabel} (${Math.round(saved.appearance.background.opacity * 100)}%, ${saved.appearance.background.fit}; active in Piroboros TUI & Web UI${wtNote})`
+				: `background wallpaper set to ${nameLabel} (saved for Web UI; TUI could not decode this image format${wtNote})`;
 		};
 		const clearWallpaper = (): string => {
 			const nextApp = deleteBackgroundImage(home, loadAppearance(home));
-			applyTuiWallpaper(undefined, process.env, Boolean(process.stdout.isTTY));
-			let wtNote = "";
-			if (wtSettingsPath !== undefined) {
-				const wtRes = clearWindowsTerminalBackground(wtSettingsPath, join(home, "backgrounds"));
-				if (wtRes.ok && wtRes.cleared) wtNote = " and Windows Terminal";
-			}
-			applyTuiSurface(process.env, Boolean(process.stdout.isTTY), resolveTuiSurface(nextApp));
+			const wtNote = cleanupLegacyWt();
+			setActiveTuiWallpaper(undefined);
+			setActiveTuiSurface(resolveTuiSurface(nextApp));
 			return `background wallpaper removed${wtNote}`;
 		};
 
@@ -1173,10 +1201,7 @@ export function runCommand(rt: Runtime, text: string, ask?: (question: string) =
 						...currentApp,
 						background: { ...currentApp.background, opacity: Number.isFinite(nextOp) ? nextOp : currentApp.background.opacity, fit: fitId },
 					});
-					if (wtSettingsPath !== undefined && updated.background.ext !== undefined) {
-						const stored = resolveConfinedBackgroundPath(home, updated.background.ext);
-						applyWindowsTerminalBackground(wtSettingsPath, stored, updated.background.opacity, updated.background.fit, wtBackupPath);
-					}
+					setActiveTuiWallpaper(resolveTuiWallpaper(home, updated));
 					return `wallpaper updated: ${updated.background.filename ?? "custom"} (${Math.round(updated.background.opacity * 100)}%, ${updated.background.fit})`;
 				}
 				if (picked === PICK_IMAGE) {
@@ -1229,30 +1254,7 @@ export function runCommand(rt: Runtime, text: string, ask?: (question: string) =
 							io.notify("error", saved.error);
 							continue;
 						}
-						const emittedIterm = applyTuiWallpaper(saved.storedPath, process.env, Boolean(process.stdout.isTTY));
-						if (wtSettingsPath !== undefined) {
-							const applyWt = await io.confirm("Apply this wallpaper live to Windows Terminal (creates settings backup first)?", true);
-							if (applyWt) {
-								const wtRes = applyWindowsTerminalBackground(
-									wtSettingsPath,
-									saved.storedPath,
-									saved.appearance.background.opacity,
-									saved.appearance.background.fit,
-									wtBackupPath,
-								);
-								if (wtRes.ok) {
-									const termApp = saveAppearance(home, {
-										...saved.appearance,
-										background: { ...saved.appearance.background, tuiBg: "terminal" },
-									});
-									applyTuiSurface(process.env, Boolean(process.stdout.isTTY), resolveTuiSurface(termApp));
-									return `background wallpaper set to ${saved.appearance.background.filename ?? "custom"} (applied live to Windows Terminal)`;
-								}
-								io.notify("warn", wtRes.error);
-							}
-						}
-						if (emittedIterm) return `background wallpaper set to ${saved.appearance.background.filename ?? "custom"} (applied live to iTerm2)`;
-						return `background wallpaper set to ${saved.appearance.background.filename ?? "custom"} (saved to ${saved.storedPath})`;
+						return applyWallpaperResult(saved);
 					}
 				}
 				if (picked !== CUSTOM_HEX) return applyChoice(picked);

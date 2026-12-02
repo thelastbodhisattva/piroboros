@@ -27,7 +27,8 @@ import { panelLines, SessionPanel, type PanelData } from "./panel.ts";
 import { buildPicker, PICKER_MAX_ROWS } from "./picker.ts";
 import { rowsOf } from "./sanitize.ts";
 import { applyOverlay, buildFrame, createSetupDriver, type SetupDriver } from "./setup.ts";
-import { getActiveThemeVersion, onThemeChange, THEME } from "./theme.ts";
+import { getActiveThemeVersion, getActiveTuiSurface, getActiveTuiWallpaper, onThemeChange, setActiveTuiCursorRow, THEME } from "./theme.ts";
+import { createWallpaperStdout } from "./wallpaper-compositor.ts";
 import { allocate, chatIndicator, chatWindow, clip, dropLast, spanLine, tail, wrap, type FrameLine, type Span } from "./viewport.ts";
 import { SetupCancelled, type SetupIO } from "../setup.ts";
 import { scheduleUpdateCheck } from "../update.ts";
@@ -417,6 +418,10 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 	const label = rt.compactor.state().label;
 	const growing = viewBanner(label, viewBytes);
 	const frameWidth = Math.max(1, columns - 1);
+	const surface = getActiveTuiSurface();
+	const hasWallpaper = getActiveTuiWallpaper() !== undefined;
+	const rootSurfaceProps = !hasWallpaper && surface.mode === "color" ? { backgroundColor: surface.bg, width: frameWidth } : {};
+	const borderBgProps = !hasWallpaper && surface.mode === "color" ? { borderBackgroundColor: surface.bg } : {};
 	// The framed layout (P18): a header row, a chat box, a right box and an input box. Under 60 columns or 16 rows the P17 layout is drawn.
 	const framed = screenRows >= 16 && columns >= 60;
 	// Tall: a rule under the header and the title row of the chat box (2 more rows of chrome).
@@ -440,12 +445,28 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 	const sessionUsage = sessionUsageRef.current.update(entries);
 	const statusInput: StatusInput = { main: settings.main, last: lastReply, compactor: label, thinking: settings.thinking ?? "medium", busy: running, ...(memoryStatus === undefined ? {} : { memory: memoryStatus }), ...(status.kind === "turn_failed" ? { failed: status.message } : {}) };
 	const statusText = formatStatus(statusInput, frameWidth);
+	const overlayOpen = driver.state().request !== undefined || flows.current.size > 0;
+	const allLines = overlayOpen ? [] : linesOf(entries);
+	const currentSearchQuery = chatSearchQuery(searchStateRef.current);
+	const searchResult = !overlayOpen && isChatSearchOpen(searchStateRef.current) ? searchChatLines(allLines, currentSearchQuery) : undefined;
+	const searchState = searchResult?.active
+		? transitionChatSearch(searchStateRef.current, {
+				type: "sync-matches",
+				matchKeys: searchResult.matches.map((m) => m.key),
+			})
+		: searchStateRef.current;
+	useEffect(() => {
+		if (searchState !== searchStateRef.current) {
+			searchStateRef.current = searchState;
+		}
+	}, [searchState]);
 	// An open overlay replaces the chat and the pane, and the input line is hidden. State keeps updating underneath.
 	// The frame plus the one-line status stays under the terminal height, and no line is wider than the terminal.
-	if (driver.state().request !== undefined || flows.current.size > 0) {
+	if (overlayOpen) {
 		setCursorPosition(undefined);
+		setActiveTuiCursorRow(undefined);
 		const frame = buildFrame(driver.state(), columns, screenRows - 1);
-		return createElement(Box, { flexDirection: "column" }, ...rowsOf(frame, "o"), ...rowsOf([{ text: clip(statusText, frameWidth), dim: true }], "status"));
+		return createElement(Box, { flexDirection: "column", ...rootSurfaceProps }, ...rowsOf(frame, "o"), ...rowsOf([{ text: clip(statusText, frameWidth), dim: true }], "status"));
 	}
 	// Wide terminal: the right column is always there, with fixed widths, and shows the Conclave pane while a run is on
 	// screen and the session panel otherwise. Narrow terminal: the chat alone, and the pane under it while a pipeline exists.
@@ -486,20 +507,6 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 		entries.length >= historyLimitRef.current && historyLimitRef.current < 600
 			? [{ text: "(older history not shown — PgUp at top loads more)", dim: true }]
 			: [];
-	const allLines = linesOf(entries);
-	const currentSearchQuery = chatSearchQuery(searchStateRef.current);
-	const searchResult = isChatSearchOpen(searchStateRef.current) ? searchChatLines(allLines, currentSearchQuery) : undefined;
-	const searchState = searchResult?.active
-		? transitionChatSearch(searchStateRef.current, {
-				type: "sync-matches",
-				matchKeys: searchResult.matches.map((m) => m.key),
-			})
-		: searchStateRef.current;
-	useEffect(() => {
-		if (searchState !== searchStateRef.current) {
-			searchStateRef.current = searchState;
-		}
-	}, [searchState]);
 	const activeMatchIdx = searchState.kind === "matched" ? searchState.activeIndex : -1;
 	const activeMatchKey = chatSearchActiveKey(searchState);
 	const lines = searchResult?.active && searchState.filterOnly ? allLines.filter((line) => searchResult.matchedKeys.has(line.key)) : allLines;
@@ -612,10 +619,10 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 			? createElement(
 				Box,
 				{ key: "panes", flexDirection: "row" },
-				createElement(Box, { key: "left", ...box, borderColor: THEME.border, width: leftWidth, height: boxHeight }, ...leftRows),
-				createElement(Box, { key: "right", ...box, borderColor: THEME.border, width: frameWidth - leftWidth, height: boxHeight }, ...rowsOf(panel!.lines, "r")),
+				createElement(Box, { key: "left", ...box, ...borderBgProps, borderColor: THEME.border, width: leftWidth, height: boxHeight }, ...leftRows),
+				createElement(Box, { key: "right", ...box, ...borderBgProps, borderColor: THEME.border, width: frameWidth - leftWidth, height: boxHeight }, ...rowsOf(panel!.lines, "r")),
 			)
-			: createElement(Box, { key: "panes", ...box, borderColor: THEME.border, width: frameWidth, height: boxHeight }, ...leftRows, ...(alloc.pane === 0 ? [] : [...rowsOf([{ text: "─".repeat(innerWidth), dim: true }], "m"), createElement(ConclavePane, { key: "pane", model: pane!, width: innerWidth, maxRows: alloc.pane, stacked: true, framed: true, ...(paneThinking === undefined ? {} : { thinking: paneThinking }) })]))
+			: createElement(Box, { key: "panes", ...box, ...borderBgProps, borderColor: THEME.border, width: frameWidth, height: boxHeight }, ...leftRows, ...(alloc.pane === 0 ? [] : [...rowsOf([{ text: "─".repeat(innerWidth), dim: true }], "m"), createElement(ConclavePane, { key: "pane", model: pane!, width: innerWidth, maxRows: alloc.pane, stacked: true, framed: true, ...(paneThinking === undefined ? {} : { thinking: paneThinking }) })]))
 		: sideBySide
 		? createElement(
 			Box,
@@ -679,9 +686,10 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 		const cursorOffset = searchActive ? stringWidth(shownTail) : inputWin!.cursorCol;
 		const y = inputRowIndex([bodyRows, Math.min(standingShown, standing.length), noteFrame.length, alertsShown, alloc.status === 0 ? 0 : 1, picker.lines.length, hint.length], false);
 		setCursorPosition(alloc.input === 0 ? undefined : { x: Math.min(frameWidth, inputPrefixWidth + cursorOffset), y });
+		setActiveTuiCursorRow(alloc.input === 0 ? undefined : y);
 		return createElement(
 			Box,
-			{ flexDirection: "column" },
+			{ flexDirection: "column", ...rootSurfaceProps },
 			body,
 			...common,
 			...(alloc.status === 0 ? [] : rowsOf([{ text: statusText, dim: true }], "t")),
@@ -716,26 +724,41 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 	const y = inputRowIndex([1, tall ? 1 : 0, boxHeight, Math.min(standingShown, standing.length), noteFrame.length, alertsShown, alloc.status === 0 ? 0 : 1, picker.lines.length], true);
 	const cursorCol = activeValue === "" ? 0 : (searchActive ? stringWidth(left[1]!.text) : framedWin!.cursorCol);
 	setCursorPosition({ x: 2 + prefixWidth + cursorCol, y });
+	setActiveTuiCursorRow(y);
 	return createElement(
 		Box,
-		{ flexDirection: "column" },
+		{ flexDirection: "column", ...rootSurfaceProps },
 		...rowsOf([headerRow(running, status, pane?.live === true ? { done: pane.rows.filter((row) => row.state === "done").length, total: pane.rows.length } : undefined, frameWidth)], "H"),
 		...(tall ? rowsOf([ruleLine(frameWidth)], "R") : []),
 		body,
 		...common,
 		...(alloc.status === 0 ? [] : rowsOf([statusRow], "t")),
 		...rowsOf(picker.lines, "k"),
-		createElement(Box, { key: "input", borderStyle: "round", borderColor: THEME.accent, paddingX: 1, width: frameWidth, height: 3, overflow: "hidden", flexShrink: 0 }, ...rowsOf([inputRow], "i")),
+		createElement(Box, { key: "input", borderStyle: "round", ...borderBgProps, borderColor: THEME.accent, paddingX: 1, width: frameWidth, height: 3, overflow: "hidden", flexShrink: 0 }, ...rowsOf([inputRow], "i")),
 	);
 }
 
 export async function runApp(rt: Runtime, banners: string[], bus: StatusBus, io: { stdout?: NodeJS.WriteStream; stdin?: NodeJS.ReadStream } = {}): Promise<{ failed: unknown } | undefined> {
-	const app = render(createElement(App, { rt, banners, bus }), { exitOnCtrlC: false, stdout: io.stdout, stdin: io.stdin, patchConsole: false });
-	// A failed durable session leaves nothing to type into: unmount and hand the storage error to the caller.
-	const outcome = await Promise.race([app.waitUntilExit().then(() => undefined), rt.fatal.then((failed) => ({ failed }))]);
-	if (outcome !== undefined) {
-		app.unmount();
-		await app.waitUntilExit().catch(() => {});
+	const wrappedStdout = createWallpaperStdout(io.stdout ?? process.stdout);
+	const app = render(createElement(App, { rt, banners, bus }), { exitOnCtrlC: false, stdout: wrappedStdout, stdin: io.stdin, patchConsole: false });
+	let lastWallpaperKey = getActiveTuiWallpaper()?.key;
+	const stopWallpaperWatch = onThemeChange(() => {
+		const nextKey = getActiveTuiWallpaper()?.key;
+		if (nextKey !== lastWallpaperKey) {
+			lastWallpaperKey = nextKey;
+			app.clear();
+		}
+	});
+	try {
+		// A failed durable session leaves nothing to type into: unmount and hand the storage error to the caller.
+		const outcome = await Promise.race([app.waitUntilExit().then(() => undefined), rt.fatal.then((failed) => ({ failed }))]);
+		if (outcome !== undefined) {
+			app.unmount();
+			await app.waitUntilExit().catch(() => {});
+		}
+		return outcome;
+	} finally {
+		stopWallpaperWatch();
+		setActiveTuiCursorRow(undefined);
 	}
-	return outcome;
 }

@@ -1,5 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import chalk from "chalk";
 import { createElement } from "react";
@@ -7,11 +10,12 @@ import { render } from "ink";
 import { PendingDoc } from "../chat/turn.ts";
 import { ViewDoc } from "../chat/tree.ts";
 import { LiveDoc, type EntryRecord } from "../durable.ts";
-import { App, createSessionUsageTracker, createStatusBus, formatCacheDisplay, formatCachePct, framedRows, linesOf, sessionUsageOf, statsOf, type Line } from "./app.ts";
+import { App, createSessionUsageTracker, createStatusBus, formatCacheDisplay, formatCachePct, framedRows, linesOf, runCommand, sessionUsageOf, statsOf, type Line } from "./app.ts";
 import { activateTuiTheme, getTheme } from "./appearance.ts";
+import { COMMANDS } from "./commands.ts";
 import { highlightCacheSizes, messageFrameRows, renderMessageSegments } from "./highlight.ts";
 import { paneLines, pill, rightPanelLines, type PaneModel } from "./pane.ts";
-import { getActiveThemeId, THEME } from "./theme.ts";
+import { getActiveThemeId, setActiveTuiSurface, THEME } from "./theme.ts";
 
 const makeEntry = (overrides: Record<string, unknown>): EntryRecord =>
 	({
@@ -304,34 +308,69 @@ async function waitForChunks(chunks: string[], pred: (text: string) => boolean, 
 	return chunks.join("");
 }
 
-function makeStubRuntime(entries: EntryRecord[], pendingItems: Array<{ text: string; source: string; member: string | null }> = []) {
+function makeStubRuntime(entries: EntryRecord[], pendingItems: Array<{ text: string; source: string; member: string | null }> = [], home?: string) {
+	const models = {
+		getProviders: () => [{ id: "openai", name: "OpenAI", auth: { apiKey: { envVars: ["OPENAI_API_KEY"] } } }],
+		getModels: () => [
+			{ id: "gpt-5", name: "GPT-5", provider: "openai", contextWindow: 200_000, maxTokens: 16_384, reasoning: true, input: ["text"] },
+		],
+		getModel: () => ({ contextWindow: 200_000, reasoning: true }),
+		getAuth: async () => ({ auth: { apiKey: "sk-test-stub" } }),
+	};
 	const rt = {
-		paths: { auth: "/tmp/no-auth.json" },
+		paths: { auth: home ? join(home, "auth.json") : "/tmp/no-auth.json" },
+		...(home === undefined ? {} : { guard: { config: () => ({ home, profile: home, deny: [], allow: [], shellTimeoutMs: 5_000, shellEnvAllow: [] }) } }),
 		settings: () => ({ main: "anthropic/claude-sonnet-4-5", thinking: "medium" }),
-		models: {
-			getProviders: () => [],
-			getModels: () => [],
-			getModel: () => ({ contextWindow: 200_000, reasoning: true }),
-		},
-		compactor: { state: () => ({ label: "configured" }), note: async () => undefined },
+		stored: () => ({ main: "anthropic/claude-sonnet-4-5", thinking: "medium" }),
+		updateSettings: () => ({ ok: true }),
+		checkMain: () => ({ ok: true }),
+		reload: async () => ({ ok: true }),
+		setupEnv: () => ({
+			home: home ?? tmpdir(),
+			models,
+			store: { get: async () => undefined, set: async () => {}, delete: async () => {} },
+			deviceId: "test-device",
+			existing: {},
+			env: {},
+		}),
+		loop: { wake: () => {} },
+		models,
+		compactor: { state: () => ({ label: "configured" }), note: async () => undefined, report: async () => "compactor: ok" },
 		memoryStatus: () => undefined,
 		thinking: {
 			mode: () => "summary",
 			subscribe: () => () => {},
+			set: () => {},
+			setGlobal: () => {},
+			cycle: () => "summary",
 			memo: { steps: () => [] },
 		},
 		skills: {
-			state: () => ({ skills: [], declined: [] }),
+			state: () => ({ skills: [], shadowed: [], declined: [], issues: [], pending: [], overflow: [] }),
+			rescan: () => {},
 			review: async () => undefined,
 		},
 		conclave: {
 			progress: async () => undefined,
+			cancel: async () => "no pipeline is running",
+			status: async () => "idle",
+			start: async () => ({ ok: false, error: "usage: /conclave <task text>" }),
+			approve: async () => ({ ok: false, error: "nothing to approve" }),
+			merge: async () => "nothing to merge",
+			discard: async () => "nothing to discard",
+			retry: async () => "nothing to retry",
 		},
+		akashic: async () => "memory: 0",
+		learner: { command: async () => "learning: off" },
+		telemetry: async () => "telemetry: 0",
+		codemode: { status: () => ({ enabled: true, toolCount: 0, timeoutMs: 60_000, memoryLimitMb: 64, maxToolCalls: 128, tools: [] }) },
 		agentTree: {
 			abortRoot: () => {},
+			abortInteractiveRoot: () => {},
 		},
 		layers: {
 			brief: async () => undefined,
+			status: async () => ({ branch: "main", headId: null, totalCommits: 0, casObjects: 0, trackedFiles: 0, branches: [], dirty: [] }),
 		},
 		root: {
 			entries: async () => ({ items: entries.map((e, i) => ({ ...e, id: i + 1 })) }),
@@ -341,7 +380,7 @@ function makeStubRuntime(entries: EntryRecord[], pendingItems: Array<{ text: str
 			snapshot: async (doc: unknown) => {
 				if (doc === PendingDoc) return { items: pendingItems };
 				if (doc === LiveDoc) return undefined;
-				if (doc === ViewDoc) return { bytes: 0 };
+				if (doc === ViewDoc) return { bytes: 0, lines: [], T: 0, batchSeq: 0, shrinking: false };
 				return undefined;
 			},
 			subscribeCommits: () => () => {},
@@ -483,6 +522,99 @@ describe("F-19 & F-24: pane.ts live colors, App rowCache theme key, queued CRLF,
 			stdin.end();
 			stdout.end();
 			await instance.waitUntilExit().catch(() => {});
+		}
+	});
+
+	it("live App opens and closes all bare interactive overlays without React hook-order crash", async () => {
+		const home = realpathSync.native(mkdtempSync(join(tmpdir(), "piro-app-overlays-")));
+		const stripAnsi = (s: string): string => s.replace(/\u001B\[[0-9;?]*[A-Za-z]/gu, "");
+		try {
+			const entries: EntryRecord[] = [
+				makeEntry({ id: 1, kind: "pi.user", model: [{ role: "user", content: "Overlay hook check", timestamp: 1_700_000_000_000 }] }),
+			];
+			const { stdout, stdin, chunks } = makeMockStreams(100, 28);
+			const rt = makeStubRuntime(entries, [], home);
+			const bus = createStatusBus();
+			const instance = render(createElement(App, { rt, banners: [], bus }), { exitOnCtrlC: false, stdout, stdin, patchConsole: false, interactive: true });
+			try {
+				await waitForChunks(chunks, (s) => stripAnsi(s).includes("Overlay hook check"));
+				const cases: Array<[string, string]> = [
+					["/bg", "Choose wallpaper image"],
+					["/theme", "TUI color theme"],
+					["/thinking", "Thinking effort"],
+					["/model", "Main model"],
+					["/login", "Sign in to"],
+					["/settings", "Settings (type to filter)"],
+					["/setup", "Continue with setup?"],
+				];
+				for (const [cmd, expectedTitle] of cases) {
+					chunks.length = 0;
+					stdin.write(cmd);
+					await waitForChunks(chunks, (s) => stripAnsi(s).includes(cmd));
+					chunks.length = 0;
+					stdin.write("\r");
+					const overlayOut = await waitForChunks(chunks, (s) => stripAnsi(s).includes(expectedTitle), 2_000);
+					assert.ok(
+						stripAnsi(overlayOut).includes(expectedTitle),
+						`Opening bare ${cmd} must render overlay (${expectedTitle}) without React hook-order crash`,
+					);
+					chunks.length = 0;
+					stdin.write("\x1b");
+					const afterEscape = await waitForChunks(chunks, (s) => stripAnsi(s).includes("Overlay hook check"), 2_000);
+					assert.ok(
+						stripAnsi(afterEscape).includes("Overlay hook check"),
+						`Closing bare ${cmd} overlay must restore chat view cleanly`,
+					);
+				}
+
+				// Verify every non-network bare command returns a defined reply cleanly without throwing.
+				const localCommands = COMMANDS.filter((c) => c.name !== "doctor" && c.name !== "update");
+				for (const c of localCommands) {
+					const out = runCommand(rt, `/${c.name}`);
+					assert.notEqual(out, undefined, `Bare /${c.name} should never fall through as chat text`);
+					if (typeof out !== "string") await out;
+				}
+			} finally {
+				instance.unmount();
+				stdin.end();
+				stdout.end();
+				await instance.waitUntilExit().catch(() => {});
+			}
+		} finally {
+			rmSync(home, { recursive: true, force: true });
+		}
+	});
+
+	it("paints custom TUI surface inside Piroboros boxes without emitting host-terminal OSC 10/11", async () => {
+		const prevChalkLevel = chalk.level;
+		chalk.level = 3;
+		try {
+			setActiveTuiSurface({ mode: "terminal" });
+			const entries: EntryRecord[] = [
+				makeEntry({ id: 1, kind: "pi.user", model: [{ role: "user", content: "Surface isolation check", timestamp: 1_700_000_000_000 }] }),
+			];
+			const { stdout, stdin, chunks } = makeMockStreams(90, 24);
+			const rt = makeStubRuntime(entries);
+			const bus = createStatusBus();
+			const instance = render(createElement(App, { rt, banners: [], bus }), { exitOnCtrlC: false, stdout, stdin, patchConsole: false, interactive: true });
+			try {
+				await waitForChunks(chunks, (s) => s.includes("Surface isolation check"));
+				chunks.length = 0;
+				setActiveTuiSurface({ mode: "color", bg: "#0B1220", fg: "#F4F4F5" });
+				const bgAnsi = "\u001B[48;2;11;18;32m";
+				const rendered = await waitForChunks(chunks, (s) => s.includes(bgAnsi));
+				assert.ok(rendered.includes(bgAnsi), "App must paint custom TUI background inside its own Ink Box");
+				assert.equal(rendered.includes("\u001B]10;"), false, "Must never emit host-terminal OSC 10");
+				assert.equal(rendered.includes("\u001B]11;"), false, "Must never emit host-terminal OSC 11");
+			} finally {
+				instance.unmount();
+				stdin.end();
+				stdout.end();
+				await instance.waitUntilExit().catch(() => {});
+			}
+		} finally {
+			setActiveTuiSurface({ mode: "terminal" });
+			chalk.level = prevChalkLevel;
 		}
 	});
 });
