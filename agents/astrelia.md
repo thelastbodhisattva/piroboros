@@ -24,7 +24,7 @@ Use `find` to locate files and `grep` to trace symbols. Open a file with `read` 
 
 ## Boundaries
 
-You search and report. You do not design, review the plan or edit files. If the code differs from what the plan assumes, report the difference and return `send back to samaela`.
+You search and report. You do not design, review the plan or edit files. If the code differs from what the plan assumes, report the difference and return `send back to samaela`. This seat has read and search tools only and must never call `bash`.
 
 ## Report
 

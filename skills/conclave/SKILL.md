@@ -60,7 +60,7 @@ Write the report about 80% of the way to ASD-STE100 (Simplified Technical Englis
 
 Keep the report under 3,000 characters. The final plan may be longer. Put long evidence earlier in your own chat, where `zoom("Your Name")` can reach it. By default a report longer than 4,000 characters is cut to its beginning and its end, and the next member never sees the middle. The final plan has a limit of 12,000 characters instead.
 
-Label every claim. Observed means you saw it in the code or in a command result. Sourced means it comes from documentation you read. Hypothesis means you infer it and have not checked. Unverified means you could not check it. Never present a hypothesis as a fact.
+Label every claim. Observed means you saw it in the code, or (for Vesperia only) in a command result. Sourced means it comes from documentation you read. Hypothesis means you infer it and have not checked. Unverified means you could not check it. Never present a hypothesis as a fact.
 
 If you cannot produce a report, say why in the first line of the final message. An empty final message stops the whole pipeline and is posted as a failure.
 

@@ -12,8 +12,9 @@ import { createGuard } from "../guard.ts";
 import { createAppModels, contextCheck, type Models } from "../models.ts";
 import { openRuntime } from "../runtime.ts";
 import { AgentTreeController, canonicalizeBranchKey } from "../state/agent-tree-fsm.ts";
+import { TurnStateDoc, ViewDoc } from "../chat/tree.ts";
 import { loadDefinitions, type AgentDef, type Definitions } from "./agents.ts";
-import { Conclave, ConclaveDoc } from "./pipeline.ts";
+import { Conclave, ConclaveDoc, REVIEW_ORDER, type PipelineInput } from "./pipeline.ts";
 
 function makeAssistant(text: string, modelId: string) {
 	return {
@@ -612,8 +613,107 @@ test("F-18.5: openRuntime() startup failure after bindZoomAgentTree() releases t
 	}
 });
 
-// Sanity helper keeping loadDefinitions imported cleanly without unused warning
-void loadDefinitions;
+test("Conclave role tails explicitly prohibit bash for read-only seats without busting shared KV prefix", async () => {
+	const defs = loadDefinitions();
+	assert.match(defs.skill, /Only Vesperia can write or edit files and run shell commands\./u);
+	assert.match(defs.skill, /Observed means you saw it in the code, or \(for Vesperia only\) in a command result\./u);
+
+	for (const seat of REVIEW_ORDER) {
+		const def = defs.agents.get(seat);
+		assert.ok(def !== undefined, `Expected definition for read-only seat ${seat}`);
+		assert.equal(def.tools.includes("bash"), false, `${seat} must not list bash`);
+		assert.equal(def.tools.includes("write"), false, `${seat} must not list write`);
+		assert.equal(def.tools.includes("edit"), false, `${seat} must not list edit`);
+		assert.match(
+			def.body,
+			/read and search tools only.*must never call\s+`bash`/iu,
+			`${seat}.md role tail must explicitly prohibit calling bash`,
+		);
+	}
+
+	const vesperiaDef = defs.agents.get("vesperia");
+	assert.ok(vesperiaDef !== undefined);
+	assert.equal(vesperiaDef.tools.includes("bash"), true);
+	assert.doesNotMatch(vesperiaDef.body, /must never call\s+`?bash`?/iu);
+
+	const { models } = await makeMockModels(async () => "ok");
+	const conclave = new Conclave({
+		settings: () => ({}),
+		models,
+		registry: {} as never,
+		cwd: process.cwd(),
+	});
+
+	const input: PipelineInput = {
+		mode: "review",
+		members: ["samaela", "nytheria", "elaria"],
+		task: "Review read-only prompt framing",
+		models: { samaela: "m", nytheria: "m", elaria: "m" },
+		thinking: { samaela: "high", nytheria: "medium", elaria: "medium" },
+		limits: {
+			samaela: { maxTurns: 10, idleTimeoutMs: 60_000 },
+			nytheria: { maxTurns: 10, idleTimeoutMs: 60_000 },
+			elaria: { maxTurns: 10, idleTimeoutMs: 60_000 },
+		},
+		agents: {
+			samaela: { display: "Samaela", instructions: defs.skill, role: defs.agents.get("samaela")!.body, tools: defs.agents.get("samaela")!.tools },
+			nytheria: { display: "Nytheria", instructions: defs.skill, role: defs.agents.get("nytheria")!.body, tools: defs.agents.get("nytheria")!.tools },
+			// Custom role omitting explicit bash prohibition tests fallback tail guard without altering shared prefix
+			elaria: { display: "Elaria", instructions: defs.skill, role: "Custom logic check role without bash line.", tools: defs.agents.get("elaria")!.tools },
+		},
+		cwd: process.cwd(),
+		reportMax: 4_000,
+		prior: [],
+	};
+
+	const fakeRt = {
+		snapshot: async (doc: unknown) => {
+			if (doc === ConclaveDoc) {
+				return { review: { complete: false, reports: [{ name: "Samaela", text: "Verdict: plan ready\nSteps: 1", failed: false }] } };
+			}
+			if (doc === ViewDoc) return { lines: [{ key: "1", role: "user", text: "Shared chat line" }], bytes: 32 };
+			if (doc === TurnStateDoc) return { windowStart: 0, compactor: "configured" };
+			return undefined;
+		},
+	} as never;
+
+	const textBlocks = (blocks: Awaited<ReturnType<Conclave["brief"]>>) => {
+		assert.ok(Array.isArray(blocks), "Expected array UserInput blocks from conclave.brief()");
+		return blocks.map((b) => (b.type === "text" ? b.text : ""));
+	};
+
+	const nytheriaBlocks = textBlocks(await conclave.brief(fakeRt, ctx, input, 1));
+	const elariaBlocks = textBlocks(await conclave.brief(fakeRt, ctx, input, 2));
+
+	// Shared KV-cache prefix blocks (everything before the final role tail block) must stay byte-for-byte identical
+	assert.deepEqual(
+		nytheriaBlocks.slice(0, -1),
+		elariaBlocks.slice(0, -1),
+		"Read-only guard must live in tail so shared KV prefix stays byte-identical across seats",
+	);
+
+	const nythTail = nytheriaBlocks.at(-1)!;
+	const elariaTail = elariaBlocks.at(-1)!;
+	assert.equal((nythTail.match(/must never call\s+`bash`/giu) ?? []).length, 1, "Shipped seat role tail must not duplicate the bash prohibition");
+	assert.equal((elariaTail.match(/must never call\s+`bash`/giu) ?? []).length, 1, "Custom role omitting bash prohibition gets fallback tail guard");
+
+	const execInput: PipelineInput = {
+		mode: "execute",
+		members: ["vesperia"],
+		task: "Execute plan",
+		models: { vesperia: "m" },
+		thinking: { vesperia: "medium" },
+		limits: { vesperia: { maxTurns: 10, idleTimeoutMs: 60_000 } },
+		agents: {
+			vesperia: { display: "Vesperia", instructions: defs.skill, role: vesperiaDef.body, tools: vesperiaDef.tools },
+		},
+		cwd: process.cwd(),
+		reportMax: 4_000,
+		prior: [{ name: "Samaela", text: "Verdict: plan ready", failed: false }],
+	};
+	const vespBlocks = textBlocks(await conclave.brief(fakeRt, ctx, execInput, 0));
+	assert.doesNotMatch(vespBlocks.at(-1)!, /must never call\s+`?bash`?/iu);
+});
 
 test("Wave3-Group3: LayerStore imports and executes transitionLayerModel from layer-fsm.ts as single source of truth", async () => {
 	const layersSrc = readFileSync(new URL("../ws/layers.ts", import.meta.url), "utf8");
