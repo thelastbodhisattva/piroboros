@@ -738,9 +738,9 @@ export function App({ rt, banners, bus, overlay }: { rt: Runtime; banners: strin
 	);
 }
 
-export async function runApp(rt: Runtime, banners: string[], bus: StatusBus, io: { stdout?: NodeJS.WriteStream; stdin?: NodeJS.ReadStream } = {}): Promise<{ failed: unknown } | undefined> {
+export async function runApp(rt: Runtime, banners: string[], bus: StatusBus, io: { stdout?: NodeJS.WriteStream; stdin?: NodeJS.ReadStream; interactive?: boolean } = {}): Promise<{ failed: unknown } | undefined> {
 	const wrappedStdout = createWallpaperStdout(io.stdout ?? process.stdout);
-	const app = render(createElement(App, { rt, banners, bus }), { exitOnCtrlC: false, stdout: wrappedStdout, stdin: io.stdin, patchConsole: false });
+	const app = render(createElement(App, { rt, banners, bus }), { exitOnCtrlC: false, stdout: wrappedStdout, stdin: io.stdin, patchConsole: false, ...(io.interactive === undefined ? {} : { interactive: io.interactive }) });
 	let lastWallpaperKey = getActiveTuiWallpaper()?.key;
 	const stopWallpaperWatch = onThemeChange(() => {
 		const nextKey = getActiveTuiWallpaper()?.key;

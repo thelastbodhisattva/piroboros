@@ -480,52 +480,62 @@ describe("Live Piroboros TUI /bg wallpaper integration", () => {
 			const bus = createStatusBus();
 			const { stdout, stdin, chunks } = makeMockStreams(90, 24);
 
-			const runPromise = runApp(rt, [], bus, { stdout, stdin });
+			const runPromise = runApp(rt, [], bus, { stdout, stdin, interactive: true });
+			let exited = false;
+			try {
+				// Wait for initial frame
+				await waitForChunks(chunks, (s) => stripAnsi(s).includes("Wallpaper live check"));
 
-			// Wait for initial frame
-			await waitForChunks(chunks, (s) => stripAnsi(s).includes("Wallpaper live check"));
+				// Apply wallpaper via /bg <path> command (same path TUI input triggers)
+				chunks.length = 0;
+				const setReply = runCommand(rt, `/bg "${wpPath}"`);
+				assert.equal(typeof setReply, "string");
+				assert.ok((setReply as string).includes("active in Piroboros TUI & Web UI"), `Unexpected /bg reply: ${setReply}`);
+				assert.ok(getActiveTuiWallpaper() !== undefined);
 
-			// Apply wallpaper via /bg <path> command (same path TUI input triggers)
-			chunks.length = 0;
-			const setReply = runCommand(rt, `/bg "${wpPath}"`);
-			assert.equal(typeof setReply, "string");
-			assert.ok((setReply as string).includes("active in Piroboros TUI & Web UI"), `Unexpected /bg reply: ${setReply}`);
-			assert.ok(getActiveTuiWallpaper() !== undefined);
+				const withWallpaper = await waitForChunks(chunks, (s) => s.includes("48;2;") && s.includes("\u2580"));
+				assert.ok(withWallpaper.includes("48;2;"), "TUI must emit TrueColor background wallpaper pixels");
+				assert.ok(withWallpaper.includes("\u2580"), "TUI must composite half-block wallpaper cells");
+				assert.ok(stripAnsi(withWallpaper).includes("Wallpaper live check"), "Chat text must stay visible over wallpaper");
+				assert.equal(withWallpaper.includes("\u001b]10;"), false, "Must never emit host-terminal OSC 10");
+				assert.equal(withWallpaper.includes("\u001b]11;"), false, "Must never emit host-terminal OSC 11");
+				assert.equal(withWallpaper.includes("\u001b]1337;"), false, "Must never emit iTerm2 OSC 1337");
 
-			const withWallpaper = await waitForChunks(chunks, (s) => s.includes("48;2;") && s.includes("\u2580"));
-			assert.ok(withWallpaper.includes("48;2;"), "TUI must emit TrueColor background wallpaper pixels");
-			assert.ok(withWallpaper.includes("\u2580"), "TUI must composite half-block wallpaper cells");
-			assert.ok(stripAnsi(withWallpaper).includes("Wallpaper live check"), "Chat text must stay visible over wallpaper");
-			assert.equal(withWallpaper.includes("\u001b]10;"), false, "Must never emit host-terminal OSC 10");
-			assert.equal(withWallpaper.includes("\u001b]11;"), false, "Must never emit host-terminal OSC 11");
-			assert.equal(withWallpaper.includes("\u001b]1337;"), false, "Must never emit iTerm2 OSC 1337");
+				// Live update opacity & fit via appearance persistence + setActiveTuiWallpaper
+				chunks.length = 0;
+				const curApp = loadAppearance(home);
+				const updatedApp = saveAppearance(home, {
+					...curApp,
+					background: { ...curApp.background, opacity: 0.75, fit: "contain" },
+				});
+				setActiveTuiWallpaper(resolveTuiWallpaper(home, updatedApp));
+				const afterOpacity = await waitForChunks(chunks, (s) => s.includes("48;2;"));
+				assert.ok(afterOpacity.includes("48;2;"));
 
-			// Live update opacity & fit via appearance persistence + setActiveTuiWallpaper
-			chunks.length = 0;
-			const curApp = loadAppearance(home);
-			const updatedApp = saveAppearance(home, {
-				...curApp,
-				background: { ...curApp.background, opacity: 0.75, fit: "contain" },
-			});
-			setActiveTuiWallpaper(resolveTuiWallpaper(home, updatedApp));
-			const afterOpacity = await waitForChunks(chunks, (s) => s.includes("48;2;"));
-			assert.ok(afterOpacity.includes("48;2;"));
+				// Clear wallpaper via /bg clear
+				chunks.length = 0;
+				const clearReply = runCommand(rt, "/bg clear");
+				assert.equal(clearReply, "background wallpaper removed");
+				assert.equal(getActiveTuiWallpaper(), undefined);
+				const afterClear = await waitForChunks(chunks, (s) => stripAnsi(s).includes("Wallpaper live check"));
+				assert.equal(afterClear.includes("\u2580"), false, "Cleared TUI must no longer emit wallpaper half-blocks");
 
-			// Clear wallpaper via /bg clear
-			chunks.length = 0;
-			const clearReply = runCommand(rt, "/bg clear");
-			assert.equal(clearReply, "background wallpaper removed");
-			assert.equal(getActiveTuiWallpaper(), undefined);
-			const afterClear = await waitForChunks(chunks, (s) => stripAnsi(s).includes("Wallpaper live check"));
-			assert.equal(afterClear.includes("\u2580"), false, "Cleared TUI must no longer emit wallpaper half-blocks");
-
-			// Exit app cleanly via double Ctrl+C
-			stdin.write("\x03");
-			await new Promise((r) => setTimeout(r, 30));
-			stdin.write("\x03");
-			await runPromise;
-			stdin.end();
-			stdout.end();
+				// Exit app cleanly via double Ctrl+C
+				stdin.write("\x03");
+				await new Promise((r) => setTimeout(r, 30));
+				stdin.write("\x03");
+				await runPromise;
+				exited = true;
+			} finally {
+				if (!exited) {
+					stdin.write("\x03");
+					await new Promise((r) => setTimeout(r, 30));
+					stdin.write("\x03");
+					await Promise.race([runPromise.catch(() => {}), new Promise((r) => setTimeout(r, 500))]);
+				}
+				stdin.end();
+				stdout.end();
+			}
 		} finally {
 			chalk.level = prevChalkLevel;
 			setActiveTuiWallpaper(undefined);
